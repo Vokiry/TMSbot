@@ -43,6 +43,7 @@ pub struct ObsConfig {
     pub port: u16,
     pub password: String,
     pub watched_source: String,
+    pub auto_connect: bool,
     pub trigger_db: f32,
     pub release_db: f32,
     pub release_delay_sec: f32,
@@ -55,6 +56,7 @@ impl Default for ObsConfig {
             port: 4455,
             password: String::new(),
             watched_source: String::new(),
+            auto_connect: false,
             trigger_db: -40.0,
             release_db: -45.0,
             release_delay_sec: 3.0,
@@ -105,12 +107,24 @@ impl Default for NetworkConfig {
     }
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
+    pub minimize_to_tray: bool,
     pub obs: ObsConfig,
     pub media: MediaConfig,
     pub network: NetworkConfig,
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        Self {
+            minimize_to_tray: true,
+            obs: ObsConfig::default(),
+            media: MediaConfig::default(),
+            network: NetworkConfig::default(),
+        }
+    }
 }
 
 impl AppConfig {

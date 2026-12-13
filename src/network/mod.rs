@@ -1,7 +1,11 @@
-//! RU-resilient network transport helpers (Split-Routing proxy auto-detection & domain rules).
-//!
-//! Stage 2 will add the pure-userspace TLS ClientHello split local proxy (zero admin rights,
-//! zero WinDivert kernel driver, 100% safe for game anti-cheats).
+//! RU-resilient network transport layer:
+//! 1. Local proxy auto-detection (Hiddify / v2rayN / Nekoray / Clash / ByeDPI)
+//! 2. Pure-userspace TLS ClientHello split SOCKS5 proxy (`tls_split`)
+//! 3. One-click YouTube diagnostic probe (`probe`)
+//! 4. Split-routing domain rules (only YouTube / SoundCloud use proxy; games, OBS, Twitch, VK, Rutube stay direct)
+
+pub mod probe;
+pub mod tls_split;
 
 use std::net::SocketAddr;
 use std::time::Duration;
@@ -13,15 +17,15 @@ pub struct DetectedProxy {
     pub label: String,
 }
 
-/// Common loopback proxy ports used by Hiddify, v2rayN, Nekoray, Amnezia, Clash, and Tor/ByeDPI.
+/// Common loopback proxy ports used by Hiddify, v2rayN, Nekoray, Amnezia, Clash, and ByeDPI.
 const COMMON_LOCAL_PROXIES: &[(u16, &str, &str)] = &[
-    (10808, "socks5", "v2rayN / Hiddify (SOCKS5)"),
+    (10808, "socks5h", "v2rayN / Hiddify (SOCKS5)"),
     (10809, "http", "v2rayN / Hiddify (HTTP)"),
-    (2080, "socks5", "Nekoray / Nekobox (SOCKS5)"),
+    (2080, "socks5h", "Nekoray / Nekobox (SOCKS5)"),
     (2081, "http", "Nekoray / Nekobox (HTTP)"),
-    (12334, "socks5", "Hiddify Mixed"),
+    (12334, "socks5h", "Hiddify Mixed"),
     (7890, "http", "Clash / Mihomo"),
-    (1080, "socks5", "Локальный SOCKS5 / ByeDPI"),
+    (1080, "socks5h", "Локальный SOCKS5 / ByeDPI"),
 ];
 
 /// Probe common localhost proxy ports concurrently with a tight timeout.

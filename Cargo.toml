@@ -8,8 +8,9 @@ rust-version = "1.95"
 
 [dependencies]
 slint = "1.19"
-tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "sync", "time", "net", "process"] }
+tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "sync", "time", "net", "process", "io-util"] }
 tokio-tungstenite = "0.30"
+reqwest = { version = "0.13", default-features = false, features = ["native-tls", "socks", "json", "form", "stream"] }
 futures-util = "0.3"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"

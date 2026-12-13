@@ -5,7 +5,6 @@ global Palette {
     out property <color> base: #1e1e2e;
     out property <color> mantle: #181825;
     out property <color> surface0: #313244;
-    out property <color> surface1: #45475a;
     out property <color> text: #cdd6f4;
     out property <color> subtext0: #a6adc8;
     out property <color> mauve: #cba6f7;
@@ -14,12 +13,45 @@ global Palette {
     out property <color> paused-bg: #2a223d;
 }
 
+export component AppTray inherits SystemTrayIcon {
+    in property <string> tray-status: "Twitch Music Stack";
+    in property <image> tray-icon-image;
+    in-out property <bool> tray-visible: true;
+
+    icon: tray-icon-image;
+    tooltip: tray-status;
+    title: "Twitch Music Stack";
+    visible: tray-visible;
+
+    callback open-window();
+    callback test-pause();
+    callback quit-app();
+
+    clicked => { open-window(); }
+
+    Menu {
+        MenuItem {
+            title: "Открыть окно";
+            activated => { open-window(); }
+        }
+        MenuItem {
+            title: "Тест паузы";
+            activated => { test-pause(); }
+        }
+        MenuSeparator {}
+        MenuItem {
+            title: "Выход";
+            activated => { quit-app(); }
+        }
+    }
+}
+
 export component AppWindow inherits Window {
     title: "Twitch Music Stack";
-    preferred-width: 640px;
-    preferred-height: 540px;
-    min-width: 580px;
-    min-height: 500px;
+    preferred-width: 650px;
+    preferred-height: 575px;
+    min-width: 590px;
+    min-height: 530px;
     background: Palette.base;
 
     // Live status properties
@@ -34,12 +66,14 @@ export component AppWindow inherits Window {
     in property <[string]> player-list: ["Авто (SMTC / MPRIS)"];
     in-out property <int> selected-player-index: 0;
     in-out property <bool> smooth-fade-enabled: true;
+    in-out property <bool> minimize-to-tray: true;
     in property <string> test-result-text: "";
 
     // OBS WebSocket settings
     in-out property <string> obs-host: "127.0.0.1";
     in-out property <string> obs-port: "4455";
     in-out property <string> obs-password: "";
+    in-out property <bool> obs-auto-connect: false;
     in property <[string]> obs-source-list: ["(подключитесь к OBS)"];
     in-out property <int> selected-obs-source-index: 0;
 
@@ -51,7 +85,8 @@ export component AppWindow inherits Window {
     // Stage 2: YouTube / RU Network settings
     in-out property <int> youtube-transport-index: 0;
     in-out property <string> custom-proxy-url: "";
-    in property <string> proxy-detect-text: "Нажмите «Найти прокси», чтобы проверить локальные порты (Hiddify / v2rayN / Nekoray)";
+    in property <bool> youtube-diag-busy: false;
+    in property <string> proxy-detect-text: "Нажмите «Проверить YouTube» — приложение само проверит прямой доступ, Userspace TLS-Split и локальные прокси.";
 
     // Callbacks into Rust
     callback refresh-players();
@@ -61,6 +96,7 @@ export component AppWindow inherits Window {
     callback obs-source-selected(int);
     callback settings-changed();
     callback detect-local-proxy();
+    callback probe-youtube();
 
     VerticalLayout {
         padding: 16px;
@@ -295,6 +331,20 @@ export component AppWindow inherits Window {
                                     released => { settings-changed(); }
                                 }
                             }
+
+                            HorizontalLayout {
+                                spacing: 16px;
+                                CheckBox {
+                                    text: "Автоподключение к OBS при старте";
+                                    checked <=> obs-auto-connect;
+                                    toggled => { settings-changed(); }
+                                }
+                                CheckBox {
+                                    text: "Сворачивать в трей при закрытии";
+                                    checked <=> minimize-to-tray;
+                                    toggled => { settings-changed(); }
+                                }
+                            }
                         }
                     }
 
@@ -327,7 +377,7 @@ export component AppWindow inherits Window {
                             }
 
                             Text {
-                                text: "Применяется только к медиа-движку. Игры, OBS и Twitch работают напрямую.";
+                                text: "Применяется только к медиа-движку (без прав админа и без WinDivert — безопасно для античитов). Игры, OBS и Twitch работают напрямую.";
                                 color: Palette.subtext0;
                                 font-size: 11px;
                                 wrap: word-wrap;
@@ -349,20 +399,36 @@ export component AppWindow inherits Window {
                                 LineEdit {
                                     horizontal-stretch: 1;
                                     text <=> custom-proxy-url;
-                                    placeholder-text: "socks5://127.0.0.1:10808";
+                                    placeholder-text: "socks5h://127.0.0.1:10808";
                                     edited => { settings-changed(); }
                                 }
                                 Button {
                                     text: "Найти прокси";
                                     clicked => { detect-local-proxy(); }
                                 }
+                                Button {
+                                    text: youtube-diag-busy ? "Проверка..." : "Проверить YouTube";
+                                    primary: true;
+                                    enabled: !youtube-diag-busy;
+                                    clicked => { probe-youtube(); }
+                                }
                             }
 
-                            Text {
-                                text: proxy-detect-text;
-                                color: Palette.subtext0;
-                                font-size: 11px;
-                                wrap: word-wrap;
+                            Rectangle {
+                                border-radius: 6px;
+                                background: Palette.base;
+                                border-width: 1px;
+                                border-color: Palette.surface0;
+
+                                VerticalLayout {
+                                    padding: 10px;
+                                    Text {
+                                        text: proxy-detect-text;
+                                        color: Palette.text;
+                                        font-size: 11px;
+                                        wrap: word-wrap;
+                                    }
+                                }
                             }
                         }
                     }
@@ -378,13 +444,13 @@ export component AppWindow inherits Window {
                             spacing: 6px;
 
                             Text {
-                                text: "Встроенный приём заказов Twitch (Этап 2)";
+                                text: "Встроенный приём заказов Twitch (Этап 2.2)";
                                 color: Palette.text;
                                 font-size: 14px;
                                 font-weight: 600;
                             }
                             Text {
-                                text: "Вход через Twitch в 2 клика (Public Client), баллы канала + !sr, мультиисточники (YouTube / VK Video / Rutube / поиск) и автозагрузка mpv + yt-dlp + deno будут подключены на следующем этапе.";
+                                text: "Вход через Twitch в 2 клика (Public Client), баллы канала + !sr, мультиисточники (YouTube / VK Video / Rutube / поиск) и автозагрузка mpv + yt-dlp + deno будут подключены на следующем шаге.";
                                 color: Palette.subtext0;
                                 font-size: 12px;
                                 wrap: word-wrap;

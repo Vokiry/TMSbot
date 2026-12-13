@@ -13,7 +13,10 @@ use crate::media::{MediaController, PlayerSession};
 use crate::state::{PauseAction, PauseGuard};
 use crate::triggers::obs_ws::{run_obs_session, ObsEvent};
 
-use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
+use slint::{
+    CloseRequestResponse, ComponentHandle, Image, ModelRc, Rgba8Pixel, SharedPixelBuffer,
+    SharedString, VecModel,
+};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -29,6 +32,41 @@ struct SharedRuntime {
     obs_stop_tx: Option<oneshot::Sender<()>>,
     guard: PauseGuard,
     last_meter_ui_update: Instant,
+}
+
+/// Generate a crisp 32x32 Catppuccin Mocha tray icon (Mauve badge with a dark play triangle).
+fn build_tray_icon_image() -> Image {
+    const SIZE: u32 = 32;
+    let mut buf = SharedPixelBuffer::<Rgba8Pixel>::new(SIZE, SIZE);
+    let pixels = buf.make_mut_slice();
+
+    let mauve = Rgba8Pixel::new(0xCB, 0xA6, 0xF7, 0xFF);
+    let base = Rgba8Pixel::new(0x1E, 0x1E, 0x2E, 0xFF);
+    let transparent = Rgba8Pixel::new(0, 0, 0, 0);
+
+    for y in 0..SIZE {
+        for x in 0..SIZE {
+            let idx = (y * SIZE + x) as usize;
+            let dx = x as f32 - 15.5;
+            let dy = y as f32 - 15.5;
+            let dist = (dx * dx + dy * dy).sqrt();
+
+            if dist > 14.5 {
+                pixels[idx] = transparent;
+                continue;
+            }
+
+            // Simple centered play triangle inside the circular badge
+            let px = x as f32;
+            let py = y as f32;
+            let in_play = (12.0..=23.0).contains(&px)
+                && (py - 15.5).abs() <= (23.0 - px) * 0.65;
+
+            pixels[idx] = if in_play { base } else { mauve };
+        }
+    }
+
+    Image::from_rgba8(buf)
 }
 
 fn main() -> Result<(), slint::PlatformError> {
@@ -84,12 +122,16 @@ fn main() -> Result<(), slint::PlatformError> {
     }));
 
     let ui = AppWindow::new()?;
+    let tray = AppTray::new()?;
+    tray.set_tray_icon_image(build_tray_icon_image());
 
     // Hydrate UI from saved config
     ui.set_smooth_fade_enabled(cfg.media.smooth_fade);
+    ui.set_minimize_to_tray(cfg.minimize_to_tray);
     ui.set_obs_host(cfg.obs.host.clone().into());
     ui.set_obs_port(cfg.obs.port.to_string().into());
     ui.set_obs_password(cfg.obs.password.clone().into());
+    ui.set_obs_auto_connect(cfg.obs.auto_connect);
     ui.set_trigger_db(cfg.obs.trigger_db);
     ui.set_release_db(cfg.obs.release_db);
     ui.set_release_delay_sec(cfg.obs.release_delay_sec);
@@ -135,41 +177,13 @@ fn main() -> Result<(), slint::PlatformError> {
         }
     };
 
-    // Initial player scan on startup
-    trigger_refresh_players();
-
-    // Callback: refresh players
-    {
-        let refresh = trigger_refresh_players.clone();
-        ui.on_refresh_players(refresh);
-    }
-
-    // Callback: player selected
-    {
-        let shared = Arc::clone(&shared);
-        let config_path = config_path.clone();
-        ui.on_player_selected(move |idx| {
-            let mut st = shared.lock().unwrap();
-            let chosen_id = if idx <= 0 {
-                String::new()
-            } else {
-                st.players
-                    .get((idx - 1) as usize)
-                    .map(|p| p.id.clone())
-                    .unwrap_or_default()
-            };
-            st.config.media.selected_player_id = chosen_id;
-            let _ = st.config.save(&config_path);
-        });
-    }
-
-    // Callback: test pause (pause for 2 seconds -> resume)
-    {
+    // Helper: test pause (shared between main window button and tray menu)
+    let trigger_test_pause = {
         let rt = Arc::clone(&rt);
         let media = Arc::clone(&media);
         let shared = Arc::clone(&shared);
         let ui_weak = ui.as_weak();
-        ui.on_test_pause(move || {
+        move || {
             let media = Arc::clone(&media);
             let preferred = shared.lock().unwrap().config.media.selected_player_id.clone();
             let ui_weak = ui_weak.clone();
@@ -218,70 +232,19 @@ fn main() -> Result<(), slint::PlatformError> {
                     }
                 });
             });
-        });
-    }
+        }
+    };
 
-    // Callback: settings changed (save config + update PauseGuard & MediaController)
-    {
-        let shared = Arc::clone(&shared);
-        let media = Arc::clone(&media);
-        let rt = Arc::clone(&rt);
-        let config_path = config_path.clone();
-        let ui_weak = ui.as_weak();
-        ui.on_settings_changed(move || {
-            let Some(ui) = ui_weak.upgrade() else { return };
-            let smooth = ui.get_smooth_fade_enabled();
-            let trigger_db = ui.get_trigger_db();
-            let release_db = (trigger_db - 5.0).max(-60.0);
-            let delay_sec = ui.get_release_delay_sec();
-            let yt_mode = YoutubeTransportMode::from_index(ui.get_youtube_transport_index());
-            let proxy_url = ui.get_custom_proxy_url().to_string();
-
-            let kopuz_path = {
-                let mut st = shared.lock().unwrap();
-                st.config.media.smooth_fade = smooth;
-                st.config.obs.trigger_db = trigger_db;
-                st.config.obs.release_db = release_db;
-                st.config.obs.release_delay_sec = delay_sec;
-                st.config.network.youtube_transport = yt_mode;
-                st.config.network.proxy_url = proxy_url;
-                st.guard
-                    .update_thresholds(trigger_db, release_db, Duration::from_secs_f32(delay_sec));
-                let _ = st.config.save(&config_path);
-                (st.config.media.kopuzctl_path.clone(), st.config.media.fade_duration_ms)
-            };
-
-            let media = Arc::clone(&media);
-            rt.spawn(async move {
-                let mut ctrl = media.lock().await;
-                ctrl.update_settings(kopuz_path.0, smooth, kopuz_path.1);
-            });
-        });
-    }
-
-    // Callback: OBS source selected
-    {
-        let shared = Arc::clone(&shared);
-        let config_path = config_path.clone();
-        ui.on_obs_source_selected(move |idx| {
-            let mut st = shared.lock().unwrap();
-            if let Some(src) = st.obs_sources.get(idx as usize).cloned() {
-                info!("Выбран источник OBS для отслеживания: {src}");
-                st.config.obs.watched_source = src;
-                let _ = st.config.save(&config_path);
-            }
-        });
-    }
-
-    // Callback: toggle OBS WebSocket connection
-    {
+    // Helper: toggle OBS WebSocket connection (also used for auto-connect on startup)
+    let trigger_obs_toggle = {
         let rt = Arc::clone(&rt);
         let shared = Arc::clone(&shared);
         let media = Arc::clone(&media);
         let config_path = config_path.clone();
         let ui_weak = ui.as_weak();
+        let tray_weak = tray.as_weak();
 
-        ui.on_toggle_obs_connection(move || {
+        move || {
             let Some(ui) = ui_weak.upgrade() else { return };
 
             // Disconnect if already connected
@@ -316,6 +279,7 @@ fn main() -> Result<(), slint::PlatformError> {
             let shared_ev = Arc::clone(&shared);
             let media_ev = Arc::clone(&media);
             let ui_weak_ev = ui_weak.clone();
+            let tray_weak_ev = tray_weak.clone();
 
             rt.spawn(async move {
                 while let Some(event) = ev_rx.recv().await {
@@ -342,6 +306,7 @@ fn main() -> Result<(), slint::PlatformError> {
                                 (labels, idx)
                             };
                             let ui_w = ui_weak_ev.clone();
+                            let tray_w = tray_weak_ev.clone();
                             let _ = slint::invoke_from_event_loop(move || {
                                 if let Some(ui) = ui_w.upgrade() {
                                     ui.set_obs_connected(true);
@@ -354,11 +319,15 @@ fn main() -> Result<(), slint::PlatformError> {
                                         ui.set_selected_obs_source_index(selected_idx);
                                     }
                                 }
+                                if let Some(tr) = tray_w.upgrade() {
+                                    tr.set_tray_status("Twitch Music Stack — OBS подключён".into());
+                                }
                             });
                         }
                         ObsEvent::Disconnected { reason } => {
                             shared_ev.lock().unwrap().obs_stop_tx = None;
                             let ui_w = ui_weak_ev.clone();
+                            let tray_w = tray_weak_ev.clone();
                             let _ = slint::invoke_from_event_loop(move || {
                                 if let Some(ui) = ui_w.upgrade() {
                                     ui.set_obs_connected(false);
@@ -366,6 +335,9 @@ fn main() -> Result<(), slint::PlatformError> {
                                     ui.set_status_text("OBS отключён".into());
                                     ui.set_current_level_db(-60.0);
                                     ui.set_meter_progress(0.0);
+                                }
+                                if let Some(tr) = tray_w.upgrade() {
+                                    tr.set_tray_status("Twitch Music Stack — OBS отключён".into());
                                 }
                             });
                         }
@@ -380,8 +352,8 @@ fn main() -> Result<(), slint::PlatformError> {
                                 }
                                 let now = Instant::now();
                                 let action = st.guard.on_audio_level(peak_db, now);
-                                let should_paint =
-                                    now.duration_since(st.last_meter_ui_update) >= Duration::from_millis(50);
+                                let should_paint = now.duration_since(st.last_meter_ui_update)
+                                    >= Duration::from_millis(50);
                                 if should_paint {
                                     st.last_meter_ui_update = now;
                                 }
@@ -412,11 +384,17 @@ fn main() -> Result<(), slint::PlatformError> {
                                     if let Some(id) = paused_id {
                                         shared_ev.lock().unwrap().guard.mark_paused(id);
                                         let ui_w = ui_weak_ev.clone();
+                                        let tray_w = tray_weak_ev.clone();
                                         let _ = slint::invoke_from_event_loop(move || {
                                             if let Some(ui) = ui_w.upgrade() {
                                                 ui.set_is_paused_by_bot(true);
                                                 ui.set_status_text(
                                                     "Фоновая музыка на паузе (играет заказ)".into(),
+                                                );
+                                            }
+                                            if let Some(tr) = tray_w.upgrade() {
+                                                tr.set_tray_status(
+                                                    "Twitch Music Stack — фон на паузе".into(),
                                                 );
                                             }
                                         });
@@ -434,10 +412,16 @@ fn main() -> Result<(), slint::PlatformError> {
                                         "Слежу за звуком источника OBS"
                                     };
                                     let ui_w = ui_weak_ev.clone();
+                                    let tray_w = tray_weak_ev.clone();
                                     let _ = slint::invoke_from_event_loop(move || {
                                         if let Some(ui) = ui_w.upgrade() {
                                             ui.set_is_paused_by_bot(false);
                                             ui.set_status_text(status.into());
+                                        }
+                                        if let Some(tr) = tray_w.upgrade() {
+                                            tr.set_tray_status(
+                                                "Twitch Music Stack — OBS подключён".into(),
+                                            );
                                         }
                                     });
                                 }
@@ -447,10 +431,146 @@ fn main() -> Result<(), slint::PlatformError> {
                     }
                 }
             });
+        }
+    };
+
+    // Initial player scan on startup
+    trigger_refresh_players();
+
+    // Wire tray callbacks
+    {
+        let ui_weak = ui.as_weak();
+        tray.on_open_window(move || {
+            if let Some(ui) = ui_weak.upgrade() {
+                let _ = ui.show();
+            }
+        });
+    }
+    {
+        let test_fn = trigger_test_pause.clone();
+        tray.on_test_pause(test_fn);
+    }
+    {
+        let tray_weak = tray.as_weak();
+        let shared = Arc::clone(&shared);
+        tray.on_quit_app(move || {
+            if let Some(stop_tx) = shared.lock().unwrap().obs_stop_tx.take() {
+                let _ = stop_tx.send(());
+            }
+            if let Some(tr) = tray_weak.upgrade() {
+                tr.set_tray_visible(false);
+            }
+            let _ = slint::quit_event_loop();
         });
     }
 
-    // Callback: detect local proxies (Hiddify / v2rayN / Nekoray / Clash / ByeDPI)
+    // Close button hides to tray if minimize_to_tray is enabled
+    {
+        let shared = Arc::clone(&shared);
+        let tray_weak = tray.as_weak();
+        ui.window().on_close_requested(move || {
+            let hide_to_tray = shared.lock().unwrap().config.minimize_to_tray;
+            if hide_to_tray {
+                info!("Сворачиваю окно в системный трей.");
+                CloseRequestResponse::HideWindow
+            } else {
+                if let Some(stop_tx) = shared.lock().unwrap().obs_stop_tx.take() {
+                    let _ = stop_tx.send(());
+                }
+                if let Some(tr) = tray_weak.upgrade() {
+                    tr.set_tray_visible(false);
+                }
+                let _ = slint::quit_event_loop();
+                CloseRequestResponse::HideWindow
+            }
+        });
+    }
+
+    // Wire main window callbacks
+    ui.on_refresh_players(trigger_refresh_players);
+    ui.on_test_pause(trigger_test_pause);
+
+    {
+        let shared = Arc::clone(&shared);
+        let config_path = config_path.clone();
+        ui.on_player_selected(move |idx| {
+            let mut st = shared.lock().unwrap();
+            let chosen_id = if idx <= 0 {
+                String::new()
+            } else {
+                st.players
+                    .get((idx - 1) as usize)
+                    .map(|p| p.id.clone())
+                    .unwrap_or_default()
+            };
+            st.config.media.selected_player_id = chosen_id;
+            let _ = st.config.save(&config_path);
+        });
+    }
+
+    {
+        let shared = Arc::clone(&shared);
+        let media = Arc::clone(&media);
+        let rt = Arc::clone(&rt);
+        let config_path = config_path.clone();
+        let ui_weak = ui.as_weak();
+        ui.on_settings_changed(move || {
+            let Some(ui) = ui_weak.upgrade() else { return };
+            let smooth = ui.get_smooth_fade_enabled();
+            let minimize = ui.get_minimize_to_tray();
+            let auto_connect = ui.get_obs_auto_connect();
+            let trigger_db = ui.get_trigger_db();
+            let release_db = (trigger_db - 5.0).max(-60.0);
+            let delay_sec = ui.get_release_delay_sec();
+            let yt_mode = YoutubeTransportMode::from_index(ui.get_youtube_transport_index());
+            let proxy_url = ui.get_custom_proxy_url().to_string();
+
+            let kopuz_path = {
+                let mut st = shared.lock().unwrap();
+                st.config.minimize_to_tray = minimize;
+                st.config.obs.auto_connect = auto_connect;
+                st.config.media.smooth_fade = smooth;
+                st.config.obs.trigger_db = trigger_db;
+                st.config.obs.release_db = release_db;
+                st.config.obs.release_delay_sec = delay_sec;
+                st.config.network.youtube_transport = yt_mode;
+                st.config.network.proxy_url = proxy_url;
+                st.guard
+                    .update_thresholds(trigger_db, release_db, Duration::from_secs_f32(delay_sec));
+                let _ = st.config.save(&config_path);
+                (
+                    st.config.media.kopuzctl_path.clone(),
+                    st.config.media.fade_duration_ms,
+                )
+            };
+
+            let media = Arc::clone(&media);
+            rt.spawn(async move {
+                let mut ctrl = media.lock().await;
+                ctrl.update_settings(kopuz_path.0, smooth, kopuz_path.1);
+            });
+        });
+    }
+
+    {
+        let shared = Arc::clone(&shared);
+        let config_path = config_path.clone();
+        ui.on_obs_source_selected(move |idx| {
+            let mut st = shared.lock().unwrap();
+            if let Some(src) = st.obs_sources.get(idx as usize).cloned() {
+                info!("Выбран источник OBS для отслеживания: {src}");
+                st.config.obs.watched_source = src;
+                let _ = st.config.save(&config_path);
+            }
+        });
+    }
+
+    {
+        let obs_toggle = trigger_obs_toggle.clone();
+        ui.on_toggle_obs_connection(obs_toggle);
+    }
+
+    // Callback: detect local proxies
     {
         let rt = Arc::clone(&rt);
         let shared = Arc::clone(&shared);
@@ -473,12 +593,12 @@ fn main() -> Result<(), slint::PlatformError> {
                         let _ = st.config.save(&config_path);
                     }
                     (
-                        format!("Найдено: {}", list.join(", ")),
+                        format!("Найдены локальные прокси: {}", list.join(", ")),
                         Some(first.url.clone()),
                     )
                 } else {
                     (
-                        "Локальные прокси-порты не обнаружены. Запустите Hiddify/v2rayN/Nekoray или используйте Userspace TLS-Split.".to_string(),
+                        "Локальные прокси-порты не обнаружены. Попробуйте «Проверить YouTube» (проверит встроенный Userspace TLS-Split).".to_string(),
                         None,
                     )
                 };
@@ -495,5 +615,59 @@ fn main() -> Result<(), slint::PlatformError> {
         });
     }
 
-    ui.run()
+    // Callback: one-click YouTube diagnostic probe
+    {
+        let rt = Arc::clone(&rt);
+        let shared = Arc::clone(&shared);
+        let config_path = config_path.clone();
+        let ui_weak = ui.as_weak();
+        ui.on_probe_youtube(move || {
+            let Some(ui) = ui_weak.upgrade() else { return };
+            ui.set_youtube_diag_busy(true);
+            ui.set_proxy_detect_text(
+                "Проверяю цепочку: Прямое -> Userspace TLS-Split -> Локальный прокси...".into(),
+            );
+
+            let (proxy_url, force_ipv4) = {
+                let st = shared.lock().unwrap();
+                (st.config.network.proxy_url.clone(), st.config.network.force_ipv4)
+            };
+
+            let shared = Arc::clone(&shared);
+            let config_path = config_path.clone();
+            let ui_weak = ui_weak.clone();
+
+            rt.spawn(async move {
+                let report = network::probe::run_youtube_diagnostic(&proxy_url, force_ipv4).await;
+                {
+                    let mut st = shared.lock().unwrap();
+                    st.config.network.youtube_transport = report.recommended_mode;
+                    if let Some(ref url) = report.recommended_proxy_url {
+                        st.config.network.proxy_url = url.clone();
+                    }
+                    let _ = st.config.save(&config_path);
+                }
+
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(ui) = ui_weak.upgrade() {
+                        ui.set_youtube_diag_busy(false);
+                        ui.set_youtube_transport_index(report.recommended_mode.to_index());
+                        if let Some(url) = report.recommended_proxy_url {
+                            ui.set_custom_proxy_url(url.into());
+                        }
+                        ui.set_proxy_detect_text(report.summary.into());
+                    }
+                });
+            });
+        });
+    }
+
+    // Auto-connect to OBS on startup if enabled
+    if cfg.obs.auto_connect {
+        trigger_obs_toggle();
+    }
+
+    tray.show()?;
+    ui.show()?;
+    slint::run_event_loop()
 }
