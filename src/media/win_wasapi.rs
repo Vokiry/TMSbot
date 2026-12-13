@@ -1,0 +1,170 @@
+//! Smooth Windows WASAPI per-application volume fading (fade-out before pause, fade-in on resume).
+
+use std::time::Duration;
+use windows::core::Interface;
+use windows::Win32::Media::Audio::{
+    eMultimedia, eRender, IAudioSessionControl2, IAudioSessionManager2, IMMDeviceEnumerator,
+    ISimpleAudioVolume, MMDeviceEnumerator,
+};
+use windows::Win32::System::Com::{
+    CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_ALL, COINIT_MULTITHREADED,
+};
+use windows::Win32::System::Threading::{
+    OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION,
+};
+
+const FADE_STEPS: u32 = 12;
+
+/// Smoothly fade target app volume down to 0.0 and return its original volume (0.0..=1.0).
+pub async fn fade_out(app_hint: &str, duration: Duration) -> Option<f32> {
+    let orig = get_volume(app_hint).await?;
+    if orig <= 0.01 {
+        return Some(orig);
+    }
+    let step_delay = duration / FADE_STEPS.max(1);
+    for i in 1..=FADE_STEPS {
+        let vol = orig * (1.0 - i as f32 / FADE_STEPS as f32);
+        set_volume(app_hint, vol).await;
+        tokio::time::sleep(step_delay).await;
+    }
+    Some(orig)
+}
+
+/// Drop volume to 0.0 right before pressing Play so resume can smoothly fade back in.
+pub async fn prepare_fade_in(app_hint: &str) -> Option<f32> {
+    let orig = get_volume(app_hint).await?;
+    set_volume(app_hint, 0.0).await;
+    Some(orig)
+}
+
+pub async fn fade_in(app_hint: &str, target_vol: f32, duration: Duration) {
+    let step_delay = duration / FADE_STEPS.max(1);
+    for i in 1..=FADE_STEPS {
+        let vol = target_vol * (i as f32 / FADE_STEPS as f32);
+        set_volume(app_hint, vol).await;
+        tokio::time::sleep(step_delay).await;
+    }
+}
+
+pub async fn get_volume(app_hint: &str) -> Option<f32> {
+    let hint = app_hint.to_string();
+    tokio::task::spawn_blocking(move || with_matching_volume(&hint, |v| unsafe { v.GetMasterVolume().ok() }))
+        .await
+        .ok()
+        .flatten()
+}
+
+pub async fn set_volume(app_hint: &str, level: f32) {
+    let hint = app_hint.to_string();
+    let clamped = level.clamp(0.0, 1.0);
+    let _ = tokio::task::spawn_blocking(move || {
+        with_matching_volume(&hint, |v| unsafe {
+            v.SetMasterVolume(clamped, std::ptr::null()).ok()
+        })
+    })
+    .await;
+}
+
+fn with_matching_volume<T, F>(app_hint: &str, mut f: F) -> Option<T>
+where
+    F: FnMut(&ISimpleAudioVolume) -> Option<T>,
+{
+    let needle = extract_exe_stem(app_hint);
+    if needle.is_empty() {
+        return None;
+    }
+
+    unsafe {
+        let hr = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let need_uninit = hr.is_ok();
+        let result = find_and_apply(&needle, &mut f);
+        if need_uninit {
+            CoUninitialize();
+        }
+        result
+    }
+}
+
+unsafe fn find_and_apply<T, F>(needle: &str, f: &mut F) -> Option<T>
+where
+    F: FnMut(&ISimpleAudioVolume) -> Option<T>,
+{
+    let enumerator: IMMDeviceEnumerator =
+        CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
+    let device = enumerator
+        .GetDefaultAudioEndpoint(eRender, eMultimedia)
+        .ok()?;
+    let manager: IAudioSessionManager2 = device.Activate(CLSCTX_ALL, None).ok()?;
+    let session_enum = manager.GetSessionEnumerator().ok()?;
+    let count = session_enum.GetCount().ok()?;
+
+    for i in 0..count {
+        let Ok(ctrl) = session_enum.GetSession(i) else {
+            continue;
+        };
+        let Ok(ctrl2): Result<IAudioSessionControl2, _> = ctrl.cast() else {
+            continue;
+        };
+        let Ok(pid) = ctrl2.GetProcessId() else {
+            continue;
+        };
+        if pid == 0 {
+            continue;
+        }
+        if let Some(proc_name) = process_name_for_pid(pid) {
+            if proc_name.to_ascii_lowercase().contains(needle) {
+                if let Ok(simple_vol) = ctrl.cast::<ISimpleAudioVolume>() {
+                    return f(&simple_vol);
+                }
+            }
+        }
+    }
+    None
+}
+
+unsafe fn process_name_for_pid(pid: u32) -> Option<String> {
+    let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+    let mut buf = [0u16; 512];
+    let mut len = buf.len() as u32;
+    let ok = QueryFullProcessImageNameW(
+        handle,
+        PROCESS_NAME_FORMAT(0),
+        windows::core::PWSTR(buf.as_mut_ptr()),
+        &mut len,
+    )
+    .is_ok();
+    let _ = windows::Win32::Foundation::CloseHandle(handle);
+    if !ok || len == 0 {
+        return None;
+    }
+    let path = String::from_utf16_lossy(&buf[..len as usize]);
+    path.rsplit(['\\', '/']).next().map(ToString::to_string)
+}
+
+fn extract_exe_stem(app_hint: &str) -> String {
+    let lower = app_hint.to_ascii_lowercase();
+    if lower.contains("spotify") {
+        return "spotify".into();
+    }
+    if lower.contains("yandex") {
+        return "yandex".into();
+    }
+    if lower.contains("kopuz") {
+        return "kopuz".into();
+    }
+    if lower.contains("aimp") {
+        return "aimp".into();
+    }
+    if lower.contains("chrome") {
+        return "chrome".into();
+    }
+    if lower.contains("firefox") {
+        return "firefox".into();
+    }
+    lower
+        .split('!')
+        .next_back()
+        .unwrap_or(&lower)
+        .trim_end_matches(".exe")
+        .to_string()
+}

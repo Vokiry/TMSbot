@@ -1,0 +1,178 @@
+//! Strongly-typed application configuration persisted automatically in the OS user config dir.
+
+use directories::ProjectDirs;
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::path::{Path, PathBuf};
+use tracing::warn;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum YoutubeTransportMode {
+    #[default]
+    Auto,
+    LocalProxy,
+    UserspaceTlsSplit,
+    DirectOnly,
+}
+
+impl YoutubeTransportMode {
+    pub fn from_index(idx: i32) -> Self {
+        match idx {
+            1 => Self::LocalProxy,
+            2 => Self::UserspaceTlsSplit,
+            3 => Self::DirectOnly,
+            _ => Self::Auto,
+        }
+    }
+
+    pub fn to_index(self) -> i32 {
+        match self {
+            Self::Auto => 0,
+            Self::LocalProxy => 1,
+            Self::UserspaceTlsSplit => 2,
+            Self::DirectOnly => 3,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ObsConfig {
+    pub host: String,
+    pub port: u16,
+    pub password: String,
+    pub watched_source: String,
+    pub trigger_db: f32,
+    pub release_db: f32,
+    pub release_delay_sec: f32,
+}
+
+impl Default for ObsConfig {
+    fn default() -> Self {
+        Self {
+            host: "127.0.0.1".to_string(),
+            port: 4455,
+            password: String::new(),
+            watched_source: String::new(),
+            trigger_db: -40.0,
+            release_db: -45.0,
+            release_delay_sec: 3.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MediaConfig {
+    /// Selected background player identifier (AUMID on Windows, bus name on Linux, or "kopuz").
+    pub selected_player_id: String,
+    /// Smooth fade-out/fade-in via WASAPI before pause / after resume (Windows).
+    pub smooth_fade: bool,
+    pub fade_duration_ms: u64,
+    /// Optional explicit path to kopuzctl executable.
+    pub kopuzctl_path: String,
+}
+
+impl Default for MediaConfig {
+    fn default() -> Self {
+        Self {
+            selected_player_id: String::new(),
+            smooth_fade: true,
+            fade_duration_ms: 400,
+            kopuzctl_path: "kopuzctl".to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NetworkConfig {
+    pub youtube_transport: YoutubeTransportMode,
+    pub proxy_url: String,
+    pub force_ipv4: bool,
+    pub cookies_browser: String,
+}
+
+impl Default for NetworkConfig {
+    fn default() -> Self {
+        Self {
+            youtube_transport: YoutubeTransportMode::Auto,
+            proxy_url: String::new(),
+            force_ipv4: true,
+            cookies_browser: String::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AppConfig {
+    pub obs: ObsConfig,
+    pub media: MediaConfig,
+    pub network: NetworkConfig,
+}
+
+impl AppConfig {
+    pub fn default_config_dir() -> PathBuf {
+        if let Some(proj) = ProjectDirs::from("io", "vokiry", "twitch-musicbot") {
+            proj.config_dir().to_path_buf()
+        } else {
+            PathBuf::from("./state")
+        }
+    }
+
+    pub fn default_config_path() -> PathBuf {
+        Self::default_config_dir().join("config.json")
+    }
+
+    pub fn load_or_default(path: &Path) -> Self {
+        match fs::read_to_string(path) {
+            Ok(raw) if !raw.trim().is_empty() => match serde_json::from_str(&raw) {
+                Ok(cfg) => cfg,
+                Err(err) => {
+                    warn!("Invalid config at {}: {err}; using defaults", path.display());
+                    Self::default()
+                }
+            },
+            _ => Self::default(),
+        }
+    }
+
+    pub fn save(&self, path: &Path) -> std::io::Result<()> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let body = serde_json::to_string_pretty(self)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        fs::write(path, body)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn roundtrip_and_defaults() {
+        let dir = std::env::temp_dir().join("twitch_musicbot_cfg_test");
+        let path = dir.join("config.json");
+        let _ = fs::remove_file(&path);
+
+        let def = AppConfig::load_or_default(&path);
+        assert_eq!(def.obs.port, 4455);
+        assert!(def.media.smooth_fade);
+        assert_eq!(def.network.youtube_transport, YoutubeTransportMode::Auto);
+
+        let mut custom = def;
+        custom.obs.watched_source = "DonatePay".into();
+        custom.network.proxy_url = "socks5://127.0.0.1:10808".into();
+        custom.save(&path).expect("save config");
+
+        let loaded = AppConfig::load_or_default(&path);
+        assert_eq!(loaded.obs.watched_source, "DonatePay");
+        assert_eq!(loaded.network.proxy_url, "socks5://127.0.0.1:10808");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

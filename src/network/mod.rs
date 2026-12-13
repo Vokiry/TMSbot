@@ -1,0 +1,92 @@
+//! RU-resilient network transport helpers (Split-Routing proxy auto-detection & domain rules).
+//!
+//! Stage 2 will add the pure-userspace TLS ClientHello split local proxy (zero admin rights,
+//! zero WinDivert kernel driver, 100% safe for game anti-cheats).
+
+use std::net::SocketAddr;
+use std::time::Duration;
+use tokio::net::TcpStream;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DetectedProxy {
+    pub url: String,
+    pub label: String,
+}
+
+/// Common loopback proxy ports used by Hiddify, v2rayN, Nekoray, Amnezia, Clash, and Tor/ByeDPI.
+const COMMON_LOCAL_PROXIES: &[(u16, &str, &str)] = &[
+    (10808, "socks5", "v2rayN / Hiddify (SOCKS5)"),
+    (10809, "http", "v2rayN / Hiddify (HTTP)"),
+    (2080, "socks5", "Nekoray / Nekobox (SOCKS5)"),
+    (2081, "http", "Nekoray / Nekobox (HTTP)"),
+    (12334, "socks5", "Hiddify Mixed"),
+    (7890, "http", "Clash / Mihomo"),
+    (1080, "socks5", "Локальный SOCKS5 / ByeDPI"),
+];
+
+/// Probe common localhost proxy ports concurrently with a tight timeout.
+pub async fn detect_local_proxies() -> Vec<DetectedProxy> {
+    let mut handles = Vec::with_capacity(COMMON_LOCAL_PROXIES.len());
+    for &(port, scheme, label) in COMMON_LOCAL_PROXIES {
+        handles.push(tokio::spawn(async move {
+            let addr: SocketAddr = ([127, 0, 0, 1], port).into();
+            let connected =
+                tokio::time::timeout(Duration::from_millis(200), TcpStream::connect(addr))
+                    .await
+                    .is_ok_and(|r| r.is_ok());
+            if connected {
+                Some(DetectedProxy {
+                    url: format!("{scheme}://127.0.0.1:{port}"),
+                    label: label.to_string(),
+                })
+            } else {
+                None
+            }
+        }));
+    }
+
+    let mut found = Vec::new();
+    for handle in handles {
+        if let Ok(Some(proxy)) = handle.await {
+            found.push(proxy);
+        }
+    }
+    found
+}
+
+/// Determine whether a target host should use split-routing proxy in Russia.
+#[allow(dead_code)]
+pub fn requires_split_proxy(host: &str) -> bool {
+    let h = host.to_ascii_lowercase();
+    const PROXIED_SUFFIXES: &[&str] = &[
+        "youtube.com",
+        "youtu.be",
+        "googlevideo.com",
+        "ytimg.com",
+        "soundcloud.com",
+        "sndcdn.com",
+    ];
+    PROXIED_SUFFIXES
+        .iter()
+        .any(|suffix| h == *suffix || h.ends_with(&format!(".{suffix}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn split_proxy_domain_routing() {
+        assert!(requires_split_proxy("www.youtube.com"));
+        assert!(requires_split_proxy("youtu.be"));
+        assert!(requires_split_proxy("music.youtube.com"));
+        assert!(requires_split_proxy("soundcloud.com"));
+
+        // RU-native & Twitch stay direct!
+        assert!(!requires_split_proxy("vkvideo.ru"));
+        assert!(!requires_split_proxy("vk.com"));
+        assert!(!requires_split_proxy("rutube.ru"));
+        assert!(!requires_split_proxy("api.twitch.tv"));
+        assert!(!requires_split_proxy("eventsub.wss.twitch.tv"));
+    }
+}
