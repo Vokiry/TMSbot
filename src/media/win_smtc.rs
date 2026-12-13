@@ -35,7 +35,7 @@ fn list_sessions_blocking() -> Result<Vec<PlayerSession>, String> {
         let Ok(raw_id) = session.SourceAppUserModelId() else {
             continue;
         };
-        let id = raw_id.to_string();
+        let id = String::from_utf16_lossy(raw_id.as_wide());
         if is_blacklisted_app(&id) {
             continue;
         }
@@ -88,7 +88,7 @@ fn control_session_blocking(target_id: &str, do_pause: bool) -> bool {
         let Ok(raw_id) = session.SourceAppUserModelId() else {
             continue;
         };
-        let id = raw_id.to_string();
+        let id = String::from_utf16_lossy(raw_id.as_wide());
         if is_blacklisted_app(&id) {
             continue;
         }

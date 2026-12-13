@@ -89,56 +89,59 @@ unsafe fn find_and_apply<T, F>(needle: &str, f: &mut F) -> Option<T>
 where
     F: FnMut(&ISimpleAudioVolume) -> Option<T>,
 {
-    let enumerator: IMMDeviceEnumerator =
-        CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
-    let device = enumerator
-        .GetDefaultAudioEndpoint(eRender, eMultimedia)
-        .ok()?;
-    let manager: IAudioSessionManager2 = device.Activate(CLSCTX_ALL, None).ok()?;
-    let session_enum = manager.GetSessionEnumerator().ok()?;
-    let count = session_enum.GetCount().ok()?;
+    unsafe {
+        let enumerator: IMMDeviceEnumerator =
+            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
+        let device = enumerator
+            .GetDefaultAudioEndpoint(eRender, eMultimedia)
+            .ok()?;
+        let manager: IAudioSessionManager2 = device.Activate(CLSCTX_ALL, None).ok()?;
+        let session_enum = manager.GetSessionEnumerator().ok()?;
+        let count = session_enum.GetCount().ok()?;
 
-    for i in 0..count {
-        let Ok(ctrl) = session_enum.GetSession(i) else {
-            continue;
-        };
-        let Ok(ctrl2): Result<IAudioSessionControl2, _> = ctrl.cast() else {
-            continue;
-        };
-        let Ok(pid) = ctrl2.GetProcessId() else {
-            continue;
-        };
-        if pid == 0 {
-            continue;
-        }
-        if let Some(proc_name) = process_name_for_pid(pid) {
-            if proc_name.to_ascii_lowercase().contains(needle) {
-                if let Ok(simple_vol) = ctrl.cast::<ISimpleAudioVolume>() {
-                    return f(&simple_vol);
-                }
+        for i in 0..count {
+            let Ok(ctrl) = session_enum.GetSession(i) else {
+                continue;
+            };
+            let Ok(ctrl2): Result<IAudioSessionControl2, _> = ctrl.cast() else {
+                continue;
+            };
+            let Ok(pid) = ctrl2.GetProcessId() else {
+                continue;
+            };
+            if pid == 0 {
+                continue;
+            }
+            if let Some(proc_name) = process_name_for_pid(pid)
+                && proc_name.to_ascii_lowercase().contains(needle)
+                && let Ok(simple_vol) = ctrl.cast::<ISimpleAudioVolume>()
+            {
+                return f(&simple_vol);
             }
         }
+        None
     }
-    None
 }
 
 unsafe fn process_name_for_pid(pid: u32) -> Option<String> {
-    let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
-    let mut buf = [0u16; 512];
-    let mut len = buf.len() as u32;
-    let ok = QueryFullProcessImageNameW(
-        handle,
-        PROCESS_NAME_FORMAT(0),
-        windows::core::PWSTR(buf.as_mut_ptr()),
-        &mut len,
-    )
-    .is_ok();
-    let _ = windows::Win32::Foundation::CloseHandle(handle);
-    if !ok || len == 0 {
-        return None;
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut buf = [0u16; 512];
+        let mut len = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(
+            handle,
+            PROCESS_NAME_FORMAT(0),
+            windows::core::PWSTR(buf.as_mut_ptr()),
+            &mut len,
+        )
+        .is_ok();
+        let _ = windows::Win32::Foundation::CloseHandle(handle);
+        if !ok || len == 0 {
+            return None;
+        }
+        let path = String::from_utf16_lossy(&buf[..len as usize]);
+        path.rsplit(['\\', '/']).next().map(ToString::to_string)
     }
-    let path = String::from_utf16_lossy(&buf[..len as usize]);
-    path.rsplit(['\\', '/']).next().map(ToString::to_string)
 }
 
 fn extract_exe_stem(app_hint: &str) -> String {
