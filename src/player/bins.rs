@@ -1,0 +1,204 @@
+//! Managed `bin/` directory for plug-and-play `yt-dlp`, `deno`, and `mpv` detection/updating.
+
+use std::ffi::OsString;
+use std::fs;
+use std::io::Cursor;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::time::Duration;
+use tokio::process::Command;
+use tracing::info;
+
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+#[derive(Debug, Clone)]
+pub struct EngineStatus {
+    pub yt_dlp_path: Option<String>,
+    pub deno_path: Option<String>,
+    pub mpv_path: Option<String>,
+}
+
+impl EngineStatus {
+    pub fn summary(&self) -> String {
+        let mark = |p: &Option<String>| if p.is_some() { "✓" } else { "✗" };
+        format!(
+            "{} yt-dlp   {} deno (JS)   {} mpv",
+            mark(&self.yt_dlp_path),
+            mark(&self.deno_path),
+            mark(&self.mpv_path)
+        )
+    }
+}
+
+pub fn bin_dir(config_dir: &Path) -> PathBuf {
+    config_dir.join("bin")
+}
+
+pub fn exe_name(base: &str) -> String {
+    if cfg!(windows) {
+        format!("{base}.exe")
+    } else {
+        base.to_string()
+    }
+}
+
+/// Prepend `bin_dir` to the current `PATH` so `yt-dlp` finds `deno` and `mpv` finds `yt-dlp`.
+pub fn prepend_bin_to_path(bin_dir: &Path) -> OsString {
+    let mut paths = vec![bin_dir.to_path_buf()];
+    if let Some(existing) = std::env::var_os("PATH") {
+        paths.extend(std::env::split_paths(&existing));
+    }
+    std::env::join_paths(paths).unwrap_or_else(|_| OsString::from(bin_dir))
+}
+
+async fn probe_tool(bin_dir: &Path, name: &str) -> Option<String> {
+    let local = bin_dir.join(exe_name(name));
+    if local.exists() {
+        return Some(local.to_string_lossy().into_owned());
+    }
+
+    let mut cmd = Command::new(name);
+    cmd.arg("--version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    if tokio::time::timeout(Duration::from_secs(3), cmd.status())
+        .await
+        .is_ok_and(|r| r.is_ok_and(|s| s.success()))
+    {
+        Some(name.to_string())
+    } else {
+        None
+    }
+}
+
+pub async fn check_engine_status(config_dir: &Path) -> EngineStatus {
+    let dir = bin_dir(config_dir);
+    let (yt_dlp_path, deno_path, mpv_path) = tokio::join!(
+        probe_tool(&dir, "yt-dlp"),
+        probe_tool(&dir, "deno"),
+        probe_tool(&dir, "mpv"),
+    );
+    EngineStatus {
+        yt_dlp_path,
+        deno_path,
+        mpv_path,
+    }
+}
+
+/// Download/update official `yt-dlp` and `deno` binaries into `<config_dir>/bin/`.
+pub async fn download_or_update_yt_dlp_and_deno(
+    config_dir: &Path,
+    proxy_url: Option<&str>,
+) -> Result<String, String> {
+    let dir = bin_dir(config_dir);
+    fs::create_dir_all(&dir).map_err(|e| format!("Не удалось создать папку bin: {e}"))?;
+
+    let mut builder = reqwest::Client::builder()
+        .timeout(Duration::from_secs(120))
+        .user_agent("twitch-musicbot/0.2");
+    if let Some(p) = proxy_url
+        && !p.trim().is_empty()
+        && let Ok(proxy) = reqwest::Proxy::all(p.trim())
+    {
+        builder = builder.proxy(proxy);
+    }
+    let client = builder
+        .build()
+        .map_err(|e| format!("Ошибка HTTP-клиента: {e}"))?;
+
+    // 1. Download latest yt-dlp
+    let ytdlp_url = if cfg!(windows) {
+        "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe"
+    } else {
+        "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp"
+    };
+    let ytdlp_dest = dir.join(exe_name("yt-dlp"));
+    info!("Скачиваю yt-dlp -> {}", ytdlp_dest.display());
+    let bytes = client
+        .get(ytdlp_url)
+        .send()
+        .await
+        .map_err(|e| format!("Не удалось скачать yt-dlp: {e}"))?
+        .error_for_status()
+        .map_err(|e| format!("GitHub вернул ошибку для yt-dlp: {e}"))?
+        .bytes()
+        .await
+        .map_err(|e| format!("Ошибка чтения yt-dlp: {e}"))?;
+    fs::write(&ytdlp_dest, &bytes).map_err(|e| format!("Ошибка записи yt-dlp: {e}"))?;
+    make_executable(&ytdlp_dest);
+
+    // 2. Download latest deno (ZIP archive containing single deno binary)
+    let deno_url = if cfg!(windows) {
+        "https://github.com/denoland/deno/releases/latest/download/deno-x86_64-pc-windows-msvc.zip"
+    } else {
+        "https://github.com/denoland/deno/releases/latest/download/deno-x86_64-unknown-linux-gnu.zip"
+    };
+    let deno_dest = dir.join(exe_name("deno"));
+    info!("Скачиваю deno -> {}", deno_dest.display());
+    let zip_bytes = client
+        .get(deno_url)
+        .send()
+        .await
+        .map_err(|e| format!("Не удалось скачать deno: {e}"))?
+        .error_for_status()
+        .map_err(|e| format!("GitHub вернул ошибку для deno: {e}"))?
+        .bytes()
+        .await
+        .map_err(|e| format!("Ошибка чтения deno: {e}"))?;
+
+    extract_single_binary_from_zip(&zip_bytes, &exe_name("deno"), &deno_dest)?;
+    make_executable(&deno_dest);
+
+    let status = check_engine_status(config_dir).await;
+    if status.mpv_path.is_none() {
+        Ok(format!(
+            "yt-dlp и deno обновлены! Осталось установить mpv (или положить mpv.exe в {}).",
+            dir.display()
+        ))
+    } else {
+        Ok("Готово! yt-dlp и deno обновлены, mpv найден — движок полностью готов.".to_string())
+    }
+}
+
+fn extract_single_binary_from_zip(
+    zip_bytes: &[u8],
+    target_filename: &str,
+    dest: &Path,
+) -> Result<(), String> {
+    let reader = Cursor::new(zip_bytes);
+    let mut archive =
+        zip::ZipArchive::new(reader).map_err(|e| format!("Ошибка распаковки ZIP: {e}"))?;
+    for i in 0..archive.len() {
+        let mut file = archive
+            .by_index(i)
+            .map_err(|e| format!("Ошибка чтения архива: {e}"))?;
+        if file.name().is_ok_and(|n| n.ends_with(target_filename)) {
+            let mut out =
+                fs::File::create(dest).map_err(|e| format!("Ошибка создания файла: {e}"))?;
+            std::io::copy(&mut file, &mut out)
+                .map_err(|e| format!("Ошибка распаковки бинарника: {e}"))?;
+            return Ok(());
+        }
+    }
+    Err(format!("Файл {target_filename} не найден внутри ZIP-архива."))
+}
+
+#[cfg(unix)]
+fn make_executable(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    if let Ok(meta) = fs::metadata(path) {
+        let mut perms = meta.permissions();
+        perms.set_mode(0o755);
+        let _ = fs::set_permissions(path, perms);
+    }
+}
+
+#[cfg(not(unix))]
+fn make_executable(_path: &Path) {}

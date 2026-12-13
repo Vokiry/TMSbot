@@ -1,4 +1,4 @@
-import { Button, ComboBox, LineEdit, CheckBox, Slider, TabWidget } from "std-widgets.slint";
+import { Button, ComboBox, LineEdit, CheckBox, Slider, TabWidget, ListView } from "std-widgets.slint";
 
 global Palette {
     // Catppuccin Mocha
@@ -25,6 +25,7 @@ export component AppTray inherits SystemTrayIcon {
 
     callback open-window();
     callback test-pause();
+    callback skip-track();
     callback quit-app();
 
     clicked => { open-window(); }
@@ -33,6 +34,10 @@ export component AppTray inherits SystemTrayIcon {
         MenuItem {
             title: "Открыть окно";
             activated => { open-window(); }
+        }
+        MenuItem {
+            title: "Пропустить трек";
+            activated => { skip-track(); }
         }
         MenuItem {
             title: "Тест паузы";
@@ -48,10 +53,10 @@ export component AppTray inherits SystemTrayIcon {
 
 export component AppWindow inherits Window {
     title: "Twitch Music Stack";
-    preferred-width: 650px;
-    preferred-height: 575px;
-    min-width: 590px;
-    min-height: 530px;
+    preferred-width: 680px;
+    preferred-height: 610px;
+    min-width: 610px;
+    min-height: 550px;
     background: Palette.base;
 
     // Live status properties
@@ -60,7 +65,7 @@ export component AppWindow inherits Window {
     in property <bool> obs-connected: false;
     in property <string> obs-status-text: "Не подключено";
     in property <float> current-level-db: -60.0;
-    in property <float> meter-progress: 0.0; // 0.0..1.0
+    in property <float> meter-progress: 0.0;
 
     // Background player selection
     in property <[string]> player-list: ["Авто (SMTC / MPRIS)"];
@@ -82,11 +87,32 @@ export component AppWindow inherits Window {
     in-out property <float> release-db: -45.0;
     in-out property <float> release-delay-sec: 3.0;
 
-    // Stage 2: YouTube / RU Network settings
+    // Twitch & Queue state
+    in-out property <string> twitch-client-id: "";
+    in property <bool> twitch-logged-in: false;
+    in property <string> twitch-account-text: "Не авторизован";
+    in property <bool> twitch-auth-busy: false;
+    in property <bool> bot-running: false;
+    in property <string> bot-status-text: "Бот остановлен";
+    in-out property <bool> enable-channel-points: true;
+    in-out property <bool> enable-chat-commands: true;
+    in-out property <bool> allow-text-search: true;
+    in-out property <bool> auto-refund-on-error: true;
+    in-out property <float> player-volume: 85.0;
+    in property <string> now-playing-text: "Ничего не играет";
+    in property <[string]> queue-items: [];
+    in property <string> dock-url-text: "http://127.0.0.1:17455/dock";
+    in property <string> overlay-url-text: "http://127.0.0.1:17455/overlay";
+
+    // YouTube / RU Network & Engine state
     in-out property <int> youtube-transport-index: 0;
     in-out property <string> custom-proxy-url: "";
+    in-out property <int> cookies-browser-index: 0;
     in property <bool> youtube-diag-busy: false;
     in property <string> proxy-detect-text: "Нажмите «Проверить YouTube» — приложение само проверит прямой доступ, Userspace TLS-Split и локальные прокси.";
+    in property <string> engine-status-text: "Проверка yt-dlp / deno / mpv...";
+    in property <bool> engine-update-busy: false;
+    in property <string> engine-update-msg: "";
 
     // Callbacks into Rust
     callback refresh-players();
@@ -97,6 +123,12 @@ export component AppWindow inherits Window {
     callback settings-changed();
     callback detect-local-proxy();
     callback probe-youtube();
+    callback twitch-login();
+    callback twitch-logout();
+    callback toggle-bot();
+    callback skip-track();
+    callback clear-queue();
+    callback update-engine();
 
     VerticalLayout {
         padding: 16px;
@@ -165,6 +197,7 @@ export component AppWindow inherits Window {
         TabWidget {
             vertical-stretch: 1;
 
+            // TAB 1: OBS Auto-Pause
             Tab {
                 title: "Авто-пауза (OBS)";
 
@@ -172,7 +205,6 @@ export component AppWindow inherits Window {
                     padding: 12px;
                     spacing: 12px;
 
-                    // Step 1: Background Player
                     Rectangle {
                         border-radius: 8px;
                         background: Palette.mantle;
@@ -229,7 +261,6 @@ export component AppWindow inherits Window {
                         }
                     }
 
-                    // Step 2: OBS WebSocket
                     Rectangle {
                         border-radius: 8px;
                         background: Palette.mantle;
@@ -352,8 +383,189 @@ export component AppWindow inherits Window {
                 }
             }
 
+            // TAB 2: Built-in Twitch Song Requests + Queue + OBS Dock/Overlay URLs
             Tab {
-                title: "YouTube и Заказы (РФ)";
+                title: "Заказы Twitch";
+
+                VerticalLayout {
+                    padding: 12px;
+                    spacing: 10px;
+
+                    Rectangle {
+                        border-radius: 8px;
+                        background: Palette.mantle;
+                        border-width: 1px;
+                        border-color: Palette.surface0;
+
+                        VerticalLayout {
+                            padding: 12px;
+                            spacing: 8px;
+
+                            HorizontalLayout {
+                                spacing: 8px;
+                                Text {
+                                    text: "Аккаунт Twitch (Device Code Flow)";
+                                    color: Palette.text;
+                                    font-size: 14px;
+                                    font-weight: 600;
+                                    horizontal-stretch: 1;
+                                    vertical-alignment: center;
+                                }
+                                Text {
+                                    text: twitch-account-text;
+                                    color: twitch-logged-in ? Palette.green : Palette.subtext0;
+                                    font-size: 12px;
+                                    vertical-alignment: center;
+                                }
+                            }
+
+                            HorizontalLayout {
+                                spacing: 8px;
+                                LineEdit {
+                                    horizontal-stretch: 1;
+                                    text <=> twitch-client-id;
+                                    placeholder-text: "Twitch Public Client ID";
+                                    edited => { settings-changed(); }
+                                }
+                                if !twitch-logged-in : Button {
+                                    text: twitch-auth-busy ? "Ожидание..." : "Войти в Twitch";
+                                    primary: true;
+                                    enabled: !twitch-auth-busy;
+                                    clicked => { twitch-login(); }
+                                }
+                                if twitch-logged-in : Button {
+                                    text: "Выйти";
+                                    clicked => { twitch-logout(); }
+                                }
+                                Button {
+                                    text: bot-running ? "Остановить бота" : "Запустить бота";
+                                    primary: twitch-logged-in && !bot-running;
+                                    enabled: twitch-logged-in;
+                                    clicked => { toggle-bot(); }
+                                }
+                            }
+
+                            HorizontalLayout {
+                                spacing: 14px;
+                                CheckBox {
+                                    text: "Баллы канала";
+                                    checked <=> enable-channel-points;
+                                    toggled => { settings-changed(); }
+                                }
+                                CheckBox {
+                                    text: "Чат (!sr / !skip)";
+                                    checked <=> enable-chat-commands;
+                                    toggled => { settings-changed(); }
+                                }
+                                CheckBox {
+                                    text: "Поиск по названию";
+                                    checked <=> allow-text-search;
+                                    toggled => { settings-changed(); }
+                                }
+                                CheckBox {
+                                    text: "Возврат баллов";
+                                    checked <=> auto-refund-on-error;
+                                    toggled => { settings-changed(); }
+                                }
+                            }
+
+                            HorizontalLayout {
+                                spacing: 10px;
+                                Text {
+                                    text: "Громкость заказов: " + Math.round(player-volume) + "%";
+                                    color: Palette.subtext0;
+                                    font-size: 11px;
+                                    width: 145px;
+                                    vertical-alignment: center;
+                                }
+                                Slider {
+                                    horizontal-stretch: 1;
+                                    minimum: 10.0;
+                                    maximum: 100.0;
+                                    value <=> player-volume;
+                                    released => { settings-changed(); }
+                                }
+                                Text {
+                                    text: bot-status-text;
+                                    color: bot-running ? Palette.mauve : Palette.subtext0;
+                                    font-size: 11px;
+                                    vertical-alignment: center;
+                                }
+                            }
+                        }
+                    }
+
+                    // Live Queue + OBS Dock / Overlay links
+                    Rectangle {
+                        border-radius: 8px;
+                        background: Palette.mantle;
+                        border-width: 1px;
+                        border-color: Palette.surface0;
+                        vertical-stretch: 1;
+
+                        VerticalLayout {
+                            padding: 12px;
+                            spacing: 8px;
+
+                            HorizontalLayout {
+                                spacing: 8px;
+                                Text {
+                                    text: now-playing-text;
+                                    color: Palette.text;
+                                    font-size: 13px;
+                                    font-weight: 600;
+                                    horizontal-stretch: 1;
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                }
+                                Button {
+                                    text: "Пропустить";
+                                    enabled: bot-running;
+                                    clicked => { skip-track(); }
+                                }
+                                Button {
+                                    text: "Очистить";
+                                    enabled: bot-running;
+                                    clicked => { clear-queue(); }
+                                }
+                            }
+
+                            ListView {
+                                vertical-stretch: 1;
+                                for line in queue-items : Rectangle {
+                                    height: 26px;
+                                    Text {
+                                        x: 6px;
+                                        text: line;
+                                        color: Palette.subtext0;
+                                        font-size: 12px;
+                                        vertical-alignment: center;
+                                        overflow: elide;
+                                    }
+                                }
+                            }
+
+                            HorizontalLayout {
+                                spacing: 12px;
+                                Text {
+                                    text: "OBS Dock: " + dock-url-text;
+                                    color: Palette.subtext0;
+                                    font-size: 11px;
+                                }
+                                Text {
+                                    text: "Overlay: " + overlay-url-text;
+                                    color: Palette.subtext0;
+                                    font-size: 11px;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // TAB 3: RU YouTube Transport & Media Engine
+            Tab {
+                title: "YouTube и Движок (РФ)";
 
                 VerticalLayout {
                     padding: 12px;
@@ -377,7 +589,7 @@ export component AppWindow inherits Window {
                             }
 
                             Text {
-                                text: "Применяется только к медиа-движку (без прав админа и без WinDivert — безопасно для античитов). Игры, OBS и Twitch работают напрямую.";
+                                text: "Без прав админа и без WinDivert (безопасно для античитов). VK Video, Rutube, OBS и Twitch идут напрямую.";
                                 color: Palette.subtext0;
                                 font-size: 11px;
                                 wrap: word-wrap;
@@ -414,6 +626,22 @@ export component AppWindow inherits Window {
                                 }
                             }
 
+                            HorizontalLayout {
+                                spacing: 10px;
+                                Text {
+                                    text: "Cookies браузера (антибот YouTube):";
+                                    color: Palette.subtext0;
+                                    font-size: 12px;
+                                    vertical-alignment: center;
+                                }
+                                ComboBox {
+                                    horizontal-stretch: 1;
+                                    model: ["Не использовать", "chrome", "edge", "firefox", "yandex"];
+                                    current-index <=> cookies-browser-index;
+                                    selected => { settings-changed(); }
+                                }
+                            }
+
                             Rectangle {
                                 border-radius: 6px;
                                 background: Palette.base;
@@ -433,6 +661,7 @@ export component AppWindow inherits Window {
                         }
                     }
 
+                    // Engine binaries card
                     Rectangle {
                         border-radius: 8px;
                         background: Palette.mantle;
@@ -441,19 +670,42 @@ export component AppWindow inherits Window {
 
                         VerticalLayout {
                             padding: 14px;
-                            spacing: 6px;
+                            spacing: 8px;
 
-                            Text {
-                                text: "Встроенный приём заказов Twitch (Этап 2.2)";
-                                color: Palette.text;
-                                font-size: 14px;
-                                font-weight: 600;
+                            HorizontalLayout {
+                                spacing: 8px;
+                                Text {
+                                    text: "Медиа-движок (yt-dlp + deno + mpv)";
+                                    color: Palette.text;
+                                    font-size: 14px;
+                                    font-weight: 600;
+                                    horizontal-stretch: 1;
+                                    vertical-alignment: center;
+                                }
+                                Text {
+                                    text: engine-status-text;
+                                    color: Palette.green;
+                                    font-size: 12px;
+                                    vertical-alignment: center;
+                                }
                             }
-                            Text {
-                                text: "Вход через Twitch в 2 клика (Public Client), баллы канала + !sr, мультиисточники (YouTube / VK Video / Rutube / поиск) и автозагрузка mpv + yt-dlp + deno будут подключены на следующем шаге.";
-                                color: Palette.subtext0;
-                                font-size: 12px;
-                                wrap: word-wrap;
+
+                            HorizontalLayout {
+                                spacing: 10px;
+                                Button {
+                                    text: engine-update-busy ? "Скачивание..." : "Установить / обновить yt-dlp и deno";
+                                    primary: true;
+                                    enabled: !engine-update-busy;
+                                    clicked => { update-engine(); }
+                                }
+                                Text {
+                                    horizontal-stretch: 1;
+                                    text: engine-update-msg;
+                                    color: Palette.subtext0;
+                                    font-size: 11px;
+                                    vertical-alignment: center;
+                                    wrap: word-wrap;
+                                }
                             }
                         }
                     }

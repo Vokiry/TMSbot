@@ -2,16 +2,23 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod bot_runner;
 mod config;
 mod media;
 mod network;
+mod player;
 mod state;
 mod triggers;
+mod web;
 
+use crate::bot_runner::{run_twitch_bot, BotUiUpdate};
 use crate::config::{AppConfig, YoutubeTransportMode};
 use crate::media::{MediaController, PlayerSession};
+use crate::player::bins::{check_engine_status, download_or_update_yt_dlp_and_deno};
 use crate::state::{PauseAction, PauseGuard};
 use crate::triggers::obs_ws::{run_obs_session, ObsEvent};
+use crate::triggers::twitch::auth::TwitchAuth;
+use crate::web::{start_web_server, ControlCommand, LiveSnapshot, WebState};
 
 use slint::{
     CloseRequestResponse, ComponentHandle, Image, ModelRc, Rgba8Pixel, SharedPixelBuffer,
@@ -25,16 +32,20 @@ use tracing::{info, warn};
 
 slint::include_modules!();
 
+const COOKIE_BROWSERS: &[&str] = &["", "chrome", "edge", "firefox", "yandex"];
+
 struct SharedRuntime {
     config: AppConfig,
     players: Vec<PlayerSession>,
     obs_sources: Vec<String>,
     obs_stop_tx: Option<oneshot::Sender<()>>,
+    bot_stop_tx: Option<oneshot::Sender<()>>,
+    bot_cmd_tx: Option<mpsc::UnboundedSender<ControlCommand>>,
     guard: PauseGuard,
     last_meter_ui_update: Instant,
 }
 
-/// Generate a crisp 32x32 Catppuccin Mocha tray icon (Mauve badge with a dark play triangle).
+/// Generate a crisp 32x32 Catppuccin Mocha tray icon (Mauve circular badge with a dark play glyph).
 fn build_tray_icon_image() -> Image {
     const SIZE: u32 = 32;
     let mut buf = SharedPixelBuffer::<Rgba8Pixel>::new(SIZE, SIZE);
@@ -56,17 +67,21 @@ fn build_tray_icon_image() -> Image {
                 continue;
             }
 
-            // Simple centered play triangle inside the circular badge
             let px = x as f32;
             let py = y as f32;
-            let in_play = (12.0..=23.0).contains(&px)
-                && (py - 15.5).abs() <= (23.0 - px) * 0.65;
-
+            let in_play = (12.0..=23.0).contains(&px) && (py - 15.5).abs() <= (23.0 - px) * 0.65;
             pixels[idx] = if in_play { base } else { mauve };
         }
     }
 
     Image::from_rgba8(buf)
+}
+
+fn cookie_browser_to_index(name: &str) -> i32 {
+    COOKIE_BROWSERS
+        .iter()
+        .position(|b| b.eq_ignore_ascii_case(name.trim()))
+        .unwrap_or(0) as i32
 }
 
 fn main() -> Result<(), slint::PlatformError> {
@@ -87,6 +102,7 @@ fn main() -> Result<(), slint::PlatformError> {
     let config_dir = AppConfig::default_config_dir();
     let config_path = AppConfig::default_config_path();
     let state_file = config_dir.join("paused_by_us.json");
+    let token_path = config_dir.join("tokens.json");
     let cfg = AppConfig::load_or_default(&config_path);
 
     let media = Arc::new(tokio::sync::Mutex::new(MediaController::new(
@@ -95,7 +111,7 @@ fn main() -> Result<(), slint::PlatformError> {
         cfg.media.fade_duration_ms,
     )));
 
-    // Fail-open recovery: if previous run crashed while pausing background music, resume it now.
+    // Fail-open recovery if previous run exited while background music was paused
     if let Some(prev_player) = PauseGuard::check_fail_open_recovery(&state_file) {
         warn!("Обнаружен незакрытый флаг паузы для '{prev_player}' — возобновляю музыку.");
         let media_clone = Arc::clone(&media);
@@ -117,9 +133,33 @@ fn main() -> Result<(), slint::PlatformError> {
         players: Vec::new(),
         obs_sources: Vec::new(),
         obs_stop_tx: None,
+        bot_stop_tx: None,
+        bot_cmd_tx: None,
         guard,
         last_meter_ui_update: Instant::now() - Duration::from_secs(1),
     }));
+
+    // Local OBS Custom Dock & Now Playing Overlay HTTP server
+    let overlay_state = Arc::new(Mutex::new(LiveSnapshot::default()));
+    let (web_cmd_tx, mut web_cmd_rx) = mpsc::unbounded_channel();
+    {
+        let shared_bridge = Arc::clone(&shared);
+        rt.spawn(async move {
+            while let Some(cmd) = web_cmd_rx.recv().await {
+                if let Some(ref tx) = shared_bridge.lock().unwrap().bot_cmd_tx {
+                    let _ = tx.send(cmd);
+                }
+            }
+        });
+    }
+    {
+        let port = cfg.http_port;
+        let state = WebState {
+            snapshot: Arc::clone(&overlay_state),
+            cmd_tx: web_cmd_tx.clone(),
+        };
+        rt.spawn(start_web_server(port, state));
+    }
 
     let ui = AppWindow::new()?;
     let tray = AppTray::new()?;
@@ -137,8 +177,46 @@ fn main() -> Result<(), slint::PlatformError> {
     ui.set_release_delay_sec(cfg.obs.release_delay_sec);
     ui.set_youtube_transport_index(cfg.network.youtube_transport.to_index());
     ui.set_custom_proxy_url(cfg.network.proxy_url.clone().into());
+    ui.set_cookies_browser_index(cookie_browser_to_index(&cfg.network.cookies_browser));
 
-    // Helper: refresh player list asynchronously
+    ui.set_twitch_client_id(cfg.twitch.client_id.clone().into());
+    ui.set_enable_channel_points(cfg.twitch.enable_channel_points);
+    ui.set_enable_chat_commands(cfg.twitch.enable_chat_commands);
+    ui.set_allow_text_search(cfg.twitch.allow_text_search);
+    ui.set_auto_refund_on_error(cfg.twitch.auto_refund_on_error);
+    ui.set_player_volume(cfg.twitch.player_volume as f32);
+    ui.set_dock_url_text(format!("http://127.0.0.1:{}/dock", cfg.http_port).into());
+    ui.set_overlay_url_text(format!("http://127.0.0.1:{}/overlay", cfg.http_port).into());
+
+    // Check existing stored Twitch token
+    {
+        let auth = TwitchAuth::new(
+            cfg.twitch.client_id.clone(),
+            cfg.twitch.client_secret.clone(),
+            token_path.clone(),
+        );
+        if let Some(stored) = auth.stored() {
+            ui.set_twitch_logged_in(true);
+            ui.set_twitch_account_text(format!("@{}", stored.login).into());
+        }
+    }
+
+    // Check engine binaries on startup
+    {
+        let cdir = config_dir.clone();
+        let ui_weak = ui.as_weak();
+        rt.spawn(async move {
+            let status = check_engine_status(&cdir).await;
+            let text = status.summary();
+            let _ = slint::invoke_from_event_loop(move || {
+                if let Some(ui) = ui_weak.upgrade() {
+                    ui.set_engine_status_text(text.into());
+                }
+            });
+        });
+    }
+
+    // Helper: refresh background player list
     let trigger_refresh_players = {
         let rt = Arc::clone(&rt);
         let media = Arc::clone(&media);
@@ -177,7 +255,7 @@ fn main() -> Result<(), slint::PlatformError> {
         }
     };
 
-    // Helper: test pause (shared between main window button and tray menu)
+    // Helper: test pause
     let trigger_test_pause = {
         let rt = Arc::clone(&rt);
         let media = Arc::clone(&media);
@@ -235,11 +313,12 @@ fn main() -> Result<(), slint::PlatformError> {
         }
     };
 
-    // Helper: toggle OBS WebSocket connection (also used for auto-connect on startup)
+    // Helper: toggle OBS WebSocket connection
     let trigger_obs_toggle = {
         let rt = Arc::clone(&rt);
         let shared = Arc::clone(&shared);
         let media = Arc::clone(&media);
+        let overlay_state = Arc::clone(&overlay_state);
         let config_path = config_path.clone();
         let ui_weak = ui.as_weak();
         let tray_weak = tray.as_weak();
@@ -247,7 +326,6 @@ fn main() -> Result<(), slint::PlatformError> {
         move || {
             let Some(ui) = ui_weak.upgrade() else { return };
 
-            // Disconnect if already connected
             {
                 let mut st = shared.lock().unwrap();
                 if let Some(stop_tx) = st.obs_stop_tx.take() {
@@ -278,6 +356,7 @@ fn main() -> Result<(), slint::PlatformError> {
 
             let shared_ev = Arc::clone(&shared);
             let media_ev = Arc::clone(&media);
+            let overlay_ev = Arc::clone(&overlay_state);
             let ui_weak_ev = ui_weak.clone();
             let tray_weak_ev = tray_weak.clone();
 
@@ -285,6 +364,7 @@ fn main() -> Result<(), slint::PlatformError> {
                 while let Some(event) = ev_rx.recv().await {
                     match event {
                         ObsEvent::Connected { inputs } => {
+                            overlay_ev.lock().unwrap().obs_connected = true;
                             let (labels, selected_idx) = {
                                 let mut st = shared_ev.lock().unwrap();
                                 st.obs_sources = inputs.clone();
@@ -325,6 +405,7 @@ fn main() -> Result<(), slint::PlatformError> {
                             });
                         }
                         ObsEvent::Disconnected { reason } => {
+                            overlay_ev.lock().unwrap().obs_connected = false;
                             shared_ev.lock().unwrap().obs_stop_tx = None;
                             let ui_w = ui_weak_ev.clone();
                             let tray_w = tray_weak_ev.clone();
@@ -383,6 +464,7 @@ fn main() -> Result<(), slint::PlatformError> {
                                     };
                                     if let Some(id) = paused_id {
                                         shared_ev.lock().unwrap().guard.mark_paused(id);
+                                        overlay_ev.lock().unwrap().paused_by_bot = true;
                                         let ui_w = ui_weak_ev.clone();
                                         let tray_w = tray_weak_ev.clone();
                                         let _ = slint::invoke_from_event_loop(move || {
@@ -406,6 +488,7 @@ fn main() -> Result<(), slint::PlatformError> {
                                         ctrl.resume(&preferred_player).await
                                     };
                                     shared_ev.lock().unwrap().guard.mark_resumed();
+                                    overlay_ev.lock().unwrap().paused_by_bot = false;
                                     let status = if resumed {
                                         "Фоновая музыка возобновлена"
                                     } else {
@@ -434,10 +517,9 @@ fn main() -> Result<(), slint::PlatformError> {
         }
     };
 
-    // Initial player scan on startup
     trigger_refresh_players();
 
-    // Wire tray callbacks
+    // Tray callbacks
     {
         let ui_weak = ui.as_weak();
         tray.on_open_window(move || {
@@ -446,16 +528,23 @@ fn main() -> Result<(), slint::PlatformError> {
             }
         });
     }
+    tray.on_test_pause(trigger_test_pause.clone());
     {
-        let test_fn = trigger_test_pause.clone();
-        tray.on_test_pause(test_fn);
+        let tx = web_cmd_tx.clone();
+        tray.on_skip_track(move || {
+            let _ = tx.send(ControlCommand::Skip);
+        });
     }
     {
         let tray_weak = tray.as_weak();
         let shared = Arc::clone(&shared);
         tray.on_quit_app(move || {
-            if let Some(stop_tx) = shared.lock().unwrap().obs_stop_tx.take() {
-                let _ = stop_tx.send(());
+            let mut st = shared.lock().unwrap();
+            if let Some(tx) = st.obs_stop_tx.take() {
+                let _ = tx.send(());
+            }
+            if let Some(tx) = st.bot_stop_tx.take() {
+                let _ = tx.send(());
             }
             if let Some(tr) = tray_weak.upgrade() {
                 tr.set_tray_visible(false);
@@ -464,7 +553,7 @@ fn main() -> Result<(), slint::PlatformError> {
         });
     }
 
-    // Close button hides to tray if minimize_to_tray is enabled
+    // Window close -> tray
     {
         let shared = Arc::clone(&shared);
         let tray_weak = tray.as_weak();
@@ -474,8 +563,12 @@ fn main() -> Result<(), slint::PlatformError> {
                 info!("Сворачиваю окно в системный трей.");
                 CloseRequestResponse::HideWindow
             } else {
-                if let Some(stop_tx) = shared.lock().unwrap().obs_stop_tx.take() {
-                    let _ = stop_tx.send(());
+                let mut st = shared.lock().unwrap();
+                if let Some(tx) = st.obs_stop_tx.take() {
+                    let _ = tx.send(());
+                }
+                if let Some(tx) = st.bot_stop_tx.take() {
+                    let _ = tx.send(());
                 }
                 if let Some(tr) = tray_weak.upgrade() {
                     tr.set_tray_visible(false);
@@ -486,9 +579,22 @@ fn main() -> Result<(), slint::PlatformError> {
         });
     }
 
-    // Wire main window callbacks
     ui.on_refresh_players(trigger_refresh_players);
     ui.on_test_pause(trigger_test_pause);
+    ui.on_toggle_obs_connection(trigger_obs_toggle.clone());
+
+    {
+        let tx = web_cmd_tx.clone();
+        ui.on_skip_track(move || {
+            let _ = tx.send(ControlCommand::Skip);
+        });
+    }
+    {
+        let tx = web_cmd_tx.clone();
+        ui.on_clear_queue(move || {
+            let _ = tx.send(ControlCommand::ClearQueue);
+        });
+    }
 
     {
         let shared = Arc::clone(&shared);
@@ -524,6 +630,15 @@ fn main() -> Result<(), slint::PlatformError> {
             let delay_sec = ui.get_release_delay_sec();
             let yt_mode = YoutubeTransportMode::from_index(ui.get_youtube_transport_index());
             let proxy_url = ui.get_custom_proxy_url().to_string();
+            let cookie_idx = ui.get_cookies_browser_index().max(0) as usize;
+            let cookies_browser = COOKIE_BROWSERS.get(cookie_idx).copied().unwrap_or("").to_string();
+
+            let client_id = ui.get_twitch_client_id().to_string();
+            let enable_cp = ui.get_enable_channel_points();
+            let enable_chat = ui.get_enable_chat_commands();
+            let allow_search = ui.get_allow_text_search();
+            let auto_refund = ui.get_auto_refund_on_error();
+            let volume = ui.get_player_volume().clamp(10.0, 100.0) as u8;
 
             let kopuz_path = {
                 let mut st = shared.lock().unwrap();
@@ -535,6 +650,13 @@ fn main() -> Result<(), slint::PlatformError> {
                 st.config.obs.release_delay_sec = delay_sec;
                 st.config.network.youtube_transport = yt_mode;
                 st.config.network.proxy_url = proxy_url;
+                st.config.network.cookies_browser = cookies_browser;
+                st.config.twitch.client_id = client_id;
+                st.config.twitch.enable_channel_points = enable_cp;
+                st.config.twitch.enable_chat_commands = enable_chat;
+                st.config.twitch.allow_text_search = allow_search;
+                st.config.twitch.auto_refund_on_error = auto_refund;
+                st.config.twitch.player_volume = volume;
                 st.guard
                     .update_thresholds(trigger_db, release_db, Duration::from_secs_f32(delay_sec));
                 let _ = st.config.save(&config_path);
@@ -565,12 +687,205 @@ fn main() -> Result<(), slint::PlatformError> {
         });
     }
 
+    // Twitch Device Code Flow login
     {
-        let obs_toggle = trigger_obs_toggle.clone();
-        ui.on_toggle_obs_connection(obs_toggle);
+        let rt = Arc::clone(&rt);
+        let shared = Arc::clone(&shared);
+        let token_path = token_path.clone();
+        let config_path = config_path.clone();
+        let ui_weak = ui.as_weak();
+        ui.on_twitch_login(move || {
+            let Some(ui) = ui_weak.upgrade() else { return };
+            let client_id = ui.get_twitch_client_id().trim().to_string();
+            let client_secret = {
+                let mut st = shared.lock().unwrap();
+                st.config.twitch.client_id = client_id.clone();
+                let _ = st.config.save(&config_path);
+                st.config.twitch.client_secret.clone()
+            };
+
+            if client_id.is_empty() {
+                ui.set_bot_status_text("Введите Twitch Public Client ID перед входом.".into());
+                return;
+            }
+
+            ui.set_twitch_auth_busy(true);
+            ui.set_bot_status_text("Запрос кода авторизации Twitch...".into());
+
+            let token_path = token_path.clone();
+            let ui_weak = ui_weak.clone();
+            rt.spawn(async move {
+                let mut auth = TwitchAuth::new(client_id, client_secret, token_path);
+                let prompt = match auth.start_device_flow().await {
+                    Ok(p) => p,
+                    Err(err) => {
+                        let _ = slint::invoke_from_event_loop(move || {
+                            if let Some(ui) = ui_weak.upgrade() {
+                                ui.set_twitch_auth_busy(false);
+                                ui.set_bot_status_text(err.into());
+                            }
+                        });
+                        return;
+                    }
+                };
+
+                let _ = webbrowser::open(&prompt.verification_uri);
+                let code_msg = format!(
+                    "Откройте {} и введите код: {}",
+                    prompt.verification_uri, prompt.user_code
+                );
+                let ui_w = ui_weak.clone();
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(ui) = ui_w.upgrade() {
+                        ui.set_bot_status_text(code_msg.into());
+                    }
+                });
+
+                let res = auth.poll_device_token(&prompt).await;
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(ui) = ui_weak.upgrade() {
+                        ui.set_twitch_auth_busy(false);
+                        match res {
+                            Ok(stored) => {
+                                ui.set_twitch_logged_in(true);
+                                ui.set_twitch_account_text(format!("@{}", stored.login).into());
+                                ui.set_bot_status_text("Авторизация Twitch успешна!".into());
+                            }
+                            Err(err) => {
+                                ui.set_bot_status_text(err.into());
+                            }
+                        }
+                    }
+                });
+            });
+        });
     }
 
-    // Callback: detect local proxies
+    // Twitch logout
+    {
+        let shared = Arc::clone(&shared);
+        let token_path = token_path.clone();
+        let ui_weak = ui.as_weak();
+        ui.on_twitch_logout(move || {
+            let mut st = shared.lock().unwrap();
+            if let Some(tx) = st.bot_stop_tx.take() {
+                let _ = tx.send(());
+            }
+            let mut auth = TwitchAuth::new(
+                st.config.twitch.client_id.clone(),
+                st.config.twitch.client_secret.clone(),
+                token_path.clone(),
+            );
+            auth.clear();
+            if let Some(ui) = ui_weak.upgrade() {
+                ui.set_twitch_logged_in(false);
+                ui.set_twitch_account_text("Не авторизован".into());
+                ui.set_bot_status_text("Вы вышли из аккаунта Twitch".into());
+            }
+        });
+    }
+
+    // Toggle built-in Twitch bot
+    {
+        let rt = Arc::clone(&rt);
+        let shared = Arc::clone(&shared);
+        let media = Arc::clone(&media);
+        let overlay_state = Arc::clone(&overlay_state);
+        let config_dir = config_dir.clone();
+        let ui_weak = ui.as_weak();
+
+        ui.on_toggle_bot(move || {
+            {
+                let mut st = shared.lock().unwrap();
+                if let Some(stop_tx) = st.bot_stop_tx.take() {
+                    let _ = stop_tx.send(());
+                    st.bot_cmd_tx = None;
+                    return;
+                }
+            }
+
+            let cfg_snapshot = shared.lock().unwrap().config.clone();
+            let (stop_tx, stop_rx) = oneshot::channel();
+            let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+            let (ui_tx, mut ui_rx) = mpsc::unbounded_channel();
+
+            {
+                let mut st = shared.lock().unwrap();
+                st.bot_stop_tx = Some(stop_tx);
+                st.bot_cmd_tx = Some(cmd_tx);
+            }
+
+            rt.spawn(run_twitch_bot(
+                cfg_snapshot,
+                config_dir.clone(),
+                Arc::clone(&media),
+                Arc::clone(&overlay_state),
+                cmd_rx,
+                ui_tx,
+                stop_rx,
+            ));
+
+            let ui_weak_ev = ui_weak.clone();
+            let shared_ev = Arc::clone(&shared);
+            rt.spawn(async move {
+                while let Some(upd) = ui_rx.recv().await {
+                    let ui_w = ui_weak_ev.clone();
+                    match upd {
+                        BotUiUpdate::Status(text) => {
+                            let _ = slint::invoke_from_event_loop(move || {
+                                if let Some(ui) = ui_w.upgrade() {
+                                    ui.set_bot_status_text(text.into());
+                                }
+                            });
+                        }
+                        BotUiUpdate::Running(running) => {
+                            if !running {
+                                let mut st = shared_ev.lock().unwrap();
+                                st.bot_stop_tx = None;
+                                st.bot_cmd_tx = None;
+                            }
+                            let _ = slint::invoke_from_event_loop(move || {
+                                if let Some(ui) = ui_w.upgrade() {
+                                    ui.set_bot_running(running);
+                                }
+                            });
+                        }
+                        BotUiUpdate::QueueChanged {
+                            now_playing,
+                            queue_lines,
+                        } => {
+                            let model_items: Vec<SharedString> =
+                                queue_lines.into_iter().map(SharedString::from).collect();
+                            let _ = slint::invoke_from_event_loop(move || {
+                                if let Some(ui) = ui_w.upgrade() {
+                                    ui.set_now_playing_text(now_playing.into());
+                                    ui.set_queue_items(ModelRc::from(Rc::new(VecModel::from(
+                                        model_items,
+                                    ))));
+                                }
+                            });
+                        }
+                        BotUiUpdate::BackgroundPaused(paused) => {
+                            let _ = slint::invoke_from_event_loop(move || {
+                                if let Some(ui) = ui_w.upgrade() {
+                                    ui.set_is_paused_by_bot(paused);
+                                    if paused {
+                                        ui.set_status_text(
+                                            "Фоновая музыка на паузе (играет заказ Twitch)".into(),
+                                        );
+                                    } else {
+                                        ui.set_status_text("Фоновая музыка возобновлена".into());
+                                    }
+                                }
+                            });
+                        }
+                    }
+                }
+            });
+        });
+    }
+
+    // Detect local proxies
     {
         let rt = Arc::clone(&rt);
         let shared = Arc::clone(&shared);
@@ -615,7 +930,7 @@ fn main() -> Result<(), slint::PlatformError> {
         });
     }
 
-    // Callback: one-click YouTube diagnostic probe
+    // One-click YouTube diagnostic probe
     {
         let rt = Arc::clone(&rt);
         let shared = Arc::clone(&shared);
@@ -662,7 +977,41 @@ fn main() -> Result<(), slint::PlatformError> {
         });
     }
 
-    // Auto-connect to OBS on startup if enabled
+    // 1-click download/update yt-dlp + deno
+    {
+        let rt = Arc::clone(&rt);
+        let shared = Arc::clone(&shared);
+        let config_dir = config_dir.clone();
+        let ui_weak = ui.as_weak();
+        ui.on_update_engine(move || {
+            let Some(ui) = ui_weak.upgrade() else { return };
+            ui.set_engine_update_busy(true);
+            ui.set_engine_update_msg("Скачиваю свежие yt-dlp и deno с GitHub...".into());
+
+            let proxy = shared.lock().unwrap().config.network.proxy_url.clone();
+            let cdir = config_dir.clone();
+            let ui_weak = ui_weak.clone();
+
+            rt.spawn(async move {
+                let proxy_opt = (!proxy.trim().is_empty()).then_some(proxy.as_str());
+                let res = download_or_update_yt_dlp_and_deno(&cdir, proxy_opt).await;
+                let status = check_engine_status(&cdir).await;
+                let status_line = status.summary();
+
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(ui) = ui_weak.upgrade() {
+                        ui.set_engine_update_busy(false);
+                        ui.set_engine_status_text(status_line.into());
+                        match res {
+                            Ok(msg) => ui.set_engine_update_msg(msg.into()),
+                            Err(err) => ui.set_engine_update_msg(err.into()),
+                        }
+                    }
+                });
+            });
+        });
+    }
+
     if cfg.obs.auto_connect {
         trigger_obs_toggle();
     }

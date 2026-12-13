@@ -109,20 +109,66 @@ impl Default for NetworkConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
+pub struct TwitchConfig {
+    /// Twitch Public Application Client ID (no client_secret needed for Device Code Flow).
+    pub client_id: String,
+    /// Optional client_secret (only for Confidential apps; leave empty for Public apps).
+    pub client_secret: String,
+    pub enable_channel_points: bool,
+    pub enable_chat_commands: bool,
+    pub allow_text_search: bool,
+    pub announce_in_chat: bool,
+    pub auto_refund_on_error: bool,
+    pub reward_title: String,
+    pub reward_cost: u32,
+    pub max_track_seconds: u64,
+    pub max_queue_size: usize,
+    pub max_per_user: usize,
+    pub user_cooldown_seconds: u64,
+    pub player_volume: u8,
+}
+
+impl Default for TwitchConfig {
+    fn default() -> Self {
+        Self {
+            client_id: String::new(),
+            client_secret: String::new(),
+            enable_channel_points: true,
+            enable_chat_commands: true,
+            allow_text_search: true,
+            announce_in_chat: true,
+            auto_refund_on_error: true,
+            reward_title: "Заказ музыки".to_string(),
+            reward_cost: 500,
+            max_track_seconds: 360,
+            max_queue_size: 20,
+            max_per_user: 2,
+            user_cooldown_seconds: 60,
+            player_volume: 85,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct AppConfig {
     pub minimize_to_tray: bool,
+    pub http_port: u16,
     pub obs: ObsConfig,
     pub media: MediaConfig,
     pub network: NetworkConfig,
+    pub twitch: TwitchConfig,
 }
 
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
             minimize_to_tray: true,
+            http_port: crate::web::DEFAULT_HTTP_PORT,
             obs: ObsConfig::default(),
             media: MediaConfig::default(),
             network: NetworkConfig::default(),
+            twitch: TwitchConfig::default(),
         }
     }
 }

@@ -9,8 +9,12 @@ rust-version = "1.95"
 [dependencies]
 slint = "1.19"
 tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "sync", "time", "net", "process", "io-util"] }
-tokio-tungstenite = "0.30"
-reqwest = { version = "0.13", default-features = false, features = ["native-tls", "socks", "json", "form", "stream"] }
+tokio-tungstenite = { version = "0.30", features = ["native-tls"] }
+reqwest = { version = "0.13", default-features = false, features = ["native-tls", "socks", "json", "form", "query", "stream"] }
+axum = "0.8"
+url = "2.5"
+zip = { version = "9.9", default-features = false, features = ["deflate"] }
+webbrowser = "1.2"
 futures-util = "0.3"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
