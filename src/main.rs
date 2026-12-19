@@ -45,32 +45,47 @@ struct SharedRuntime {
     last_meter_ui_update: Instant,
 }
 
-/// Generate a crisp 32x32 Catppuccin Mocha tray icon (Mauve circular badge with a dark play glyph).
+/// Generate a crisp 32x32 Swiss Obsidian neutral tray icon (0px Crust square, 1px hairline border,
+/// 2px Sky->Mauve top specular beam, and a geometric Sky play glyph — strictly de-branded).
 fn build_tray_icon_image() -> Image {
     const SIZE: u32 = 32;
     let mut buf = SharedPixelBuffer::<Rgba8Pixel>::new(SIZE, SIZE);
     let pixels = buf.make_mut_slice();
 
-    let mauve = Rgba8Pixel::new(0xCB, 0xA6, 0xF7, 0xFF);
-    let base = Rgba8Pixel::new(0x1E, 0x1E, 0x2E, 0xFF);
+    let crust = Rgba8Pixel::new(0x11, 0x11, 0x1B, 0xFF);
+    let seam = Rgba8Pixel::new(0x31, 0x32, 0x44, 0xFF);
+    let sky = Rgba8Pixel::new(0x89, 0xDC, 0xEB, 0xFF);
     let transparent = Rgba8Pixel::new(0, 0, 0, 0);
 
     for y in 0..SIZE {
         for x in 0..SIZE {
             let idx = (y * SIZE + x) as usize;
-            let dx = x as f32 - 15.5;
-            let dy = y as f32 - 15.5;
-            let dist = (dx * dx + dy * dy).sqrt();
-
-            if dist > 14.5 {
+            if !(2..SIZE - 2).contains(&x) || !(2..SIZE - 2).contains(&y) {
                 pixels[idx] = transparent;
+                continue;
+            }
+
+            // Top 2px Glacial Harmony specular beam (Sky #89dceb -> Mauve #cba6f7)
+            if y == 2 || y == 3 {
+                let t = (x - 2) as f32 / (SIZE - 5) as f32;
+                let r = (0x89 as f32 + (0xCB as f32 - 0x89 as f32) * t) as u8;
+                let g = (0xDC as f32 + (0xA6 as f32 - 0xDC as f32) * t) as u8;
+                let b = (0xEB as f32 + (0xF7 as f32 - 0xEB as f32) * t) as u8;
+                pixels[idx] = Rgba8Pixel::new(r, g, b, 0xFF);
+                continue;
+            }
+
+            // 1px outer frame hairline
+            if x == 2 || x == SIZE - 3 || y == SIZE - 3 {
+                pixels[idx] = seam;
                 continue;
             }
 
             let px = x as f32;
             let py = y as f32;
-            let in_play = (12.0..=23.0).contains(&px) && (py - 15.5).abs() <= (23.0 - px) * 0.65;
-            pixels[idx] = if in_play { base } else { mauve };
+            let in_play =
+                (11.0..=22.0).contains(&px) && (py - 16.5).abs() <= (22.0 - px) * 0.62;
+            pixels[idx] = if in_play { sky } else { crust };
         }
     }
 
@@ -208,9 +223,11 @@ fn main() -> Result<(), slint::PlatformError> {
         rt.spawn(async move {
             let status = check_engine_status(&cdir).await;
             let text = status.summary();
+            let ready = status.is_ready();
             let _ = slint::invoke_from_event_loop(move || {
                 if let Some(ui) = ui_weak.upgrade() {
                     ui.set_engine_status_text(text.into());
+                    ui.set_engine_ready(ready);
                 }
             });
         });
@@ -977,6 +994,50 @@ fn main() -> Result<(), slint::PlatformError> {
         });
     }
 
+    // Copy local OBS Dock / Overlay URLs to clipboard
+    {
+        let rt = Arc::clone(&rt);
+        let ui_weak = ui.as_weak();
+        ui.on_copy_dock_url(move || {
+            let Some(ui) = ui_weak.upgrade() else { return };
+            let url = ui.get_dock_url_text().to_string();
+            let ok = arboard::Clipboard::new()
+                .and_then(|mut cb| cb.set_text(url))
+                .is_ok();
+            ui.set_dock_copy_label(if ok { "СКОПИРОВАНО" } else { "ОШИБКА" }.into());
+            let ui_w = ui_weak.clone();
+            rt.spawn(async move {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(ui) = ui_w.upgrade() {
+                        ui.set_dock_copy_label("КОПИРОВАТЬ".into());
+                    }
+                });
+            });
+        });
+    }
+    {
+        let rt = Arc::clone(&rt);
+        let ui_weak = ui.as_weak();
+        ui.on_copy_overlay_url(move || {
+            let Some(ui) = ui_weak.upgrade() else { return };
+            let url = ui.get_overlay_url_text().to_string();
+            let ok = arboard::Clipboard::new()
+                .and_then(|mut cb| cb.set_text(url))
+                .is_ok();
+            ui.set_overlay_copy_label(if ok { "СКОПИРОВАНО" } else { "ОШИБКА" }.into());
+            let ui_w = ui_weak.clone();
+            rt.spawn(async move {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(ui) = ui_w.upgrade() {
+                        ui.set_overlay_copy_label("КОПИРОВАТЬ".into());
+                    }
+                });
+            });
+        });
+    }
+
     // 1-click download/update yt-dlp + deno
     {
         let rt = Arc::clone(&rt);
@@ -997,11 +1058,13 @@ fn main() -> Result<(), slint::PlatformError> {
                 let res = download_or_update_yt_dlp_and_deno(&cdir, proxy_opt).await;
                 let status = check_engine_status(&cdir).await;
                 let status_line = status.summary();
+                let ready = status.is_ready();
 
                 let _ = slint::invoke_from_event_loop(move || {
                     if let Some(ui) = ui_weak.upgrade() {
                         ui.set_engine_update_busy(false);
                         ui.set_engine_status_text(status_line.into());
+                        ui.set_engine_ready(ready);
                         match res {
                             Ok(msg) => ui.set_engine_update_msg(msg.into()),
                             Err(err) => ui.set_engine_update_msg(err.into()),

@@ -29,6 +29,10 @@ impl EngineStatus {
             mark(&self.mpv_path)
         )
     }
+
+    pub fn is_ready(&self) -> bool {
+        self.yt_dlp_path.is_some() && self.mpv_path.is_some()
+    }
 }
 
 pub fn bin_dir(config_dir: &Path) -> PathBuf {
