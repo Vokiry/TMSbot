@@ -1,7 +1,8 @@
-//! Thread-safe request queue with per-user limits, cooldowns, 30-minute deduplication, and persistence.
+//! Thread-safe request queue with per-user limits, cooldowns, 30-min deduplication,
+//! per-item removal (for refunds), persistent ban list, and disk persistence.
 
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -54,6 +55,7 @@ pub struct RequestQueue {
     items: Vec<QueuedTrack>,
     user_last_redeem: HashMap<String, u64>,
     recent_urls: HashMap<String, u64>,
+    banned_urls: HashSet<String>,
 }
 
 impl RequestQueue {
@@ -63,17 +65,53 @@ impl RequestQueue {
             items: Vec::new(),
             user_last_redeem: HashMap::new(),
             recent_urls: HashMap::new(),
+            banned_urls: HashSet::new(),
         }
     }
 
-    pub fn can_add(&mut self, requester_id: &str, canonical_url: &str) -> Result<(), String> {
+    pub fn load_bans(&mut self, path: &Path) {
+        if let Ok(raw) = fs::read_to_string(path)
+            && let Ok(list) = serde_json::from_str::<Vec<String>>(&raw)
+        {
+            self.banned_urls = list.into_iter().collect();
+        }
+    }
+
+    pub fn save_bans(&self, path: &Path) {
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let mut list: Vec<&String> = self.banned_urls.iter().collect();
+        list.sort();
+        if let Ok(json) = serde_json::to_string_pretty(&list) {
+            let _ = fs::write(path, json);
+        }
+    }
+
+    pub fn ban_url(&mut self, url: impl Into<String>) {
+        self.banned_urls.insert(url.into());
+    }
+
+    pub fn is_banned(&self, url: &str) -> bool {
+        self.banned_urls.contains(url)
+    }
+
+    /// Check whether a canonical resolved URL is banned or was recently requested.
+    pub fn check_resolved_url(&mut self, resolved_url: &str) -> Result<(), String> {
+        if self.is_banned(resolved_url) {
+            return Err("Этот трек находится в чёрном списке канала.".to_string());
+        }
         let now = now_unix();
         self.recent_urls
             .retain(|_, ts| now.saturating_sub(*ts) <= DEDUP_WINDOW_SECONDS);
-
-        if self.recent_urls.contains_key(canonical_url) {
+        if self.recent_urls.contains_key(resolved_url) {
             return Err("Этот трек уже был заказан недавно.".to_string());
         }
+        Ok(())
+    }
+
+    pub fn can_add(&mut self, requester_id: &str, canonical_url: &str) -> Result<(), String> {
+        self.check_resolved_url(canonical_url)?;
 
         if self.limits.max_per_user > 0 {
             let count = self
@@ -89,6 +127,7 @@ impl RequestQueue {
             }
         }
 
+        let now = now_unix();
         if self.limits.user_cooldown_seconds > 0
             && let Some(&last) = self.user_last_redeem.get(requester_id)
         {
@@ -111,8 +150,10 @@ impl RequestQueue {
 
     /// Push a track to the queue and return its 1-based position.
     pub fn push(&mut self, item: QueuedTrack) -> usize {
-        self.user_last_redeem
-            .insert(item.requester_id.clone(), item.redeemed_at);
+        if !item.requester_id.is_empty() && item.requester_id != "streamer" {
+            self.user_last_redeem
+                .insert(item.requester_id.clone(), item.redeemed_at);
+        }
         self.recent_urls
             .insert(item.url.clone(), item.redeemed_at);
         self.items.push(item);
@@ -127,8 +168,18 @@ impl RequestQueue {
         }
     }
 
-    pub fn clear(&mut self) {
-        self.items.clear();
+    /// Remove a single track by 0-based index, returning it so its redemption can be refunded.
+    pub fn remove_at(&mut self, index: usize) -> Option<QueuedTrack> {
+        if index < self.items.len() {
+            Some(self.items.remove(index))
+        } else {
+            None
+        }
+    }
+
+    /// Drain all queued tracks so their Twitch redemptions can be cleanly refunded.
+    pub fn drain_all(&mut self) -> Vec<QueuedTrack> {
+        std::mem::take(&mut self.items)
     }
 
     pub fn items(&self) -> &[QueuedTrack] {
@@ -137,6 +188,10 @@ impl RequestQueue {
 
     pub fn is_empty(&self) -> bool {
         self.items.is_empty()
+    }
+
+    pub fn has_redemption(&self, redemption_id: &str) -> bool {
+        !redemption_id.is_empty() && self.items.iter().any(|it| it.redemption_id == redemption_id)
     }
 
     pub fn save(&self, path: &Path) {
@@ -174,8 +229,8 @@ mod tests {
             requires_proxy: true,
             requester_id: user.into(),
             requester_name: user.into(),
-            redemption_id: String::new(),
-            reward_id: String::new(),
+            redemption_id: "red-1".into(),
+            reward_id: "rew-1".into(),
             redeemed_at: now_unix(),
         }
     }
@@ -189,17 +244,50 @@ mod tests {
             max_track_seconds: 360,
         });
 
-        assert!(q.can_add("u1", "https://www.youtube.com/watch?v=11111111111").is_ok());
-        assert_eq!(q.push(sample_track("u1", "https://www.youtube.com/watch?v=11111111111")), 1);
+        assert!(q
+            .can_add("u1", "https://www.youtube.com/watch?v=11111111111")
+            .is_ok());
+        assert_eq!(
+            q.push(sample_track("u1", "https://www.youtube.com/watch?v=11111111111")),
+            1
+        );
 
-        // Duplicate rejected even for another user
-        assert!(q.can_add("u2", "https://www.youtube.com/watch?v=11111111111").is_err());
+        assert!(q
+            .can_add("u2", "https://www.youtube.com/watch?v=11111111111")
+            .is_err());
+        assert!(q
+            .can_add("u1", "https://www.youtube.com/watch?v=22222222222")
+            .is_err());
+        assert!(q
+            .can_add("u2", "https://www.youtube.com/watch?v=22222222222")
+            .is_ok());
+    }
 
-        // Same user rejected by max_per_user
-        assert!(q.can_add("u1", "https://www.youtube.com/watch?v=22222222222").is_err());
+    #[test]
+    fn remove_at_drain_and_ban_list_work() {
+        let ban_path = std::env::temp_dir().join("twitch_musicbot_ban_test.json");
+        let mut q = RequestQueue::new(QueueLimits::default());
+        q.push(sample_track("u1", "https://youtu.be/aaaaaaaaaaa"));
+        q.push(sample_track("u2", "https://youtu.be/bbbbbbbbbbb"));
 
-        // Different user allowed
-        assert!(q.can_add("u2", "https://www.youtube.com/watch?v=22222222222").is_ok());
+        let removed = q.remove_at(0).expect("remove first");
+        assert_eq!(removed.url, "https://youtu.be/aaaaaaaaaaa");
+        assert_eq!(q.items().len(), 1);
+
+        q.ban_url("https://youtu.be/ccccccccccc");
+        q.save_bans(&ban_path);
+
+        let drained = q.drain_all();
+        assert_eq!(drained.len(), 1);
+        assert!(q.is_empty());
+
+        let mut q2 = RequestQueue::new(QueueLimits::default());
+        q2.load_bans(&ban_path);
+        assert!(q2.is_banned("https://youtu.be/ccccccccccc"));
+        assert!(q2
+            .check_resolved_url("https://youtu.be/ccccccccccc")
+            .is_err());
+        let _ = fs::remove_file(&ban_path);
     }
 
     #[test]

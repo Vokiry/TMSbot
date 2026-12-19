@@ -1,4 +1,4 @@
-import { ListView } from "std-widgets.slint";
+import { ListView, ScrollView } from "std-widgets.slint";
 
 // Self-hosted full Latin + Cyrillic TTF trio (Brandbook v1.0)
 import "../assets/fonts/ttf/Geologica-Regular.ttf";
@@ -93,13 +93,14 @@ component Crosshair inherits Rectangle {
     }
 }
 
-// Strict 0px Recessed OLED Text Input (replaces rounded std-widgets LineEdit)
+// Strict 0px Recessed OLED Text Input
 component SwissInput inherits Rectangle {
     in-out property <string> text;
     in property <string> placeholder-text;
     in property <InputType> input-type: InputType.text;
     in property <bool> mono: false;
     callback edited();
+    callback accepted();
 
     height: 30px;
     border-radius: 0px;
@@ -141,10 +142,11 @@ component SwissInput inherits Rectangle {
         selection-foreground-color: Palette.text;
         vertical-alignment: center;
         edited => { root.edited(); }
+        accepted => { root.accepted(); }
     }
 }
 
-// Strict 0px Recessed OLED Select Dropdown (replaces rounded std-widgets ComboBox)
+// Strict 0px Recessed OLED Select Dropdown
 component SwissSelect inherits Rectangle {
     in property <[string]> model: [];
     in-out property <int> current-index: 0;
@@ -260,8 +262,8 @@ component SwissButton inherits Rectangle {
     in property <bool> compact: false;
     callback clicked();
 
-    min-height: compact ? 24px : 30px;
-    min-width: compact ? 58px : 72px;
+    min-height: compact ? 22px : 30px;
+    min-width: compact ? 26px : 68px;
     border-radius: 0px;
     border-width: 1px;
     opacity: enabled ? 1.0 : 0.42;
@@ -280,7 +282,6 @@ component SwissButton inherits Rectangle {
         : variant == "ghost" ? (ta.has-hover ? Palette.sky-border : Palette.seam-strong)
         : (ta.has-hover ? Palette.sky-border : Palette.seam-strong);
 
-    // Subtle 1px machined top specular sheen on non-ink/ghost buttons
     if variant != "ink" && variant != "ghost" && enabled : Rectangle {
         x: 1px;
         y: 1px;
@@ -290,10 +291,10 @@ component SwissButton inherits Rectangle {
     }
 
     HorizontalLayout {
-        padding-left: compact ? 8px : 12px;
-        padding-right: compact ? 8px : 12px;
-        padding-top: compact ? 3px : 5px;
-        padding-bottom: compact ? 3px : 5px;
+        padding-left: compact ? 6px : 11px;
+        padding-right: compact ? 6px : 11px;
+        padding-top: compact ? 2px : 5px;
+        padding-bottom: compact ? 2px : 5px;
         alignment: center;
 
         Text {
@@ -374,6 +375,7 @@ component SwissSlider inherits Rectangle {
     in property <float> maximum: 100.0;
     in-out property <float> value: 50.0;
     in property <color> fill-color: Palette.sky;
+    callback changed();
     callback released();
 
     property <float> ratio: Math.clamp((value - minimum) / Math.max(0.0001, maximum - minimum), 0.0, 1.0);
@@ -420,12 +422,14 @@ component SwissSlider inherits Rectangle {
         moved => {
             if (self.pressed) {
                 root.value = root.minimum + Math.clamp((self.mouse-x - 5px) / max(1px, root.width - 10px), 0.0, 1.0) * (root.maximum - root.minimum);
+                root.changed();
             }
         }
 
         pointer-event(ev) => {
             if (ev.kind == PointerEventKind.down) {
                 root.value = root.minimum + Math.clamp((self.mouse-x - 5px) / max(1px, root.width - 10px), 0.0, 1.0) * (root.maximum - root.minimum);
+                root.changed();
             } else if (ev.kind == PointerEventKind.up) {
                 root.released();
             }
@@ -483,7 +487,6 @@ component SwissTabButton inherits Rectangle {
     border-radius: 0px;
     background: active ? Palette.base : (ta.has-hover ? #1c1c2b : Palette.mantle);
 
-    // Active 2px Sky top signal rail
     if active : Rectangle {
         x: 0px;
         y: 0px;
@@ -493,9 +496,9 @@ component SwissTabButton inherits Rectangle {
     }
 
     HorizontalLayout {
-        padding-left: 12px;
-        padding-right: 12px;
-        spacing: 8px;
+        padding-left: 10px;
+        padding-right: 10px;
+        spacing: 7px;
         alignment: center;
 
         Text {
@@ -535,8 +538,9 @@ export component AppTray inherits SystemTrayIcon {
     visible: tray-visible;
 
     callback open-window();
-    callback test-pause();
+    callback toggle-pause();
     callback skip-track();
+    callback test-pause();
     callback quit-app();
 
     clicked => { open-window(); }
@@ -547,11 +551,15 @@ export component AppTray inherits SystemTrayIcon {
             activated => { open-window(); }
         }
         MenuItem {
+            title: "Пауза / Продолжить трек";
+            activated => { toggle-pause(); }
+        }
+        MenuItem {
             title: "Пропустить трек";
             activated => { skip-track(); }
         }
         MenuItem {
-            title: "Тест паузы";
+            title: "Тест паузы фона";
             activated => { test-pause(); }
         }
         MenuSeparator {}
@@ -565,17 +573,18 @@ export component AppTray inherits SystemTrayIcon {
 export component AppWindow inherits Window {
     title: "Twitch Music Stack";
     default-font-family: Palette.font-sans;
-    preferred-width: 730px;
-    preferred-height: 650px;
-    min-width: 650px;
-    min-height: 590px;
+    preferred-width: 740px;
+    preferred-height: 670px;
+    min-width: 660px;
+    min-height: 600px;
     background: Palette.crust;
 
-    // Active tab index (0 = OBS Auto-Pause, 1 = Twitch Requests, 2 = YouTube & Engine)
+    // Active tab index (0 = Player & Queue, 1 = Twitch & Reward, 2 = Background, OBS & RU Net)
     private property <int> active-tab: 0;
+    private property <bool> show-advanced-auth: false;
 
     // Live status properties
-    in property <string> status-text: "Ожидание настройки";
+    in property <string> status-text: "Готов к приёму заказов за баллы Twitch";
     in property <bool> is-paused-by-bot: false;
     in property <bool> obs-connected: false;
     in property <string> obs-status-text: "Не подключено";
@@ -602,22 +611,34 @@ export component AppWindow inherits Window {
     in-out property <float> release-db: -45.0;
     in-out property <float> release-delay-sec: 3.0;
 
-    // Twitch & Queue state
+    // Twitch & Reward state
     in-out property <string> twitch-client-id: "";
     in property <bool> twitch-logged-in: false;
     in property <string> twitch-account-text: "Не авторизован";
     in property <bool> twitch-auth-busy: false;
     in property <bool> bot-running: false;
-    in property <string> bot-status-text: "Бот остановлен";
+    in property <string> bot-status-text: "Плеер остановлен";
+    in-out property <string> reward-title: "Заказ музыки";
+    in-out property <string> reward-cost: "500";
+    in-out property <string> max-track-min: "6";
+    in-out property <string> user-cooldown-sec: "60";
+    in property <string> reward-status-text: "Награда создастся автоматически при запуске бота (с авто-паузой при остановке).";
     in-out property <bool> enable-channel-points: true;
+    in-out property <bool> auto-pause-reward: true;
     in-out property <bool> enable-chat-commands: true;
     in-out property <bool> allow-text-search: true;
     in-out property <bool> auto-refund-on-error: true;
+
+    // Player & Queue live state
     in-out property <float> player-volume: 85.0;
     in property <string> now-playing-text: "Ничего не играет";
+    in property <bool> player-paused: false;
+    in property <string> elapsed-text: "--:-- / --:--";
+    in property <float> track-progress: 0.0;
+    in-out property <string> manual-query: "";
     in property <[string]> queue-items: [];
-    in property <string> dock-url-text: "http://127.0.0.1:17455/dock";
-    in property <string> overlay-url-text: "http://127.0.0.1:17455/overlay";
+    in property <string> dock-url-text: "http://localhost:17455/dock";
+    in property <string> overlay-url-text: "http://localhost:17455/overlay";
     in property <string> dock-copy-label: "КОПИРОВАТЬ";
     in property <string> overlay-copy-label: "КОПИРОВАТЬ";
 
@@ -626,7 +647,7 @@ export component AppWindow inherits Window {
     in-out property <string> custom-proxy-url: "";
     in-out property <int> cookies-browser-index: 0;
     in property <bool> youtube-diag-busy: false;
-    in property <string> proxy-detect-text: "Нажмите «Проверить YouTube» — приложение само проверит прямой доступ, Userspace TLS-Split и локальные прокси.";
+    in property <string> proxy-detect-text: "Нажмите «Проверить YT» — приложение само проверит прямой доступ, Userspace TLS-Split и локальные прокси.";
     in property <string> engine-status-text: "Проверка yt-dlp / deno / mpv...";
     in property <bool> engine-ready: false;
     in property <bool> engine-update-busy: false;
@@ -639,13 +660,19 @@ export component AppWindow inherits Window {
     callback toggle-obs-connection();
     callback obs-source-selected(int);
     callback settings-changed();
+    callback volume-changed();
     callback detect-local-proxy();
     callback probe-youtube();
     callback twitch-login();
     callback twitch-logout();
     callback toggle-bot();
+    callback sync-reward();
+    callback toggle-pause();
     callback skip-track();
+    callback ban-current();
+    callback remove-queue-item(int);
     callback clear-queue();
+    callback add-manual-track();
     callback copy-dock-url();
     callback copy-overlay-url();
     callback update-engine();
@@ -656,7 +683,7 @@ export component AppWindow inherits Window {
         spacing: 0px;
 
         // ====================================================================
-        // MASTER SWISS OBSIDIAN 1PX-MATRIX FRAME (with calm -> reactive + crosshairs)
+        // MASTER SWISS OBSIDIAN 1PX-MATRIX FRAME (calm -> reactive + crosshairs)
         // ====================================================================
         Rectangle {
             vertical-stretch: 1;
@@ -665,7 +692,6 @@ export component AppWindow inherits Window {
             border-width: 1px;
             border-color: Palette.seam-strong;
 
-            // Calm in Standby (#7f849c); lights up Sky/Mauve when active (OBS/Bot/Paused)
             Crosshair {
                 x: -5px;
                 y: -5px;
@@ -692,7 +718,7 @@ export component AppWindow inherits Window {
                 spacing: 1px;
 
                 // ------------------------------------------------------------
-                // HERO HEADER CELL (Elevated Base #1e1e2e + 1.5px Sky->Mauve Beam)
+                // HERO HEADER CELL (Elevated Base #1e1e2e + 2px Sky->Mauve Beam)
                 // ------------------------------------------------------------
                 Rectangle {
                     border-radius: 0px;
@@ -700,7 +726,7 @@ export component AppWindow inherits Window {
                         ? @linear-gradient(180deg, #251f36 0%, #181825 100%)
                         : @linear-gradient(180deg, #1e1e2e 0%, #161623 100%);
 
-                    // Signature 1.5px Top Specular Beam (ONLY on this primary Hero cell)
+                    // Signature Top Specular Beam (ONLY on this primary Hero cell)
                     Rectangle {
                         x: 0px;
                         y: 0px;
@@ -712,9 +738,9 @@ export component AppWindow inherits Window {
                     HorizontalLayout {
                         padding-left: 16px;
                         padding-right: 16px;
-                        padding-top: 14px;
-                        padding-bottom: 12px;
-                        spacing: 16px;
+                        padding-top: 13px;
+                        padding-bottom: 11px;
+                        spacing: 14px;
                         alignment: stretch;
 
                         // Neutral Geometric Equalizer Emblem (strictly de-branded, 0px)
@@ -727,7 +753,6 @@ export component AppWindow inherits Window {
                             border-width: 1px;
                             border-color: is-paused-by-bot ? Palette.mauve-border : Palette.seam-strong;
 
-                            // 3 crisp geometric audio bars (Sky / Teal / Mauve)
                             Rectangle {
                                 x: 7px;
                                 y: 15px;
@@ -751,7 +776,7 @@ export component AppWindow inherits Window {
                             }
                         }
 
-                        // Neutral App Title + Live Status Line
+                        // App Title + Live Status Line
                         VerticalLayout {
                             spacing: 4px;
                             alignment: center;
@@ -772,17 +797,20 @@ export component AppWindow inherits Window {
                                 }
 
                                 StatusTag {
-                                    text: is-paused-by-bot ? "PAUSED BG"
-                                        : bot-running ? "BOT LIVE"
+                                    text: is-paused-by-bot ? "BG PAUSED"
+                                        : bot-running ? (player-paused ? "PAUSED" : "PLAYER LIVE")
                                         : obs-connected ? "OBS SYNC"
                                         : "STANDBY";
                                     accent: is-paused-by-bot ? Palette.mauve
+                                        : (bot-running && player-paused) ? Palette.yellow
                                         : (bot-running || obs-connected) ? Palette.green
                                         : Palette.overlay1;
                                     bg: is-paused-by-bot ? Palette.mauve-tint
+                                        : (bot-running && player-paused) ? Palette.yellow-tint
                                         : (bot-running || obs-connected) ? Palette.green-tint
                                         : Palette.oled;
                                     border-col: is-paused-by-bot ? Palette.mauve-border
+                                        : (bot-running && player-paused) ? Palette.yellow-border
                                         : (bot-running || obs-connected) ? Palette.green-border
                                         : Palette.seam-strong;
                                 }
@@ -800,7 +828,7 @@ export component AppWindow inherits Window {
 
                         // Recessed OLED Audio Telemetry Well (Honest: "-- dB" when OBS offline)
                         Rectangle {
-                            width: 196px;
+                            width: 186px;
                             border-radius: 0px;
                             background: Palette.oled;
                             border-width: 1px;
@@ -816,7 +844,7 @@ export component AppWindow inherits Window {
                                 HorizontalLayout {
                                     alignment: space-between;
                                     Text {
-                                        text: "[ PEAK LEVEL ]";
+                                        text: "[ OBS PEAK ]";
                                         font-family: Palette.font-mono;
                                         font-size: 9px;
                                         font-weight: 600;
@@ -836,7 +864,6 @@ export component AppWindow inherits Window {
                                     }
                                 }
 
-                                // 0px Level Meter with Real Trigger Threshold Marker
                                 Rectangle {
                                     height: 8px;
                                     border-radius: 0px;
@@ -854,7 +881,6 @@ export component AppWindow inherits Window {
                                             : Palette.teal;
                                     }
 
-                                    // Real threshold tick mark from trigger-db (-60..0)
                                     Rectangle {
                                         x: (parent.width - 2px) * Math.clamp((trigger-db + 60.0) / 60.0, 0.0, 1.0);
                                         y: 0px;
@@ -869,7 +895,7 @@ export component AppWindow inherits Window {
                 }
 
                 // ------------------------------------------------------------
-                // 1PX-MATRIX NAVIGATION TAB STRIP
+                // 1PX-MATRIX NAVIGATION TAB STRIP (Standalone Player Hierarchy)
                 // ------------------------------------------------------------
                 Rectangle {
                     height: 36px;
@@ -881,7 +907,7 @@ export component AppWindow inherits Window {
                         SwissTabButton {
                             horizontal-stretch: 1;
                             index-label: "01";
-                            label: "АВТО-ПАУЗА (OBS)";
+                            label: "ПЛЕЕР И ОЧЕРЕДЬ";
                             active: active-tab == 0;
                             clicked => { active-tab = 0; }
                         }
@@ -889,7 +915,7 @@ export component AppWindow inherits Window {
                         SwissTabButton {
                             horizontal-stretch: 1;
                             index-label: "02";
-                            label: "ЗАКАЗЫ TWITCH";
+                            label: "TWITCH И НАГРАДА";
                             active: active-tab == 1;
                             clicked => { active-tab = 1; }
                         }
@@ -897,7 +923,7 @@ export component AppWindow inherits Window {
                         SwissTabButton {
                             horizontal-stretch: 1;
                             index-label: "03";
-                            label: "YOUTUBE И ДВИЖОК";
+                            label: "ФОН, OBS И СЕТЬ (РФ)";
                             active: active-tab == 2;
                             clicked => { active-tab = 2; }
                         }
@@ -905,7 +931,7 @@ export component AppWindow inherits Window {
                 }
 
                 // ------------------------------------------------------------
-                // TAB 01: OBS AUTO-PAUSE MATRIX
+                // TAB 01: STANDALONE PLAYER & QUEUE MATRIX
                 // ------------------------------------------------------------
                 if active-tab == 0 : Rectangle {
                     vertical-stretch: 1;
@@ -914,267 +940,7 @@ export component AppWindow inherits Window {
                     VerticalLayout {
                         spacing: 1px;
 
-                        // Cell 01.1: Background Player Control
-                        Rectangle {
-                            background: Palette.mantle;
-
-                            Rectangle {
-                                x: 0px;
-                                y: 0px;
-                                width: parent.width;
-                                height: 1px;
-                                background: Palette.specular-top;
-                            }
-
-                            VerticalLayout {
-                                padding: 14px;
-                                spacing: 10px;
-
-                                HorizontalLayout {
-                                    spacing: 8px;
-                                    alignment: space-between;
-
-                                    HorizontalLayout {
-                                        spacing: 8px;
-                                        Text {
-                                            text: "[ 01 ]";
-                                            font-family: Palette.font-mono;
-                                            font-size: 11px;
-                                            font-weight: 600;
-                                            color: Palette.sky;
-                                            vertical-alignment: center;
-                                        }
-                                        Text {
-                                            text: "Фоновый плеер";
-                                            font-family: Palette.font-sans;
-                                            font-size: 14px;
-                                            font-weight: 700;
-                                            color: Palette.text;
-                                            vertical-alignment: center;
-                                        }
-                                    }
-
-                                    Text {
-                                        text: test-result-text;
-                                        font-family: Palette.font-mono;
-                                        font-size: 11px;
-                                        color: Palette.teal;
-                                        horizontal-alignment: right;
-                                        vertical-alignment: center;
-                                        overflow: elide;
-                                    }
-                                }
-
-                                HorizontalLayout {
-                                    spacing: 8px;
-
-                                    SwissSelect {
-                                        horizontal-stretch: 1;
-                                        model: player-list;
-                                        current-index <=> selected-player-index;
-                                        selected(i) => { player-selected(i); }
-                                    }
-
-                                    SwissButton {
-                                        text: "ОБНОВИТЬ";
-                                        clicked => { refresh-players(); }
-                                    }
-
-                                    SwissButton {
-                                        text: "ТЕСТ ПАУЗЫ";
-                                        variant: "ink";
-                                        clicked => { test-pause(); }
-                                    }
-                                }
-
-                                SwissCheckBox {
-                                    text: "Плавное затухание звука (Fade 400 мс)";
-                                    checked <=> smooth-fade-enabled;
-                                    toggled => { settings-changed(); }
-                                }
-                            }
-                        }
-
-                        // Cell 01.2: OBS WebSocket v5 Bridge
-                        Rectangle {
-                            vertical-stretch: 1;
-                            background: Palette.mantle;
-
-                            Rectangle {
-                                x: 0px;
-                                y: 0px;
-                                width: parent.width;
-                                height: 1px;
-                                background: Palette.specular-top;
-                            }
-
-                            VerticalLayout {
-                                padding: 14px;
-                                spacing: 12px;
-
-                                HorizontalLayout {
-                                    spacing: 8px;
-                                    alignment: space-between;
-
-                                    HorizontalLayout {
-                                        spacing: 8px;
-                                        Text {
-                                            text: "[ 02 ]";
-                                            font-family: Palette.font-mono;
-                                            font-size: 11px;
-                                            font-weight: 600;
-                                            color: Palette.sky;
-                                            vertical-alignment: center;
-                                        }
-                                        Text {
-                                            text: "Подключение к OBS (WebSocket v5)";
-                                            font-family: Palette.font-sans;
-                                            font-size: 14px;
-                                            font-weight: 700;
-                                            color: Palette.text;
-                                            vertical-alignment: center;
-                                        }
-                                    }
-
-                                    StatusTag {
-                                        text: obs-status-text;
-                                        accent: obs-connected ? Palette.green : Palette.yellow;
-                                        bg: obs-connected ? Palette.green-tint : Palette.yellow-tint;
-                                        border-col: obs-connected ? Palette.green-border : Palette.yellow-border;
-                                    }
-                                }
-
-                                HorizontalLayout {
-                                    spacing: 8px;
-
-                                    SwissInput {
-                                        width: 122px;
-                                        mono: true;
-                                        text <=> obs-host;
-                                        placeholder-text: "127.0.0.1";
-                                    }
-
-                                    SwissInput {
-                                        width: 72px;
-                                        mono: true;
-                                        text <=> obs-port;
-                                        placeholder-text: "4455";
-                                    }
-
-                                    SwissInput {
-                                        horizontal-stretch: 1;
-                                        text <=> obs-password;
-                                        placeholder-text: "Пароль OBS WebSocket";
-                                        input-type: InputType.password;
-                                    }
-
-                                    SwissButton {
-                                        text: obs-connected ? "ОТКЛЮЧИТЬ" : "ПОДКЛЮЧИТЬ";
-                                        variant: obs-connected ? "danger" : "ink";
-                                        clicked => { toggle-obs-connection(); }
-                                    }
-                                }
-
-                                HorizontalLayout {
-                                    spacing: 10px;
-                                    Text {
-                                        text: "ИСТОЧНИК ЗАКАЗОВ:";
-                                        font-family: Palette.font-mono;
-                                        font-size: 11px;
-                                        font-weight: 600;
-                                        color: Palette.overlay1;
-                                        vertical-alignment: center;
-                                    }
-                                    SwissSelect {
-                                        horizontal-stretch: 1;
-                                        model: obs-source-list;
-                                        current-index <=> selected-obs-source-index;
-                                        selected(i) => { obs-source-selected(i); }
-                                    }
-                                }
-
-                                // Recessed OLED Threshold Telemetry Bar
-                                Rectangle {
-                                    background: Palette.oled;
-                                    border-width: 1px;
-                                    border-color: Palette.seam;
-
-                                    HorizontalLayout {
-                                        padding: 10px;
-                                        spacing: 12px;
-
-                                        Text {
-                                            text: "ПОРОГ: " + Math.round(trigger-db) + " dB";
-                                            font-family: Palette.font-mono;
-                                            font-size: 11px;
-                                            font-weight: 600;
-                                            color: Palette.teal;
-                                            width: 98px;
-                                            vertical-alignment: center;
-                                        }
-
-                                        SwissSlider {
-                                            horizontal-stretch: 1;
-                                            minimum: -60.0;
-                                            maximum: -10.0;
-                                            value <=> trigger-db;
-                                            fill-color: Palette.teal;
-                                            released => { settings-changed(); }
-                                        }
-
-                                        Text {
-                                            text: "ТИШИНА: " + Math.round(release-delay-sec) + " С";
-                                            font-family: Palette.font-mono;
-                                            font-size: 11px;
-                                            font-weight: 600;
-                                            color: Palette.sky;
-                                            width: 82px;
-                                            horizontal-alignment: right;
-                                            vertical-alignment: center;
-                                        }
-
-                                        SwissSlider {
-                                            width: 120px;
-                                            minimum: 1.0;
-                                            maximum: 10.0;
-                                            value <=> release-delay-sec;
-                                            fill-color: Palette.sky;
-                                            released => { settings-changed(); }
-                                        }
-                                    }
-                                }
-
-                                HorizontalLayout {
-                                    spacing: 20px;
-                                    SwissCheckBox {
-                                        text: "Автоподключение к OBS при старте";
-                                        checked <=> obs-auto-connect;
-                                        toggled => { settings-changed(); }
-                                    }
-                                    SwissCheckBox {
-                                        text: "Сворачивать в трей при закрытии";
-                                        checked <=> minimize-to-tray;
-                                        toggled => { settings-changed(); }
-                                    }
-                                }
-
-                                Rectangle { vertical-stretch: 1; }
-                            }
-                        }
-                    }
-                }
-
-                // ------------------------------------------------------------
-                // TAB 02: TWITCH SONG REQUESTS + QUEUE MATRIX
-                // ------------------------------------------------------------
-                if active-tab == 1 : Rectangle {
-                    vertical-stretch: 1;
-                    background: Palette.seam;
-
-                    VerticalLayout {
-                        spacing: 1px;
-
-                        // Cell 02.1: Twitch Auth & Bot Controls
+                        // Cell 01.1: Live Now Playing Deck + Transport + Volume
                         Rectangle {
                             background: Palette.mantle;
 
@@ -1190,125 +956,200 @@ export component AppWindow inherits Window {
                                 padding: 12px;
                                 spacing: 10px;
 
+                                // Top deck strip: session status + 1-click Login / Start-Stop
                                 HorizontalLayout {
                                     spacing: 8px;
                                     alignment: space-between;
 
                                     HorizontalLayout {
                                         spacing: 8px;
+                                        horizontal-stretch: 1;
+
+                                        StatusTag {
+                                            text: twitch-logged-in ? twitch-account-text : "TWITCH: OFFLINE";
+                                            accent: twitch-logged-in ? Palette.green : Palette.overlay1;
+                                            bg: twitch-logged-in ? Palette.green-tint : Palette.oled;
+                                            border-col: twitch-logged-in ? Palette.green-border : Palette.seam-strong;
+                                        }
+
                                         Text {
-                                            text: "[ 01 ]";
+                                            horizontal-stretch: 1;
+                                            text: bot-status-text;
                                             font-family: Palette.font-mono;
                                             font-size: 11px;
-                                            font-weight: 600;
-                                            color: Palette.sky;
+                                            color: bot-running ? Palette.mauve : Palette.subtext0;
                                             vertical-alignment: center;
+                                            overflow: elide;
                                         }
-                                        Text {
-                                            text: "Аккаунт Twitch (Device Code Flow)";
-                                            font-family: Palette.font-sans;
-                                            font-size: 14px;
-                                            font-weight: 700;
-                                            color: Palette.text;
-                                            vertical-alignment: center;
-                                        }
-                                    }
-
-                                    StatusTag {
-                                        text: twitch-account-text;
-                                        accent: twitch-logged-in ? Palette.green : Palette.overlay1;
-                                        bg: twitch-logged-in ? Palette.green-tint : Palette.oled;
-                                        border-col: twitch-logged-in ? Palette.green-border : Palette.seam-strong;
-                                    }
-                                }
-
-                                HorizontalLayout {
-                                    spacing: 8px;
-
-                                    SwissInput {
-                                        horizontal-stretch: 1;
-                                        mono: true;
-                                        text <=> twitch-client-id;
-                                        placeholder-text: "Twitch Public Client ID";
-                                        edited => { settings-changed(); }
                                     }
 
                                     if !twitch-logged-in : SwissButton {
-                                        text: twitch-auth-busy ? "ОЖИДАНИЕ..." : "ВОЙТИ В TWITCH";
+                                        text: twitch-auth-busy ? "ОЖИДАНИЕ..." : "ВОЙТИ ЧЕРЕЗ TWITCH";
                                         variant: "ink";
                                         enabled: !twitch-auth-busy;
                                         clicked => { twitch-login(); }
                                     }
 
                                     if twitch-logged-in : SwissButton {
-                                        text: "ВЫЙТИ";
-                                        clicked => { twitch-logout(); }
-                                    }
-
-                                    SwissButton {
-                                        text: bot-running ? "ОСТАНОВИТЬ" : "ЗАПУСТИТЬ БОТА";
-                                        variant: bot-running ? "danger" : (twitch-logged-in ? "signal" : "default");
-                                        enabled: twitch-logged-in;
+                                        text: bot-running ? "ОСТАНОВИТЬ" : "ЗАПУСТИТЬ ПЛЕЕР";
+                                        variant: bot-running ? "danger" : "ink";
                                         clicked => { toggle-bot(); }
                                     }
                                 }
 
-                                HorizontalLayout {
-                                    spacing: 14px;
-                                    SwissCheckBox {
-                                        text: "Баллы канала";
-                                        checked <=> enable-channel-points;
-                                        toggled => { settings-changed(); }
-                                    }
-                                    SwissCheckBox {
-                                        text: "Чат (!sr / !skip)";
-                                        checked <=> enable-chat-commands;
-                                        toggled => { settings-changed(); }
-                                    }
-                                    SwissCheckBox {
-                                        text: "Поиск по названию";
-                                        checked <=> allow-text-search;
-                                        toggled => { settings-changed(); }
-                                    }
-                                    SwissCheckBox {
-                                        text: "Возврат баллов";
-                                        checked <=> auto-refund-on-error;
-                                        toggled => { settings-changed(); }
+                                // Elevated Now Playing Card (Palette.base)
+                                Rectangle {
+                                    background: Palette.base;
+                                    border-width: 1px;
+                                    border-color: Palette.seam-strong;
+
+                                    VerticalLayout {
+                                        padding: 10px;
+                                        spacing: 8px;
+
+                                        HorizontalLayout {
+                                            spacing: 10px;
+
+                                            Rectangle {
+                                                width: 3px;
+                                                background: !bot-running ? Palette.overlay0
+                                                    : player-paused ? Palette.yellow
+                                                    : Palette.sky;
+                                            }
+
+                                            VerticalLayout {
+                                                horizontal-stretch: 1;
+                                                spacing: 3px;
+
+                                                HorizontalLayout {
+                                                    alignment: space-between;
+                                                    spacing: 8px;
+
+                                                    Text {
+                                                        text: player-paused ? "[ PAUSED ]" : "[ NOW PLAYING ]";
+                                                        font-family: Palette.font-mono;
+                                                        font-size: 9px;
+                                                        font-weight: 600;
+                                                        letter-spacing: 0.6px;
+                                                        color: player-paused ? Palette.yellow : Palette.sky;
+                                                    }
+
+                                                    Text {
+                                                        text: elapsed-text;
+                                                        font-family: Palette.font-mono;
+                                                        font-size: 10px;
+                                                        font-weight: 600;
+                                                        color: Palette.teal;
+                                                    }
+                                                }
+
+                                                Text {
+                                                    text: now-playing-text;
+                                                    font-family: Palette.font-sans;
+                                                    font-size: 14px;
+                                                    font-weight: 600;
+                                                    color: Palette.text;
+                                                    overflow: elide;
+                                                }
+                                            }
+                                        }
+
+                                        // 0px Live Progress Bar (Sky -> Mauve)
+                                        Rectangle {
+                                            height: 4px;
+                                            border-radius: 0px;
+                                            background: Palette.oled;
+                                            border-width: 1px;
+                                            border-color: Palette.seam;
+
+                                            Rectangle {
+                                                x: 0px;
+                                                y: 0px;
+                                                height: parent.height;
+                                                width: parent.width * Math.clamp(track-progress, 0.0, 1.0);
+                                                background: @linear-gradient(90deg, #89dceb 0%, #cba6f7 100%);
+                                            }
+                                        }
+
+                                        // Transport buttons + Live mpv Volume fader
+                                        HorizontalLayout {
+                                            spacing: 8px;
+
+                                            SwissButton {
+                                                text: player-paused ? "ПРОДОЛЖИТЬ" : "ПАУЗА";
+                                                variant: player-paused ? "ink" : "signal";
+                                                enabled: bot-running;
+                                                clicked => { toggle-pause(); }
+                                            }
+
+                                            SwissButton {
+                                                text: "СКИП";
+                                                variant: "default";
+                                                enabled: bot-running;
+                                                clicked => { skip-track(); }
+                                            }
+
+                                            SwissButton {
+                                                text: "БАН ТРЕКА";
+                                                variant: "danger";
+                                                enabled: bot-running;
+                                                clicked => { ban-current(); }
+                                            }
+
+                                            Rectangle {
+                                                width: 1px;
+                                                background: Palette.seam-strong;
+                                            }
+
+                                            Text {
+                                                text: "VOL " + Math.round(player-volume) + "%";
+                                                font-family: Palette.font-mono;
+                                                font-size: 11px;
+                                                font-weight: 600;
+                                                color: Palette.teal;
+                                                width: 66px;
+                                                vertical-alignment: center;
+                                            }
+
+                                            SwissSlider {
+                                                horizontal-stretch: 1;
+                                                minimum: 5.0;
+                                                maximum: 100.0;
+                                                value <=> player-volume;
+                                                fill-color: Palette.sky;
+                                                changed => { volume-changed(); }
+                                                released => { settings-changed(); }
+                                            }
+                                        }
                                     }
                                 }
 
+                                // Manual Add Track Input Bar
                                 HorizontalLayout {
-                                    spacing: 10px;
-                                    Text {
-                                        text: "ГРОМКОСТЬ: " + Math.round(player-volume) + "%";
-                                        font-family: Palette.font-mono;
-                                        font-size: 11px;
-                                        font-weight: 600;
-                                        color: Palette.teal;
-                                        width: 112px;
-                                        vertical-alignment: center;
-                                    }
-                                    SwissSlider {
+                                    spacing: 8px;
+
+                                    SwissInput {
                                         horizontal-stretch: 1;
-                                        minimum: 10.0;
-                                        maximum: 100.0;
-                                        value <=> player-volume;
-                                        fill-color: Palette.sky;
-                                        released => { settings-changed(); }
+                                        text <=> manual-query;
+                                        placeholder-text: "Добавить трек вручную: ссылка YouTube / SoundCloud / VK или название...";
+                                        accepted => {
+                                            if (bot-running) {
+                                                add-manual-track();
+                                            }
+                                        }
                                     }
-                                    Text {
-                                        text: bot-status-text;
-                                        font-family: Palette.font-mono;
-                                        font-size: 11px;
-                                        color: bot-running ? Palette.mauve : Palette.overlay1;
-                                        vertical-alignment: center;
-                                        overflow: elide;
+
+                                    SwissButton {
+                                        text: "+ ДОБАВИТЬ";
+                                        variant: "signal";
+                                        enabled: bot-running;
+                                        clicked => { add-manual-track(); }
                                     }
                                 }
                             }
                         }
 
-                        // Cell 02.2: Elevated Now Playing + Recessed OLED Queue Well
+                        // Cell 01.2: Recessed OLED Queue Well + OBS Dock/Overlay Copy Strip
                         Rectangle {
                             vertical-stretch: 1;
                             background: Palette.mantle;
@@ -1323,62 +1164,7 @@ export component AppWindow inherits Window {
 
                             VerticalLayout {
                                 padding: 12px;
-                                spacing: 10px;
-
-                                // Elevated Now Playing Control Bar
-                                Rectangle {
-                                    background: Palette.base;
-                                    border-width: 1px;
-                                    border-color: Palette.seam-strong;
-
-                                    HorizontalLayout {
-                                        padding-left: 10px;
-                                        padding-right: 10px;
-                                        padding-top: 8px;
-                                        padding-bottom: 8px;
-                                        spacing: 8px;
-
-                                        Rectangle {
-                                            width: 3px;
-                                            background: bot-running ? Palette.sky : Palette.overlay0;
-                                        }
-
-                                        VerticalLayout {
-                                            horizontal-stretch: 1;
-                                            spacing: 2px;
-                                            Text {
-                                                text: "[ NOW PLAYING ]";
-                                                font-family: Palette.font-mono;
-                                                font-size: 9px;
-                                                font-weight: 600;
-                                                letter-spacing: 0.6px;
-                                                color: Palette.overlay1;
-                                            }
-                                            Text {
-                                                text: now-playing-text;
-                                                font-family: Palette.font-sans;
-                                                font-size: 13px;
-                                                font-weight: 600;
-                                                color: Palette.text;
-                                                overflow: elide;
-                                            }
-                                        }
-
-                                        SwissButton {
-                                            text: "ПРОПУСТИТЬ";
-                                            variant: "signal";
-                                            enabled: bot-running;
-                                            clicked => { skip-track(); }
-                                        }
-
-                                        SwissButton {
-                                            text: "ОЧИСТИТЬ";
-                                            variant: "danger";
-                                            enabled: bot-running;
-                                            clicked => { clear-queue(); }
-                                        }
-                                    }
-                                }
+                                spacing: 8px;
 
                                 // Recessed #0b0b13 OLED Queue Well
                                 Rectangle {
@@ -1389,42 +1175,60 @@ export component AppWindow inherits Window {
 
                                     VerticalLayout {
                                         padding: 8px;
-                                        spacing: 4px;
+                                        spacing: 6px;
 
                                         HorizontalLayout {
                                             alignment: space-between;
-                                            Text {
-                                                text: "[ ОЧЕРЕДЬ ЗАКАЗОВ ]";
-                                                font-family: Palette.font-mono;
-                                                font-size: 10px;
-                                                font-weight: 600;
-                                                color: Palette.overlay1;
+                                            spacing: 8px;
+
+                                            HorizontalLayout {
+                                                spacing: 10px;
+                                                Text {
+                                                    text: "[ ОЧЕРЕДЬ ЗАКАЗОВ ]";
+                                                    font-family: Palette.font-mono;
+                                                    font-size: 10px;
+                                                    font-weight: 600;
+                                                    color: Palette.overlay1;
+                                                    vertical-alignment: center;
+                                                }
+                                                Text {
+                                                    text: "ТРЕКОВ: " + queue-items.length;
+                                                    font-family: Palette.font-mono;
+                                                    font-size: 10px;
+                                                    font-weight: 600;
+                                                    color: queue-items.length > 0 ? Palette.sky : Palette.overlay0;
+                                                    vertical-alignment: center;
+                                                }
                                             }
-                                            Text {
-                                                text: "ТРЕКОВ: " + queue-items.length;
-                                                font-family: Palette.font-mono;
-                                                font-size: 10px;
-                                                font-weight: 600;
-                                                color: queue-items.length > 0 ? Palette.sky : Palette.overlay0;
+
+                                            SwissButton {
+                                                text: "ОЧИСТИТЬ ВСЁ";
+                                                variant: "danger";
+                                                compact: true;
+                                                enabled: bot-running && queue-items.length > 0;
+                                                clicked => { clear-queue(); }
                                             }
                                         }
 
                                         if queue-items.length == 0 : Rectangle {
                                             vertical-stretch: 1;
                                             Text {
-                                                text: "Очередь пуста — ожидание заказов из чата (!sr) или баллов канала";
+                                                text: bot-running
+                                                    ? "Очередь пуста — ожидание заказов за баллы канала, !sr в чате или ручного добавления"
+                                                    : "Нажмите «ЗАПУСТИТЬ ПЛЕЕР» выше, чтобы принимать заказы за баллы Twitch";
                                                 font-family: Palette.font-mono;
                                                 font-size: 11px;
                                                 color: Palette.overlay0;
                                                 horizontal-alignment: center;
                                                 vertical-alignment: center;
+                                                wrap: word-wrap;
                                             }
                                         }
 
                                         if queue-items.length > 0 : ListView {
                                             vertical-stretch: 1;
-                                            for line in queue-items : Rectangle {
-                                                height: 26px;
+                                            for line[idx] in queue-items : Rectangle {
+                                                height: 28px;
                                                 border-width: 0px;
 
                                                 Rectangle {
@@ -1435,23 +1239,35 @@ export component AppWindow inherits Window {
                                                     background: Palette.seam;
                                                 }
 
-                                                Text {
-                                                    x: 4px;
-                                                    width: parent.width - 8px;
-                                                    height: parent.height;
-                                                    text: line;
-                                                    font-family: Palette.font-mono;
-                                                    font-size: 11px;
-                                                    color: Palette.subtext1;
-                                                    vertical-alignment: center;
-                                                    overflow: elide;
+                                                HorizontalLayout {
+                                                    padding-left: 4px;
+                                                    padding-right: 4px;
+                                                    spacing: 8px;
+
+                                                    Text {
+                                                        horizontal-stretch: 1;
+                                                        text: line;
+                                                        font-family: Palette.font-mono;
+                                                        font-size: 11px;
+                                                        color: Palette.subtext1;
+                                                        vertical-alignment: center;
+                                                        overflow: elide;
+                                                    }
+
+                                                    SwissButton {
+                                                        text: "×";
+                                                        variant: "danger";
+                                                        compact: true;
+                                                        enabled: bot-running;
+                                                        clicked => { remove-queue-item(idx); }
+                                                    }
                                                 }
                                             }
                                         }
                                     }
                                 }
 
-                                // Real Click-to-Copy Local OBS Endpoints Strip (no dead labels!)
+                                // Real Click-to-Copy Local OBS Endpoints Strip
                                 Rectangle {
                                     background: Palette.oled;
                                     border-width: 1px;
@@ -1510,147 +1326,16 @@ export component AppWindow inherits Window {
                 }
 
                 // ------------------------------------------------------------
-                // TAB 03: RU YOUTUBE TRANSPORT & MEDIA ENGINE MATRIX
+                // TAB 02: TWITCH OAUTH PKCE & CHANNEL POINTS REWARD
                 // ------------------------------------------------------------
-                if active-tab == 2 : Rectangle {
+                if active-tab == 1 : Rectangle {
                     vertical-stretch: 1;
                     background: Palette.seam;
 
                     VerticalLayout {
                         spacing: 1px;
 
-                        // Cell 03.1: Split-Routing Network Transport
-                        Rectangle {
-                            vertical-stretch: 1;
-                            background: Palette.mantle;
-
-                            Rectangle {
-                                x: 0px;
-                                y: 0px;
-                                width: parent.width;
-                                height: 1px;
-                                background: Palette.specular-top;
-                            }
-
-                            VerticalLayout {
-                                padding: 14px;
-                                spacing: 10px;
-
-                                HorizontalLayout {
-                                    spacing: 8px;
-                                    Text {
-                                        text: "[ 01 ]";
-                                        font-family: Palette.font-mono;
-                                        font-size: 11px;
-                                        font-weight: 600;
-                                        color: Palette.sky;
-                                        vertical-alignment: center;
-                                    }
-                                    Text {
-                                        text: "Транспорт для YouTube / SoundCloud (Split-Routing)";
-                                        font-family: Palette.font-sans;
-                                        font-size: 14px;
-                                        font-weight: 700;
-                                        color: Palette.text;
-                                        vertical-alignment: center;
-                                    }
-                                }
-
-                                Text {
-                                    text: "Без прав админа и без WinDivert (безопасно для античитов). VK Video, Rutube, OBS и Twitch идут напрямую.";
-                                    font-family: Palette.font-sans;
-                                    font-size: 11px;
-                                    color: Palette.subtext0;
-                                    wrap: word-wrap;
-                                }
-
-                                SwissSelect {
-                                    model: [
-                                        "Авто (Прямое -> Userspace TLS-Split -> Локальный прокси)",
-                                        "Локальный SOCKS5 / HTTP прокси (Hiddify / v2rayN / Nekoray)",
-                                        "Встроенный Userspace TLS-Split (без прав админа)",
-                                        "Только прямое соединение (VK Video / Rutube / без прокси)"
-                                    ];
-                                    current-index <=> youtube-transport-index;
-                                    selected => { settings-changed(); }
-                                }
-
-                                HorizontalLayout {
-                                    spacing: 8px;
-
-                                    SwissInput {
-                                        horizontal-stretch: 1;
-                                        mono: true;
-                                        text <=> custom-proxy-url;
-                                        placeholder-text: "socks5h://127.0.0.1:10808";
-                                        edited => { settings-changed(); }
-                                    }
-
-                                    SwissButton {
-                                        text: "НАЙТИ ПРОКСИ";
-                                        clicked => { detect-local-proxy(); }
-                                    }
-
-                                    SwissButton {
-                                        text: youtube-diag-busy ? "ПРОВЕРКА..." : "ПРОВЕРИТЬ YT";
-                                        variant: "ink";
-                                        enabled: !youtube-diag-busy;
-                                        clicked => { probe-youtube(); }
-                                    }
-                                }
-
-                                HorizontalLayout {
-                                    spacing: 10px;
-                                    Text {
-                                        text: "COOKIES БРАУЗЕРА:";
-                                        font-family: Palette.font-mono;
-                                        font-size: 11px;
-                                        font-weight: 600;
-                                        color: Palette.overlay1;
-                                        vertical-alignment: center;
-                                    }
-                                    SwissSelect {
-                                        horizontal-stretch: 1;
-                                        model: ["Не использовать", "chrome", "edge", "firefox", "yandex"];
-                                        current-index <=> cookies-browser-index;
-                                        selected => { settings-changed(); }
-                                    }
-                                }
-
-                                // Recessed #0b0b13 OLED Diagnostic Console Well
-                                Rectangle {
-                                    vertical-stretch: 1;
-                                    min-height: 76px;
-                                    background: Palette.oled;
-                                    border-width: 1px;
-                                    border-color: Palette.seam-strong;
-
-                                    VerticalLayout {
-                                        padding: 10px;
-                                        spacing: 6px;
-
-                                        Text {
-                                            text: "[ ДИАГНОСТИКА СЕТИ ]";
-                                            font-family: Palette.font-mono;
-                                            font-size: 9px;
-                                            font-weight: 600;
-                                            letter-spacing: 0.6px;
-                                            color: Palette.teal;
-                                        }
-
-                                        Text {
-                                            text: proxy-detect-text;
-                                            font-family: Palette.font-mono;
-                                            font-size: 11px;
-                                            color: Palette.subtext1;
-                                            wrap: word-wrap;
-                                        }
-                                    }
-                                }
-                            }
-                        }
-
-                        // Cell 03.2: Media Engine Binaries (Honest semantic color: Teal when ready, Yellow when missing)
+                        // Cell 02.1: 1-Click Twitch OAuth PKCE Account
                         Rectangle {
                             background: Palette.mantle;
 
@@ -1673,7 +1358,7 @@ export component AppWindow inherits Window {
                                     HorizontalLayout {
                                         spacing: 8px;
                                         Text {
-                                            text: "[ 02 ]";
+                                            text: "[ 01 ]";
                                             font-family: Palette.font-mono;
                                             font-size: 11px;
                                             font-weight: 600;
@@ -1681,7 +1366,7 @@ export component AppWindow inherits Window {
                                             vertical-alignment: center;
                                         }
                                         Text {
-                                            text: "Медиа-движок (yt-dlp + deno + mpv)";
+                                            text: "Аккаунт Twitch (вход в 1 клик · OAuth PKCE)";
                                             font-family: Palette.font-sans;
                                             font-size: 14px;
                                             font-weight: 700;
@@ -1691,29 +1376,672 @@ export component AppWindow inherits Window {
                                     }
 
                                     StatusTag {
-                                        text: engine-status-text;
-                                        accent: engine-ready ? Palette.teal : Palette.yellow;
-                                        bg: engine-ready ? Palette.teal-tint : Palette.yellow-tint;
-                                        border-col: engine-ready ? Palette.teal-border : Palette.yellow-border;
+                                        text: twitch-account-text;
+                                        accent: twitch-logged-in ? Palette.green : Palette.overlay1;
+                                        bg: twitch-logged-in ? Palette.green-tint : Palette.oled;
+                                        border-col: twitch-logged-in ? Palette.green-border : Palette.seam-strong;
                                     }
                                 }
 
                                 HorizontalLayout {
-                                    spacing: 10px;
-                                    SwissButton {
-                                        text: engine-update-busy ? "СКАЧИВАНИЕ..." : "УСТАНОВИТЬ / ОБНОВИТЬ YT-DLP И DENO";
-                                        variant: "signal";
-                                        enabled: !engine-update-busy;
-                                        clicked => { update-engine(); }
+                                    spacing: 8px;
+
+                                    if !twitch-logged-in : SwissButton {
+                                        text: twitch-auth-busy ? "ОТКРЫТ БРАУЗЕР..." : "ВОЙТИ ЧЕРЕЗ TWITCH";
+                                        variant: "ink";
+                                        enabled: !twitch-auth-busy;
+                                        clicked => { twitch-login(); }
                                     }
+
+                                    if twitch-logged-in : SwissButton {
+                                        text: "ВЫЙТИ ИЗ АККАУНТА";
+                                        variant: "default";
+                                        clicked => { twitch-logout(); }
+                                    }
+
+                                    SwissButton {
+                                        text: bot-running ? "ОСТАНОВИТЬ ПЛЕЕР" : "ЗАПУСТИТЬ ПЛЕЕР";
+                                        variant: bot-running ? "danger" : (twitch-logged-in ? "signal" : "default");
+                                        enabled: twitch-logged-in;
+                                        clicked => { toggle-bot(); }
+                                    }
+
                                     Text {
                                         horizontal-stretch: 1;
-                                        text: engine-update-msg;
+                                        text: bot-status-text;
                                         font-family: Palette.font-mono;
                                         font-size: 11px;
-                                        color: Palette.subtext0;
+                                        color: bot-running ? Palette.mauve : Palette.subtext0;
                                         vertical-alignment: center;
+                                        overflow: elide;
+                                    }
+                                }
+
+                                // Collapsible advanced override (hidden by default for zero-friction UX)
+                                SwissCheckBox {
+                                    text: "Расширенные настройки: свой Twitch Client ID (для разработчиков)";
+                                    checked <=> show-advanced-auth;
+                                }
+
+                                if show-advanced-auth : HorizontalLayout {
+                                    spacing: 8px;
+                                    Text {
+                                        text: "CLIENT ID:";
+                                        font-family: Palette.font-mono;
+                                        font-size: 11px;
+                                        font-weight: 600;
+                                        color: Palette.overlay1;
+                                        vertical-alignment: center;
+                                    }
+                                    SwissInput {
+                                        horizontal-stretch: 1;
+                                        mono: true;
+                                        text <=> twitch-client-id;
+                                        placeholder-text: "Пусто = встроенный Public Client (http://localhost:17455/auth/callback)";
+                                        edited => { settings-changed(); }
+                                    }
+                                }
+                            }
+                        }
+
+                        // Cell 02.2: Channel Points Reward & Request Rules
+                        Rectangle {
+                            vertical-stretch: 1;
+                            background: Palette.mantle;
+
+                            Rectangle {
+                                x: 0px;
+                                y: 0px;
+                                width: parent.width;
+                                height: 1px;
+                                background: Palette.specular-top;
+                            }
+
+                            VerticalLayout {
+                                padding: 14px;
+                                spacing: 11px;
+
+                                HorizontalLayout {
+                                    spacing: 8px;
+                                    Text {
+                                        text: "[ 02 ]";
+                                        font-family: Palette.font-mono;
+                                        font-size: 11px;
+                                        font-weight: 600;
+                                        color: Palette.sky;
+                                        vertical-alignment: center;
+                                    }
+                                    Text {
+                                        text: "Награда за баллы канала и правила заказов";
+                                        font-family: Palette.font-sans;
+                                        font-size: 14px;
+                                        font-weight: 700;
+                                        color: Palette.text;
+                                        vertical-alignment: center;
+                                    }
+                                }
+
+                                // Reward Title + Cost + Apply to Twitch
+                                HorizontalLayout {
+                                    spacing: 8px;
+
+                                    VerticalLayout {
+                                        horizontal-stretch: 1;
+                                        spacing: 4px;
+                                        Text {
+                                            text: "НАЗВАНИЕ НАГРАДЫ";
+                                            font-family: Palette.font-mono;
+                                            font-size: 9px;
+                                            font-weight: 600;
+                                            color: Palette.overlay1;
+                                        }
+                                        SwissInput {
+                                            text <=> reward-title;
+                                            placeholder-text: "Заказ музыки";
+                                            edited => { settings-changed(); }
+                                        }
+                                    }
+
+                                    VerticalLayout {
+                                        width: 110px;
+                                        spacing: 4px;
+                                        Text {
+                                            text: "ЦЕНА (БАЛЛЫ)";
+                                            font-family: Palette.font-mono;
+                                            font-size: 9px;
+                                            font-weight: 600;
+                                            color: Palette.overlay1;
+                                        }
+                                        SwissInput {
+                                            mono: true;
+                                            text <=> reward-cost;
+                                            placeholder-text: "500";
+                                            edited => { settings-changed(); }
+                                        }
+                                    }
+
+                                    VerticalLayout {
+                                        spacing: 4px;
+                                        Text {
+                                            text: " ";
+                                            font-size: 9px;
+                                        }
+                                        SwissButton {
+                                            text: "ПРИМЕНИТЬ К TWITCH";
+                                            variant: "signal";
+                                            enabled: bot-running;
+                                            clicked => { sync-reward(); }
+                                        }
+                                    }
+                                }
+
+                                // Limits: Max track length & Cooldown
+                                HorizontalLayout {
+                                    spacing: 12px;
+
+                                    VerticalLayout {
+                                        horizontal-stretch: 1;
+                                        spacing: 4px;
+                                        Text {
+                                            text: "МАКС. ДЛИТЕЛЬНОСТЬ ТРЕКА (МИН)";
+                                            font-family: Palette.font-mono;
+                                            font-size: 9px;
+                                            font-weight: 600;
+                                            color: Palette.overlay1;
+                                        }
+                                        SwissInput {
+                                            mono: true;
+                                            text <=> max-track-min;
+                                            placeholder-text: "6";
+                                            edited => { settings-changed(); }
+                                        }
+                                    }
+
+                                    VerticalLayout {
+                                        horizontal-stretch: 1;
+                                        spacing: 4px;
+                                        Text {
+                                            text: "КУЛДАУН НА ЗРИТЕЛЯ (СЕК)";
+                                            font-family: Palette.font-mono;
+                                            font-size: 9px;
+                                            font-weight: 600;
+                                            color: Palette.overlay1;
+                                        }
+                                        SwissInput {
+                                            mono: true;
+                                            text <=> user-cooldown-sec;
+                                            placeholder-text: "60";
+                                            edited => { settings-changed(); }
+                                        }
+                                    }
+                                }
+
+                                // Checkboxes (2 rows)
+                                HorizontalLayout {
+                                    spacing: 16px;
+                                    SwissCheckBox {
+                                        text: "Баллы канала";
+                                        checked <=> enable-channel-points;
+                                        toggled => { settings-changed(); }
+                                    }
+                                    SwissCheckBox {
+                                        text: "Авто-пауза награды при стопе";
+                                        checked <=> auto-pause-reward;
+                                        toggled => { settings-changed(); }
+                                    }
+                                    SwissCheckBox {
+                                        text: "Авто-возврат баллов";
+                                        checked <=> auto-refund-on-error;
+                                        toggled => { settings-changed(); }
+                                    }
+                                }
+
+                                HorizontalLayout {
+                                    spacing: 16px;
+                                    SwissCheckBox {
+                                        text: "Чат-команды (!sr / !skip / !song)";
+                                        checked <=> enable-chat-commands;
+                                        toggled => { settings-changed(); }
+                                    }
+                                    SwissCheckBox {
+                                        text: "Поиск по названию (не только ссылки)";
+                                        checked <=> allow-text-search;
+                                        toggled => { settings-changed(); }
+                                    }
+                                }
+
+                                // Recessed OLED Reward Telemetry Box
+                                Rectangle {
+                                    vertical-stretch: 1;
+                                    min-height: 58px;
+                                    background: Palette.oled;
+                                    border-width: 1px;
+                                    border-color: Palette.seam-strong;
+
+                                    VerticalLayout {
+                                        padding: 10px;
+                                        spacing: 4px;
+
+                                        Text {
+                                            text: "[ СТАТУС НАГРАДЫ TWITCH ]";
+                                            font-family: Palette.font-mono;
+                                            font-size: 9px;
+                                            font-weight: 600;
+                                            letter-spacing: 0.6px;
+                                            color: Palette.teal;
+                                        }
+
+                                        Text {
+                                            text: reward-status-text;
+                                            font-family: Palette.font-mono;
+                                            font-size: 11px;
+                                            color: Palette.subtext1;
+                                            wrap: word-wrap;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // ------------------------------------------------------------
+                // TAB 03: BACKGROUND PLAYER, OBS BRIDGE & RU YOUTUBE ENGINE
+                // ------------------------------------------------------------
+                if active-tab == 2 : ScrollView {
+                    vertical-stretch: 1;
+
+                    Rectangle {
+                        background: Palette.seam;
+
+                        VerticalLayout {
+                            spacing: 1px;
+
+                            // Cell 03.1: Background Player Auto-Pause
+                            Rectangle {
+                                background: Palette.mantle;
+
+                                Rectangle {
+                                    x: 0px;
+                                    y: 0px;
+                                    width: parent.width;
+                                    height: 1px;
+                                    background: Palette.specular-top;
+                                }
+
+                                VerticalLayout {
+                                    padding: 12px;
+                                    spacing: 8px;
+
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        alignment: space-between;
+
+                                        HorizontalLayout {
+                                            spacing: 8px;
+                                            Text {
+                                                text: "[ 01 ]";
+                                                font-family: Palette.font-mono;
+                                                font-size: 11px;
+                                                font-weight: 600;
+                                                color: Palette.sky;
+                                                vertical-alignment: center;
+                                            }
+                                            Text {
+                                                text: "Фоновый плеер (авто-пауза при заказе)";
+                                                font-family: Palette.font-sans;
+                                                font-size: 13px;
+                                                font-weight: 700;
+                                                color: Palette.text;
+                                                vertical-alignment: center;
+                                            }
+                                        }
+
+                                        Text {
+                                            text: test-result-text;
+                                            font-family: Palette.font-mono;
+                                            font-size: 10px;
+                                            color: Palette.teal;
+                                            horizontal-alignment: right;
+                                            vertical-alignment: center;
+                                            overflow: elide;
+                                        }
+                                    }
+
+                                    HorizontalLayout {
+                                        spacing: 8px;
+
+                                        SwissSelect {
+                                            horizontal-stretch: 1;
+                                            model: player-list;
+                                            current-index <=> selected-player-index;
+                                            selected(i) => { player-selected(i); }
+                                        }
+
+                                        SwissButton {
+                                            text: "ОБНОВИТЬ";
+                                            clicked => { refresh-players(); }
+                                        }
+
+                                        SwissButton {
+                                            text: "ТЕСТ ПАУЗЫ";
+                                            variant: "ink";
+                                            clicked => { test-pause(); }
+                                        }
+                                    }
+
+                                    HorizontalLayout {
+                                        spacing: 18px;
+                                        SwissCheckBox {
+                                            text: "Плавное затухание (Fade 400 мс)";
+                                            checked <=> smooth-fade-enabled;
+                                            toggled => { settings-changed(); }
+                                        }
+                                        SwissCheckBox {
+                                            text: "Сворачивать в трей при закрытии";
+                                            checked <=> minimize-to-tray;
+                                            toggled => { settings-changed(); }
+                                        }
+                                    }
+                                }
+                            }
+
+                            // Cell 03.2: Optional OBS WebSocket v5 (External Widgets)
+                            Rectangle {
+                                background: Palette.mantle;
+
+                                Rectangle {
+                                    x: 0px;
+                                    y: 0px;
+                                    width: parent.width;
+                                    height: 1px;
+                                    background: Palette.specular-top;
+                                }
+
+                                VerticalLayout {
+                                    padding: 12px;
+                                    spacing: 8px;
+
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        alignment: space-between;
+
+                                        HorizontalLayout {
+                                            spacing: 8px;
+                                            Text {
+                                                text: "[ 02 ]";
+                                                font-family: Palette.font-mono;
+                                                font-size: 11px;
+                                                font-weight: 600;
+                                                color: Palette.sky;
+                                                vertical-alignment: center;
+                                            }
+                                            Text {
+                                                text: "OBS WebSocket v5 (для внешних виджетов DonatePay / Trula)";
+                                                font-family: Palette.font-sans;
+                                                font-size: 13px;
+                                                font-weight: 700;
+                                                color: Palette.text;
+                                                vertical-alignment: center;
+                                            }
+                                        }
+
+                                        StatusTag {
+                                            text: obs-status-text;
+                                            accent: obs-connected ? Palette.green : Palette.yellow;
+                                            bg: obs-connected ? Palette.green-tint : Palette.yellow-tint;
+                                            border-col: obs-connected ? Palette.green-border : Palette.yellow-border;
+                                        }
+                                    }
+
+                                    HorizontalLayout {
+                                        spacing: 8px;
+
+                                        SwissInput {
+                                            width: 118px;
+                                            mono: true;
+                                            text <=> obs-host;
+                                            placeholder-text: "127.0.0.1";
+                                        }
+
+                                        SwissInput {
+                                            width: 68px;
+                                            mono: true;
+                                            text <=> obs-port;
+                                            placeholder-text: "4455";
+                                        }
+
+                                        SwissInput {
+                                            horizontal-stretch: 1;
+                                            text <=> obs-password;
+                                            placeholder-text: "Пароль OBS WebSocket";
+                                            input-type: InputType.password;
+                                        }
+
+                                        SwissButton {
+                                            text: obs-connected ? "ОТКЛЮЧИТЬ" : "ПОДКЛЮЧИТЬ";
+                                            variant: obs-connected ? "danger" : "ink";
+                                            clicked => { toggle-obs-connection(); }
+                                        }
+                                    }
+
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        Text {
+                                            text: "ИСТОЧНИК:";
+                                            font-family: Palette.font-mono;
+                                            font-size: 10px;
+                                            font-weight: 600;
+                                            color: Palette.overlay1;
+                                            vertical-alignment: center;
+                                        }
+                                        SwissSelect {
+                                            horizontal-stretch: 1;
+                                            model: obs-source-list;
+                                            current-index <=> selected-obs-source-index;
+                                            selected(i) => { obs-source-selected(i); }
+                                        }
+                                        SwissCheckBox {
+                                            text: "Автоподключение";
+                                            checked <=> obs-auto-connect;
+                                            toggled => { settings-changed(); }
+                                        }
+                                    }
+
+                                    Rectangle {
+                                        background: Palette.oled;
+                                        border-width: 1px;
+                                        border-color: Palette.seam;
+
+                                        HorizontalLayout {
+                                            padding: 8px;
+                                            spacing: 10px;
+
+                                            Text {
+                                                text: "ПОРОГ: " + Math.round(trigger-db) + " dB";
+                                                font-family: Palette.font-mono;
+                                                font-size: 10px;
+                                                font-weight: 600;
+                                                color: Palette.teal;
+                                                width: 90px;
+                                                vertical-alignment: center;
+                                            }
+
+                                            SwissSlider {
+                                                horizontal-stretch: 1;
+                                                minimum: -60.0;
+                                                maximum: -10.0;
+                                                value <=> trigger-db;
+                                                fill-color: Palette.teal;
+                                                released => { settings-changed(); }
+                                            }
+
+                                            Text {
+                                                text: "ТИШИНА: " + Math.round(release-delay-sec) + " С";
+                                                font-family: Palette.font-mono;
+                                                font-size: 10px;
+                                                font-weight: 600;
+                                                color: Palette.sky;
+                                                width: 76px;
+                                                horizontal-alignment: right;
+                                                vertical-alignment: center;
+                                            }
+
+                                            SwissSlider {
+                                                width: 110px;
+                                                minimum: 1.0;
+                                                maximum: 10.0;
+                                                value <=> release-delay-sec;
+                                                fill-color: Palette.sky;
+                                                released => { settings-changed(); }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            // Cell 03.3: RU Split-Routing Transport & Media Engine
+                            Rectangle {
+                                background: Palette.mantle;
+
+                                Rectangle {
+                                    x: 0px;
+                                    y: 0px;
+                                    width: parent.width;
+                                    height: 1px;
+                                    background: Palette.specular-top;
+                                }
+
+                                VerticalLayout {
+                                    padding: 12px;
+                                    spacing: 8px;
+
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        alignment: space-between;
+
+                                        HorizontalLayout {
+                                            spacing: 8px;
+                                            Text {
+                                                text: "[ 03 ]";
+                                                font-family: Palette.font-mono;
+                                                font-size: 11px;
+                                                font-weight: 600;
+                                                color: Palette.sky;
+                                                vertical-alignment: center;
+                                            }
+                                            Text {
+                                                text: "Сеть РФ (YouTube Split-Routing) и Движок";
+                                                font-family: Palette.font-sans;
+                                                font-size: 13px;
+                                                font-weight: 700;
+                                                color: Palette.text;
+                                                vertical-alignment: center;
+                                            }
+                                        }
+
+                                        StatusTag {
+                                            text: engine-status-text;
+                                            accent: engine-ready ? Palette.teal : Palette.yellow;
+                                            bg: engine-ready ? Palette.teal-tint : Palette.yellow-tint;
+                                            border-col: engine-ready ? Palette.teal-border : Palette.yellow-border;
+                                        }
+                                    }
+
+                                    Text {
+                                        text: "Без прав админа и WinDivert (безопасно для античитов). VK Video, Rutube, OBS и Twitch идут напрямую.";
+                                        font-family: Palette.font-sans;
+                                        font-size: 11px;
+                                        color: Palette.subtext0;
                                         wrap: word-wrap;
+                                    }
+
+                                    SwissSelect {
+                                        model: [
+                                            "Авто (Прямое -> Userspace TLS-Split -> Локальный прокси)",
+                                            "Локальный SOCKS5 / HTTP прокси (Hiddify / v2rayN / Nekoray)",
+                                            "Встроенный Userspace TLS-Split (без прав админа)",
+                                            "Только прямое соединение (VK Video / Rutube / без прокси)"
+                                        ];
+                                        current-index <=> youtube-transport-index;
+                                        selected => { settings-changed(); }
+                                    }
+
+                                    HorizontalLayout {
+                                        spacing: 8px;
+
+                                        SwissInput {
+                                            horizontal-stretch: 1;
+                                            mono: true;
+                                            text <=> custom-proxy-url;
+                                            placeholder-text: "socks5h://127.0.0.1:10808";
+                                            edited => { settings-changed(); }
+                                        }
+
+                                        SwissButton {
+                                            text: "НАЙТИ ПРОКСИ";
+                                            clicked => { detect-local-proxy(); }
+                                        }
+
+                                        SwissButton {
+                                            text: youtube-diag-busy ? "ПРОВЕРКА..." : "ПРОВЕРИТЬ YT";
+                                            variant: "ink";
+                                            enabled: !youtube-diag-busy;
+                                            clicked => { probe-youtube(); }
+                                        }
+                                    }
+
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        Text {
+                                            text: "COOKIES:";
+                                            font-family: Palette.font-mono;
+                                            font-size: 10px;
+                                            font-weight: 600;
+                                            color: Palette.overlay1;
+                                            vertical-alignment: center;
+                                        }
+                                        SwissSelect {
+                                            horizontal-stretch: 1;
+                                            model: ["Не использовать", "chrome", "edge", "firefox", "yandex"];
+                                            current-index <=> cookies-browser-index;
+                                            selected => { settings-changed(); }
+                                        }
+                                        SwissButton {
+                                            text: engine-update-busy ? "УСТАНОВКА..." : "ОБНОВИТЬ ДВИЖОК";
+                                            variant: "signal";
+                                            enabled: !engine-update-busy;
+                                            clicked => { update-engine(); }
+                                        }
+                                    }
+
+                                    // Recessed OLED Diagnostic & Engine Output
+                                    Rectangle {
+                                        min-height: 54px;
+                                        background: Palette.oled;
+                                        border-width: 1px;
+                                        border-color: Palette.seam-strong;
+
+                                        VerticalLayout {
+                                            padding: 8px;
+                                            spacing: 4px;
+
+                                            Text {
+                                                text: proxy-detect-text;
+                                                font-family: Palette.font-mono;
+                                                font-size: 10px;
+                                                color: Palette.subtext1;
+                                                wrap: word-wrap;
+                                            }
+
+                                            if engine-update-msg != "" : Text {
+                                                text: engine-update-msg;
+                                                font-family: Palette.font-mono;
+                                                font-size: 10px;
+                                                color: Palette.teal;
+                                                wrap: word-wrap;
+                                            }
+                                        }
                                     }
                                 }
                             }

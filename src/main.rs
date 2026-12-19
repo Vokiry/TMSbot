@@ -14,11 +14,11 @@ mod web;
 use crate::bot_runner::{run_twitch_bot, BotUiUpdate};
 use crate::config::{AppConfig, YoutubeTransportMode};
 use crate::media::{MediaController, PlayerSession};
-use crate::player::bins::{check_engine_status, download_or_update_yt_dlp_and_deno};
+use crate::player::bins::{check_engine_status, download_or_update_engine};
 use crate::state::{PauseAction, PauseGuard};
 use crate::triggers::obs_ws::{run_obs_session, ObsEvent};
-use crate::triggers::twitch::auth::TwitchAuth;
-use crate::web::{start_web_server, ControlCommand, LiveSnapshot, WebState};
+use crate::triggers::twitch::auth::{effective_client_id, PkceAuthSession, TwitchAuth};
+use crate::web::{start_web_server, ControlCommand, LiveSnapshot, PendingOAuthSlot, WebState};
 
 use slint::{
     CloseRequestResponse, ComponentHandle, Image, ModelRc, Rgba8Pixel, SharedPixelBuffer,
@@ -40,9 +40,14 @@ struct SharedRuntime {
     obs_sources: Vec<String>,
     obs_stop_tx: Option<oneshot::Sender<()>>,
     bot_stop_tx: Option<oneshot::Sender<()>>,
+    bot_task: Option<tokio::task::JoinHandle<()>>,
     bot_cmd_tx: Option<mpsc::UnboundedSender<ControlCommand>>,
     guard: PauseGuard,
     last_meter_ui_update: Instant,
+}
+
+fn format_mmss(sec: u64) -> String {
+    format!("{:02}:{:02}", sec / 60, sec % 60)
 }
 
 /// Generate a crisp 32x32 Swiss Obsidian neutral tray icon (0px Crust square, 1px hairline border,
@@ -99,6 +104,27 @@ fn cookie_browser_to_index(name: &str) -> i32 {
         .unwrap_or(0) as i32
 }
 
+/// Gracefully signal OBS & Bot tasks to stop and wait briefly for Twitch reward auto-pause cleanup.
+fn graceful_shutdown(rt: &tokio::runtime::Runtime, shared: &Arc<Mutex<SharedRuntime>>) {
+    let bot_handle = {
+        let mut st = shared.lock().unwrap();
+        if let Some(tx) = st.obs_stop_tx.take() {
+            let _ = tx.send(());
+        }
+        if let Some(tx) = st.bot_stop_tx.take() {
+            let _ = tx.send(());
+        }
+        st.bot_cmd_tx = None;
+        st.bot_task.take()
+    };
+
+    if let Some(handle) = bot_handle {
+        rt.block_on(async {
+            let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+        });
+    }
+}
+
 fn main() -> Result<(), slint::PlatformError> {
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -149,13 +175,15 @@ fn main() -> Result<(), slint::PlatformError> {
         obs_sources: Vec::new(),
         obs_stop_tx: None,
         bot_stop_tx: None,
+        bot_task: None,
         bot_cmd_tx: None,
         guard,
         last_meter_ui_update: Instant::now() - Duration::from_secs(1),
     }));
 
-    // Local OBS Custom Dock & Now Playing Overlay HTTP server
+    // Local HTTP server: OAuth PKCE callback + OBS Custom Dock + Now Playing Overlay
     let overlay_state = Arc::new(Mutex::new(LiveSnapshot::default()));
+    let oauth_slot: PendingOAuthSlot = Arc::new(Mutex::new(None));
     let (web_cmd_tx, mut web_cmd_rx) = mpsc::unbounded_channel();
     {
         let shared_bridge = Arc::clone(&shared);
@@ -172,6 +200,7 @@ fn main() -> Result<(), slint::PlatformError> {
         let state = WebState {
             snapshot: Arc::clone(&overlay_state),
             cmd_tx: web_cmd_tx.clone(),
+            oauth_slot: Arc::clone(&oauth_slot),
         };
         rt.spawn(start_web_server(port, state));
     }
@@ -195,13 +224,18 @@ fn main() -> Result<(), slint::PlatformError> {
     ui.set_cookies_browser_index(cookie_browser_to_index(&cfg.network.cookies_browser));
 
     ui.set_twitch_client_id(cfg.twitch.client_id.clone().into());
+    ui.set_reward_title(cfg.twitch.reward_title.clone().into());
+    ui.set_reward_cost(cfg.twitch.reward_cost.to_string().into());
+    ui.set_max_track_min(((cfg.twitch.max_track_seconds / 60).max(1)).to_string().into());
+    ui.set_user_cooldown_sec(cfg.twitch.user_cooldown_seconds.to_string().into());
     ui.set_enable_channel_points(cfg.twitch.enable_channel_points);
+    ui.set_auto_pause_reward(cfg.twitch.auto_pause_reward);
     ui.set_enable_chat_commands(cfg.twitch.enable_chat_commands);
     ui.set_allow_text_search(cfg.twitch.allow_text_search);
     ui.set_auto_refund_on_error(cfg.twitch.auto_refund_on_error);
     ui.set_player_volume(cfg.twitch.player_volume as f32);
-    ui.set_dock_url_text(format!("http://127.0.0.1:{}/dock", cfg.http_port).into());
-    ui.set_overlay_url_text(format!("http://127.0.0.1:{}/overlay", cfg.http_port).into());
+    ui.set_dock_url_text(format!("http://localhost:{}/dock", cfg.http_port).into());
+    ui.set_overlay_url_text(format!("http://localhost:{}/overlay", cfg.http_port).into());
 
     // Check existing stored Twitch token
     {
@@ -213,6 +247,7 @@ fn main() -> Result<(), slint::PlatformError> {
         if let Some(stored) = auth.stored() {
             ui.set_twitch_logged_in(true);
             ui.set_twitch_account_text(format!("@{}", stored.login).into());
+            ui.set_bot_status_text("Авторизован — нажмите «Запустить плеер»".into());
         }
     }
 
@@ -545,24 +580,25 @@ fn main() -> Result<(), slint::PlatformError> {
             }
         });
     }
-    tray.on_test_pause(trigger_test_pause.clone());
+    {
+        let tx = web_cmd_tx.clone();
+        tray.on_toggle_pause(move || {
+            let _ = tx.send(ControlCommand::TogglePause);
+        });
+    }
     {
         let tx = web_cmd_tx.clone();
         tray.on_skip_track(move || {
             let _ = tx.send(ControlCommand::Skip);
         });
     }
+    tray.on_test_pause(trigger_test_pause.clone());
     {
+        let rt = Arc::clone(&rt);
         let tray_weak = tray.as_weak();
         let shared = Arc::clone(&shared);
         tray.on_quit_app(move || {
-            let mut st = shared.lock().unwrap();
-            if let Some(tx) = st.obs_stop_tx.take() {
-                let _ = tx.send(());
-            }
-            if let Some(tx) = st.bot_stop_tx.take() {
-                let _ = tx.send(());
-            }
+            graceful_shutdown(&rt, &shared);
             if let Some(tr) = tray_weak.upgrade() {
                 tr.set_tray_visible(false);
             }
@@ -570,8 +606,9 @@ fn main() -> Result<(), slint::PlatformError> {
         });
     }
 
-    // Window close -> tray
+    // Window close -> tray (or graceful quit)
     {
+        let rt = Arc::clone(&rt);
         let shared = Arc::clone(&shared);
         let tray_weak = tray.as_weak();
         ui.window().on_close_requested(move || {
@@ -580,13 +617,7 @@ fn main() -> Result<(), slint::PlatformError> {
                 info!("Сворачиваю окно в системный трей.");
                 CloseRequestResponse::HideWindow
             } else {
-                let mut st = shared.lock().unwrap();
-                if let Some(tx) = st.obs_stop_tx.take() {
-                    let _ = tx.send(());
-                }
-                if let Some(tx) = st.bot_stop_tx.take() {
-                    let _ = tx.send(());
-                }
+                graceful_shutdown(&rt, &shared);
                 if let Some(tr) = tray_weak.upgrade() {
                     tr.set_tray_visible(false);
                 }
@@ -600,6 +631,13 @@ fn main() -> Result<(), slint::PlatformError> {
     ui.on_test_pause(trigger_test_pause);
     ui.on_toggle_obs_connection(trigger_obs_toggle.clone());
 
+    // Live player & queue controls
+    {
+        let tx = web_cmd_tx.clone();
+        ui.on_toggle_pause(move || {
+            let _ = tx.send(ControlCommand::TogglePause);
+        });
+    }
     {
         let tx = web_cmd_tx.clone();
         ui.on_skip_track(move || {
@@ -608,8 +646,72 @@ fn main() -> Result<(), slint::PlatformError> {
     }
     {
         let tx = web_cmd_tx.clone();
+        ui.on_ban_current(move || {
+            let _ = tx.send(ControlCommand::BanCurrent);
+        });
+    }
+    {
+        let tx = web_cmd_tx.clone();
+        ui.on_remove_queue_item(move |idx| {
+            if idx >= 0 {
+                let _ = tx.send(ControlCommand::RemoveAt(idx as usize));
+            }
+        });
+    }
+    {
+        let tx = web_cmd_tx.clone();
         ui.on_clear_queue(move || {
             let _ = tx.send(ControlCommand::ClearQueue);
+        });
+    }
+    {
+        let tx = web_cmd_tx.clone();
+        let ui_weak = ui.as_weak();
+        ui.on_add_manual_track(move || {
+            let Some(ui) = ui_weak.upgrade() else { return };
+            let query = ui.get_manual_query().trim().to_string();
+            if query.is_empty() {
+                return;
+            }
+            ui.set_manual_query("".into());
+            let _ = tx.send(ControlCommand::AddManual(query));
+        });
+    }
+    {
+        let tx = web_cmd_tx.clone();
+        let ui_weak = ui.as_weak();
+        ui.on_volume_changed(move || {
+            let Some(ui) = ui_weak.upgrade() else { return };
+            let vol = ui.get_player_volume().clamp(5.0, 100.0) as u8;
+            let _ = tx.send(ControlCommand::SetVolume(vol));
+        });
+    }
+    {
+        let tx = web_cmd_tx.clone();
+        let shared = Arc::clone(&shared);
+        let config_path = config_path.clone();
+        let ui_weak = ui.as_weak();
+        ui.on_sync_reward(move || {
+            let Some(ui) = ui_weak.upgrade() else { return };
+            let title = ui.get_reward_title().trim().to_string();
+            let title = if title.is_empty() {
+                "Заказ музыки".to_string()
+            } else {
+                title
+            };
+            let cost = ui
+                .get_reward_cost()
+                .trim()
+                .parse::<u32>()
+                .unwrap_or(500)
+                .max(1);
+            {
+                let mut st = shared.lock().unwrap();
+                st.config.twitch.reward_title = title.clone();
+                st.config.twitch.reward_cost = cost;
+                let _ = st.config.save(&config_path);
+            }
+            let _ = tx.send(ControlCommand::SyncReward { title, cost });
         });
     }
 
@@ -636,6 +738,7 @@ fn main() -> Result<(), slint::PlatformError> {
         let media = Arc::clone(&media);
         let rt = Arc::clone(&rt);
         let config_path = config_path.clone();
+        let tx = web_cmd_tx.clone();
         let ui_weak = ui.as_weak();
         ui.on_settings_changed(move || {
             let Some(ui) = ui_weak.upgrade() else { return };
@@ -648,14 +751,40 @@ fn main() -> Result<(), slint::PlatformError> {
             let yt_mode = YoutubeTransportMode::from_index(ui.get_youtube_transport_index());
             let proxy_url = ui.get_custom_proxy_url().to_string();
             let cookie_idx = ui.get_cookies_browser_index().max(0) as usize;
-            let cookies_browser = COOKIE_BROWSERS.get(cookie_idx).copied().unwrap_or("").to_string();
+            let cookies_browser = COOKIE_BROWSERS
+                .get(cookie_idx)
+                .copied()
+                .unwrap_or("")
+                .to_string();
 
-            let client_id = ui.get_twitch_client_id().to_string();
+            let client_id = ui.get_twitch_client_id().trim().to_string();
+            let reward_title = ui.get_reward_title().trim().to_string();
+            let reward_cost = ui
+                .get_reward_cost()
+                .trim()
+                .parse::<u32>()
+                .ok()
+                .filter(|&c| c > 0);
+            let max_track_seconds = ui
+                .get_max_track_min()
+                .trim()
+                .parse::<u64>()
+                .ok()
+                .filter(|&m| m > 0)
+                .map(|m| m.min(60) * 60);
+            let user_cooldown_seconds = ui
+                .get_user_cooldown_sec()
+                .trim()
+                .parse::<u64>()
+                .ok();
             let enable_cp = ui.get_enable_channel_points();
+            let auto_pause_reward = ui.get_auto_pause_reward();
             let enable_chat = ui.get_enable_chat_commands();
             let allow_search = ui.get_allow_text_search();
             let auto_refund = ui.get_auto_refund_on_error();
-            let volume = ui.get_player_volume().clamp(10.0, 100.0) as u8;
+            let volume = ui.get_player_volume().clamp(5.0, 100.0) as u8;
+
+            let _ = tx.send(ControlCommand::SetVolume(volume));
 
             let kopuz_path = {
                 let mut st = shared.lock().unwrap();
@@ -669,7 +798,20 @@ fn main() -> Result<(), slint::PlatformError> {
                 st.config.network.proxy_url = proxy_url;
                 st.config.network.cookies_browser = cookies_browser;
                 st.config.twitch.client_id = client_id;
+                if !reward_title.is_empty() {
+                    st.config.twitch.reward_title = reward_title;
+                }
+                if let Some(cost) = reward_cost {
+                    st.config.twitch.reward_cost = cost;
+                }
+                if let Some(secs) = max_track_seconds {
+                    st.config.twitch.max_track_seconds = secs;
+                }
+                if let Some(cd) = user_cooldown_seconds {
+                    st.config.twitch.user_cooldown_seconds = cd;
+                }
                 st.config.twitch.enable_channel_points = enable_cp;
+                st.config.twitch.auto_pause_reward = auto_pause_reward;
                 st.config.twitch.enable_chat_commands = enable_chat;
                 st.config.twitch.allow_text_search = allow_search;
                 st.config.twitch.auto_refund_on_error = auto_refund;
@@ -704,69 +846,86 @@ fn main() -> Result<(), slint::PlatformError> {
         });
     }
 
-    // Twitch Device Code Flow login
+    // 1-Click Twitch OAuth 2.0 Authorization Code + PKCE (S256)
     {
         let rt = Arc::clone(&rt);
         let shared = Arc::clone(&shared);
+        let oauth_slot = Arc::clone(&oauth_slot);
         let token_path = token_path.clone();
         let config_path = config_path.clone();
         let ui_weak = ui.as_weak();
         ui.on_twitch_login(move || {
             let Some(ui) = ui_weak.upgrade() else { return };
-            let client_id = ui.get_twitch_client_id().trim().to_string();
-            let client_secret = {
+            let custom_client_id = ui.get_twitch_client_id().trim().to_string();
+            let (client_secret, http_port) = {
                 let mut st = shared.lock().unwrap();
-                st.config.twitch.client_id = client_id.clone();
+                st.config.twitch.client_id = custom_client_id.clone();
                 let _ = st.config.save(&config_path);
-                st.config.twitch.client_secret.clone()
+                (st.config.twitch.client_secret.clone(), st.config.http_port)
             };
 
-            if client_id.is_empty() {
-                ui.set_bot_status_text("Введите Twitch Public Client ID перед входом.".into());
-                return;
+            let active_client_id = effective_client_id(&custom_client_id);
+            let session = match PkceAuthSession::generate(active_client_id.clone(), http_port) {
+                Ok(s) => s,
+                Err(err) => {
+                    ui.set_bot_status_text(err.into());
+                    return;
+                }
+            };
+
+            let (cb_tx, cb_rx) = oneshot::channel();
+            {
+                let mut slot = oauth_slot.lock().unwrap();
+                *slot = Some(cb_tx);
             }
 
+            let auth_url = session.authorize_url();
+            let _ = webbrowser::open(&auth_url);
+
             ui.set_twitch_auth_busy(true);
-            ui.set_bot_status_text("Запрос кода авторизации Twitch...".into());
+            ui.set_bot_status_text(
+                "Открыт браузер — подтвердите вход на Twitch (возврат автоматический)...".into(),
+            );
 
             let token_path = token_path.clone();
+            let oauth_slot = Arc::clone(&oauth_slot);
             let ui_weak = ui_weak.clone();
+
             rt.spawn(async move {
-                let mut auth = TwitchAuth::new(client_id, client_secret, token_path);
-                let prompt = match auth.start_device_flow().await {
-                    Ok(p) => p,
-                    Err(err) => {
-                        let _ = slint::invoke_from_event_loop(move || {
-                            if let Some(ui) = ui_weak.upgrade() {
-                                ui.set_twitch_auth_busy(false);
-                                ui.set_bot_status_text(err.into());
-                            }
-                        });
-                        return;
+                let cb_result = tokio::time::timeout(Duration::from_secs(180), cb_rx).await;
+
+                let exchange_res = match cb_result {
+                    Ok(Ok(cb)) => {
+                        if let Some(err) = cb.error {
+                            Err(format!("Авторизация отклонена Twitch: {err}"))
+                        } else if cb.state.as_deref() != Some(session.state.as_str()) {
+                            Err("Несовпадение OAuth state (защита от CSRF). Повторите вход."
+                                .to_string())
+                        } else if let Some(code) = cb.code {
+                            let mut auth =
+                                TwitchAuth::new(active_client_id, client_secret, token_path);
+                            auth.exchange_pkce_code(&session, &code).await
+                        } else {
+                            Err("Twitch не вернул код авторизации.".to_string())
+                        }
+                    }
+                    Ok(Err(_)) => Err("Сессия входа была заменена новой попыткой.".to_string()),
+                    Err(_) => {
+                        oauth_slot.lock().unwrap().take();
+                        Err("Время ожидания входа в браузере (3 мин) истекло.".to_string())
                     }
                 };
 
-                let _ = webbrowser::open(&prompt.verification_uri);
-                let code_msg = format!(
-                    "Откройте {} и введите код: {}",
-                    prompt.verification_uri, prompt.user_code
-                );
-                let ui_w = ui_weak.clone();
-                let _ = slint::invoke_from_event_loop(move || {
-                    if let Some(ui) = ui_w.upgrade() {
-                        ui.set_bot_status_text(code_msg.into());
-                    }
-                });
-
-                let res = auth.poll_device_token(&prompt).await;
                 let _ = slint::invoke_from_event_loop(move || {
                     if let Some(ui) = ui_weak.upgrade() {
                         ui.set_twitch_auth_busy(false);
-                        match res {
+                        match exchange_res {
                             Ok(stored) => {
                                 ui.set_twitch_logged_in(true);
                                 ui.set_twitch_account_text(format!("@{}", stored.login).into());
-                                ui.set_bot_status_text("Авторизация Twitch успешна!".into());
+                                ui.set_bot_status_text(
+                                    "Вход выполнен! Нажмите «Запустить плеер».".into(),
+                                );
                             }
                             Err(err) => {
                                 ui.set_bot_status_text(err.into());
@@ -788,6 +947,7 @@ fn main() -> Result<(), slint::PlatformError> {
             if let Some(tx) = st.bot_stop_tx.take() {
                 let _ = tx.send(());
             }
+            st.bot_cmd_tx = None;
             let mut auth = TwitchAuth::new(
                 st.config.twitch.client_id.clone(),
                 st.config.twitch.client_secret.clone(),
@@ -802,14 +962,16 @@ fn main() -> Result<(), slint::PlatformError> {
         });
     }
 
-    // Toggle built-in Twitch bot
+    // Toggle built-in standalone Twitch Song Request player
     {
         let rt = Arc::clone(&rt);
         let shared = Arc::clone(&shared);
         let media = Arc::clone(&media);
         let overlay_state = Arc::clone(&overlay_state);
         let config_dir = config_dir.clone();
+        let config_path = config_path.clone();
         let ui_weak = ui.as_weak();
+        let tray_weak = tray.as_weak();
 
         ui.on_toggle_bot(move || {
             {
@@ -826,13 +988,7 @@ fn main() -> Result<(), slint::PlatformError> {
             let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
             let (ui_tx, mut ui_rx) = mpsc::unbounded_channel();
 
-            {
-                let mut st = shared.lock().unwrap();
-                st.bot_stop_tx = Some(stop_tx);
-                st.bot_cmd_tx = Some(cmd_tx);
-            }
-
-            rt.spawn(run_twitch_bot(
+            let handle = rt.spawn(run_twitch_bot(
                 cfg_snapshot,
                 config_dir.clone(),
                 Arc::clone(&media),
@@ -842,11 +998,22 @@ fn main() -> Result<(), slint::PlatformError> {
                 stop_rx,
             ));
 
+            {
+                let mut st = shared.lock().unwrap();
+                st.bot_stop_tx = Some(stop_tx);
+                st.bot_task = Some(handle);
+                st.bot_cmd_tx = Some(cmd_tx);
+            }
+
             let ui_weak_ev = ui_weak.clone();
+            let tray_weak_ev = tray_weak.clone();
             let shared_ev = Arc::clone(&shared);
+            let config_path_ev = config_path.clone();
+
             rt.spawn(async move {
                 while let Some(upd) = ui_rx.recv().await {
                     let ui_w = ui_weak_ev.clone();
+                    let tray_w = tray_weak_ev.clone();
                     match upd {
                         BotUiUpdate::Status(text) => {
                             let _ = slint::invoke_from_event_loop(move || {
@@ -855,15 +1022,45 @@ fn main() -> Result<(), slint::PlatformError> {
                                 }
                             });
                         }
+                        BotUiUpdate::RewardInfo {
+                            reward_id,
+                            status_note,
+                        } => {
+                            if let Some(id) = reward_id {
+                                let mut st = shared_ev.lock().unwrap();
+                                if st.config.twitch.managed_reward_id != id {
+                                    st.config.twitch.managed_reward_id = id;
+                                    let _ = st.config.save(&config_path_ev);
+                                }
+                            }
+                            let _ = slint::invoke_from_event_loop(move || {
+                                if let Some(ui) = ui_w.upgrade() {
+                                    ui.set_reward_status_text(status_note.into());
+                                }
+                            });
+                        }
                         BotUiUpdate::Running(running) => {
                             if !running {
                                 let mut st = shared_ev.lock().unwrap();
                                 st.bot_stop_tx = None;
+                                st.bot_task = None;
                                 st.bot_cmd_tx = None;
                             }
                             let _ = slint::invoke_from_event_loop(move || {
                                 if let Some(ui) = ui_w.upgrade() {
                                     ui.set_bot_running(running);
+                                    if !running {
+                                        ui.set_player_paused(false);
+                                        ui.set_track_progress(0.0);
+                                        ui.set_elapsed_text("--:-- / --:--".into());
+                                    }
+                                }
+                                if let Some(tr) = tray_w.upgrade() {
+                                    tr.set_tray_status(if running {
+                                        "Twitch Music Stack — плеер активен".into()
+                                    } else {
+                                        "Twitch Music Stack — остановлен".into()
+                                    });
                                 }
                             });
                         }
@@ -871,6 +1068,7 @@ fn main() -> Result<(), slint::PlatformError> {
                             now_playing,
                             queue_lines,
                         } => {
+                            let is_idle = now_playing == "Ничего не играет";
                             let model_items: Vec<SharedString> =
                                 queue_lines.into_iter().map(SharedString::from).collect();
                             let _ = slint::invoke_from_event_loop(move || {
@@ -879,6 +1077,34 @@ fn main() -> Result<(), slint::PlatformError> {
                                     ui.set_queue_items(ModelRc::from(Rc::new(VecModel::from(
                                         model_items,
                                     ))));
+                                    if is_idle {
+                                        ui.set_player_paused(false);
+                                        ui.set_track_progress(0.0);
+                                        ui.set_elapsed_text("--:-- / --:--".into());
+                                    }
+                                }
+                            });
+                        }
+                        BotUiUpdate::Progress {
+                            elapsed_sec,
+                            duration_sec,
+                            paused,
+                        } => {
+                            let elapsed_str = match duration_sec {
+                                Some(dur) if dur > 0 => {
+                                    format!("{} / {}", format_mmss(elapsed_sec), format_mmss(dur))
+                                }
+                                _ => format!("{} / --:--", format_mmss(elapsed_sec)),
+                            };
+                            let progress = duration_sec
+                                .filter(|&d| d > 0)
+                                .map(|d| (elapsed_sec as f32 / d as f32).clamp(0.0, 1.0))
+                                .unwrap_or(0.0);
+                            let _ = slint::invoke_from_event_loop(move || {
+                                if let Some(ui) = ui_w.upgrade() {
+                                    ui.set_elapsed_text(elapsed_str.into());
+                                    ui.set_track_progress(progress);
+                                    ui.set_player_paused(paused);
                                 }
                             });
                         }
@@ -930,7 +1156,7 @@ fn main() -> Result<(), slint::PlatformError> {
                     )
                 } else {
                     (
-                        "Локальные прокси-порты не обнаружены. Попробуйте «Проверить YouTube» (проверит встроенный Userspace TLS-Split).".to_string(),
+                        "Локальные прокси-порты не обнаружены. Попробуйте «Проверить YT» (проверит встроенный Userspace TLS-Split).".to_string(),
                         None,
                     )
                 };
@@ -962,7 +1188,10 @@ fn main() -> Result<(), slint::PlatformError> {
 
             let (proxy_url, force_ipv4) = {
                 let st = shared.lock().unwrap();
-                (st.config.network.proxy_url.clone(), st.config.network.force_ipv4)
+                (
+                    st.config.network.proxy_url.clone(),
+                    st.config.network.force_ipv4,
+                )
             };
 
             let shared = Arc::clone(&shared);
@@ -1038,7 +1267,7 @@ fn main() -> Result<(), slint::PlatformError> {
         });
     }
 
-    // 1-click download/update yt-dlp + deno
+    // 1-click download/update yt-dlp + deno (+ mpv via winget on Windows)
     {
         let rt = Arc::clone(&rt);
         let shared = Arc::clone(&shared);
@@ -1047,7 +1276,7 @@ fn main() -> Result<(), slint::PlatformError> {
         ui.on_update_engine(move || {
             let Some(ui) = ui_weak.upgrade() else { return };
             ui.set_engine_update_busy(true);
-            ui.set_engine_update_msg("Скачиваю свежие yt-dlp и deno с GitHub...".into());
+            ui.set_engine_update_msg("Скачиваю свежие yt-dlp, deno (и mpv на Windows)...".into());
 
             let proxy = shared.lock().unwrap().config.network.proxy_url.clone();
             let cdir = config_dir.clone();
@@ -1055,7 +1284,7 @@ fn main() -> Result<(), slint::PlatformError> {
 
             rt.spawn(async move {
                 let proxy_opt = (!proxy.trim().is_empty()).then_some(proxy.as_str());
-                let res = download_or_update_yt_dlp_and_deno(&cdir, proxy_opt).await;
+                let res = download_or_update_engine(&cdir, proxy_opt).await;
                 let status = check_engine_status(&cdir).await;
                 let status_line = status.summary();
                 let ready = status.is_ready();

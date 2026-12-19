@@ -1,13 +1,15 @@
-//! End-to-end Twitch Song Request orchestrator:
-//! EventSub WS (Channel Points + Chat `!sr`/`!skip`/`!queue`/`!song`) -> RU multi-source resolver
-//! (with automatic Split-Proxy / built-in Userspace TLS-Split) -> headless `mpv` playback ->
-//! deterministic background player pause/resume + automatic Channel Points refund on error.
+//! Standalone Twitch Channel Points Song Request orchestrator:
+//! - Smart reward lifecycle (auto-unpause on start, auto-pause on stop, duplicate conflict handling,
+//!   live title/cost sync, pending UNFULFILLED recovery)
+//! - Non-blocking concurrent track resolution (`tokio::spawn` + semaphore) so `!skip`/UI never freeze
+//! - Live `mpv` JSON IPC (real-time volume, Play/Pause, live elapsed/duration progress bar)
+//! - Full moderation: per-track remove with automatic refund, clear-with-refund, ban list, manual add
 
 use crate::config::{AppConfig, YoutubeTransportMode};
 use crate::media::MediaController;
 use crate::network::tls_split::TlsSplitProxy;
 use crate::player::bins::{bin_dir, check_engine_status};
-use crate::player::mpv::{play_track, PlayOptions, PlayOutcome};
+use crate::player::mpv::{play_track, MpvControl, PlayOptions, PlayOutcome, PlaybackProgress};
 use crate::player::queue::{QueueLimits, QueuedTrack, RequestQueue};
 use crate::player::resolver::{parse_request_input, resolve_track, ResolveOptions};
 use crate::triggers::twitch::api::TwitchApi;
@@ -20,18 +22,28 @@ use crate::web::{ControlCommand, LiveSnapshot, TrackSummary};
 
 use serde_json::json;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tokio::sync::{mpsc, oneshot, Notify};
+use tokio::sync::{mpsc, oneshot, Notify, Semaphore};
 use tracing::{info, warn};
 
 #[derive(Debug, Clone)]
 pub enum BotUiUpdate {
     Status(String),
+    RewardInfo {
+        reward_id: Option<String>,
+        status_note: String,
+    },
     Running(bool),
     QueueChanged {
         now_playing: String,
         queue_lines: Vec<String>,
+    },
+    Progress {
+        elapsed_sec: u64,
+        duration_sec: Option<u64>,
+        paused: bool,
     },
     BackgroundPaused(bool),
 }
@@ -41,6 +53,25 @@ fn now_unix() -> u64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs()
+}
+
+/// Shared context passed to spawned async request-resolution tasks.
+#[derive(Clone)]
+struct RequestContext {
+    config: Arc<AppConfig>,
+    yt_dlp_path: Arc<String>,
+    bin_dir: Arc<PathBuf>,
+    effective_proxy: Arc<Option<String>>,
+    api: Arc<TwitchApi>,
+    auth: Arc<tokio::sync::Mutex<TwitchAuth>>,
+    broadcaster_id: Arc<String>,
+    reward_manageable: bool,
+    queue: Arc<Mutex<RequestQueue>>,
+    queue_path: Arc<PathBuf>,
+    wake_player: Arc<Notify>,
+    overlay_state: Arc<Mutex<LiveSnapshot>>,
+    ui_tx: mpsc::UnboundedSender<BotUiUpdate>,
+    resolve_sem: Arc<Semaphore>,
 }
 
 /// Run the full Twitch Song Request bot until `stop_rx` is signaled.
@@ -55,7 +86,7 @@ pub async fn run_twitch_bot(
     mut stop_rx: oneshot::Receiver<()>,
 ) {
     let _ = ui_tx.send(BotUiUpdate::Running(true));
-    let _ = ui_tx.send(BotUiUpdate::Status("Проверка токена Twitch и движка...".into()));
+    let _ = ui_tx.send(BotUiUpdate::Status("Проверка авторизации Twitch и движка...".into()));
 
     // 1. Validate Twitch auth
     let token_path = config_dir.join("tokens.json");
@@ -85,7 +116,7 @@ pub async fn run_twitch_bot(
         (engine.yt_dlp_path.clone(), engine.mpv_path.clone())
     else {
         let _ = ui_tx.send(BotUiUpdate::Status(format!(
-            "Движок не готов ({}). Нажмите «Установить / обновить движок».",
+            "Движок не готов ({}). Откройте вкладку 03 и нажмите «Установить / обновить».",
             engine.summary()
         )));
         let _ = ui_tx.send(BotUiUpdate::Running(false));
@@ -94,8 +125,9 @@ pub async fn run_twitch_bot(
 
     // 3. Start built-in Userspace TLS-Split proxy if configured for Auto / UserspaceTlsSplit
     let split_proxy = match config.network.youtube_transport {
-        YoutubeTransportMode::UserspaceTlsSplit
-        | YoutubeTransportMode::Auto if config.network.proxy_url.trim().is_empty() => {
+        YoutubeTransportMode::UserspaceTlsSplit | YoutubeTransportMode::Auto
+            if config.network.proxy_url.trim().is_empty() =>
+        {
             match TlsSplitProxy::start(0, config.network.force_ipv4).await {
                 Ok(p) => Some(p),
                 Err(e) => {
@@ -126,102 +158,126 @@ pub async fn run_twitch_bot(
 
     let api = Arc::new(TwitchApi::new(config.twitch.client_id.clone()));
 
-    // 4. Ensure Channel Points reward (best-effort; chat `!sr` still works if account cannot create rewards)
-    let reward_id = if config.twitch.enable_channel_points {
+    // 4. Smart Channel Points reward lifecycle (find/create/sync + auto-unpause on start)
+    let mut reward_id: Option<String> = None;
+    let mut reward_manageable = false;
+
+    if config.twitch.enable_channel_points {
         match api
             .ensure_reward(
                 &access_token,
                 &broadcaster_id,
+                &config.twitch.managed_reward_id,
                 &config.twitch.reward_title,
                 config.twitch.reward_cost,
                 "Ссылка (YouTube / VK Video / Rutube / SoundCloud) или название трека",
+                true,
             )
             .await
         {
-            Ok(id) => Some(id),
+            Ok(res) => {
+                reward_manageable = res.manageable;
+                let note = res.note.unwrap_or_else(|| {
+                    format!(
+                        "Награда «{}» ({} баллов) активна",
+                        config.twitch.reward_title, config.twitch.reward_cost
+                    )
+                });
+                let _ = ui_tx.send(BotUiUpdate::RewardInfo {
+                    reward_id: res.manageable.then(|| res.reward_id.clone()),
+                    status_note: note,
+                });
+                reward_id = Some(res.reward_id);
+            }
             Err(err) => {
                 warn!("Награда за баллы недоступна ({err}); чат-команды !sr продолжат работать.");
-                None
+                let _ = ui_tx.send(BotUiUpdate::RewardInfo {
+                    reward_id: None,
+                    status_note: format!("Баллы недоступны ({err}); работает чат !sr"),
+                });
             }
         }
-    } else {
-        None
-    };
+    }
 
-    // 5. Queue + playback loop
+    // 5. Queue + ban list + playback loop
     let queue_path = config_dir.join("queue.json");
+    let ban_path = config_dir.join("banned.json");
     let limits = QueueLimits {
         max_queue_size: config.twitch.max_queue_size,
         max_per_user: config.twitch.max_per_user,
         user_cooldown_seconds: config.twitch.user_cooldown_seconds,
         max_track_seconds: config.twitch.max_track_seconds,
     };
-    let queue = Arc::new(Mutex::new(RequestQueue::load(&queue_path, limits)));
+    let mut initial_queue = RequestQueue::load(&queue_path, limits);
+    initial_queue.load_bans(&ban_path);
+    let queue = Arc::new(Mutex::new(initial_queue));
+
     let wake_player = Arc::new(Notify::new());
-    let skip_slot: Arc<Mutex<Option<oneshot::Sender<()>>>> = Arc::new(Mutex::new(None));
+    let live_volume = Arc::new(AtomicU8::new(config.twitch.player_volume.clamp(10, 100)));
+    let mpv_ctrl_slot: Arc<Mutex<Option<mpsc::UnboundedSender<MpvControl>>>> =
+        Arc::new(Mutex::new(None));
     let (play_stop_tx, mut play_stop_rx) = oneshot::channel::<()>();
 
-    // Mark bot running in overlay snapshot
     {
         let mut snap = overlay_state.lock().unwrap();
         snap.bot_running = true;
     }
 
-    let sync_ui_and_overlay = {
-        let queue = Arc::clone(&queue);
-        let overlay_state = Arc::clone(&overlay_state);
-        let ui_tx = ui_tx.clone();
-        move |now_playing: Option<TrackSummary>| {
-            let items: Vec<TrackSummary> = queue
-                .lock()
-                .unwrap()
-                .items()
-                .iter()
-                .map(|t| TrackSummary {
-                    title: t.title.clone(),
-                    requester: t.requester_name.clone(),
-                    provider: t.provider.clone(),
-                    duration_seconds: t.duration_seconds,
-                })
-                .collect();
-
-            let queue_lines: Vec<String> = items
-                .iter()
-                .enumerate()
-                .map(|(i, t)| format!("#{} {} — {}", i + 1, t.title, t.requester))
-                .collect();
-
-            let np_text = now_playing
-                .as_ref()
-                .map(|t| format!("▶ {} ({})", t.title, t.requester))
-                .unwrap_or_else(|| "Ничего не играет".to_string());
-
-            {
-                let mut snap = overlay_state.lock().unwrap();
-                snap.now_playing = now_playing;
-                snap.queue = items;
-            }
-            let _ = ui_tx.send(BotUiUpdate::QueueChanged {
-                now_playing: np_text,
-                queue_lines,
-            });
-        }
+    let req_ctx = RequestContext {
+        config: Arc::new(config.clone()),
+        yt_dlp_path: Arc::new(yt_dlp_path.clone()),
+        bin_dir: Arc::new(bin_dir(&config_dir)),
+        effective_proxy: Arc::new(effective_proxy.clone()),
+        api: Arc::clone(&api),
+        auth: Arc::clone(&auth),
+        broadcaster_id: Arc::new(broadcaster_id.clone()),
+        reward_manageable,
+        queue: Arc::clone(&queue),
+        queue_path: Arc::new(queue_path.clone()),
+        wake_player: Arc::clone(&wake_player),
+        overlay_state: Arc::clone(&overlay_state),
+        ui_tx: ui_tx.clone(),
+        resolve_sem: Arc::new(Semaphore::new(3)),
     };
 
-    sync_ui_and_overlay(None);
+    sync_ui_and_overlay(&queue, &overlay_state, &ui_tx, None);
 
-    // Spawn playback task
+    // Recover pending UNFULFILLED redemptions created right before bot start
+    if reward_manageable && let Some(ref rid) = reward_id {
+        let pending = api
+            .get_unfulfilled_redemptions(&access_token, &broadcaster_id, rid)
+            .await;
+        for red in pending {
+            if !queue.lock().unwrap().has_redemption(&red.id) {
+                let ctx = req_ctx.clone();
+                tokio::spawn(async move {
+                    handle_song_request(
+                        ctx,
+                        red.user_id,
+                        red.user_name,
+                        red.user_input,
+                        red.id,
+                        red.reward_id,
+                        false,
+                    )
+                    .await;
+                });
+            }
+        }
+    }
+
+    // Spawn playback task with live mpv JSON IPC
     let playback_task = {
         let queue = Arc::clone(&queue);
         let queue_path = queue_path.clone();
         let wake_player = Arc::clone(&wake_player);
-        let skip_slot = Arc::clone(&skip_slot);
+        let mpv_ctrl_slot = Arc::clone(&mpv_ctrl_slot);
+        let live_volume = Arc::clone(&live_volume);
         let media = Arc::clone(&media);
         let api = Arc::clone(&api);
         let auth = Arc::clone(&auth);
         let overlay_state = Arc::clone(&overlay_state);
         let ui_tx = ui_tx.clone();
-        let sync = sync_ui_and_overlay.clone();
         let bdir = bin_dir(&config_dir);
         let yt_dlp_path = yt_dlp_path.clone();
         let effective_proxy = effective_proxy.clone();
@@ -231,7 +287,6 @@ pub async fn run_twitch_bot(
         let force_ipv4 = config.network.force_ipv4;
         let announce = config.twitch.announce_in_chat;
         let auto_refund = config.twitch.auto_refund_on_error;
-        let volume = config.twitch.player_volume;
 
         tokio::spawn(async move {
             let mut paused_player_id: Option<String> = None;
@@ -240,7 +295,6 @@ pub async fn run_twitch_bot(
                 let next_track = queue.lock().unwrap().pop_next();
                 let Some(track) = next_track else {
                     if let Some(pid) = paused_player_id.take() {
-                        // Brief debounce before resuming background music
                         tokio::select! {
                             _ = &mut play_stop_rx => {
                                 media.lock().await.resume(&pid).await;
@@ -255,7 +309,7 @@ pub async fn run_twitch_bot(
                         media.lock().await.resume(&pid).await;
                         overlay_state.lock().unwrap().paused_by_bot = false;
                         let _ = ui_tx.send(BotUiUpdate::BackgroundPaused(false));
-                        sync(None);
+                        sync_ui_and_overlay(&queue, &overlay_state, &ui_tx, None);
                     }
 
                     tokio::select! {
@@ -266,7 +320,7 @@ pub async fn run_twitch_bot(
 
                 queue.lock().unwrap().save(&queue_path);
 
-                // Deterministically pause background player if it is playing
+                // Deterministically pause background player if playing
                 if paused_player_id.is_none() {
                     let paused = media.lock().await.pause_if_playing(&preferred_player).await;
                     if let Some(pid) = paused {
@@ -276,12 +330,18 @@ pub async fn run_twitch_bot(
                     }
                 }
 
-                sync(Some(TrackSummary {
-                    title: track.title.clone(),
-                    requester: track.requester_name.clone(),
-                    provider: track.provider.clone(),
-                    duration_seconds: track.duration_seconds,
-                }));
+                sync_ui_and_overlay(
+                    &queue,
+                    &overlay_state,
+                    &ui_tx,
+                    Some(TrackSummary {
+                        title: track.title.clone(),
+                        url: track.url.clone(),
+                        requester: track.requester_name.clone(),
+                        provider: track.provider.clone(),
+                        duration_seconds: track.duration_seconds,
+                    }),
+                );
 
                 if announce && let Ok(tok) = auth.lock().await.ensure_access_token().await {
                     api.send_chat_message(
@@ -296,8 +356,32 @@ pub async fn run_twitch_bot(
                     .await;
                 }
 
-                let (skip_tx, skip_rx) = oneshot::channel();
-                *skip_slot.lock().unwrap() = Some(skip_tx);
+                let (mpv_tx, mpv_rx) = mpsc::unbounded_channel::<MpvControl>();
+                let (prog_tx, mut prog_rx) = mpsc::unbounded_channel::<PlaybackProgress>();
+                *mpv_ctrl_slot.lock().unwrap() = Some(mpv_tx.clone());
+
+                // Forward live IPC progress to OverlayState & Slint UI
+                let prog_overlay = Arc::clone(&overlay_state);
+                let prog_ui = ui_tx.clone();
+                let fallback_dur = track.duration_seconds;
+                let prog_task = tokio::spawn(async move {
+                    while let Some(p) = prog_rx.recv().await {
+                        let dur = p.duration_seconds.or(fallback_dur);
+                        {
+                            let mut snap = prog_overlay.lock().unwrap();
+                            snap.elapsed_seconds = p.elapsed_seconds;
+                            snap.player_paused = p.paused;
+                            if let Some(ref mut np) = snap.now_playing && dur.is_some() {
+                                np.duration_seconds = dur;
+                            }
+                        }
+                        let _ = prog_ui.send(BotUiUpdate::Progress {
+                            elapsed_sec: p.elapsed_seconds,
+                            duration_sec: dur,
+                            paused: p.paused,
+                        });
+                    }
+                });
 
                 let play_opts = PlayOptions {
                     mpv_path: &mpv_path,
@@ -308,27 +392,36 @@ pub async fn run_twitch_bot(
                     requires_proxy: track.requires_proxy,
                     proxy_url: effective_proxy.as_deref(),
                     force_ipv4,
-                    cookies_browser: (!cookies_browser.is_empty()).then_some(cookies_browser.as_str()),
-                    volume,
+                    cookies_browser: (!cookies_browser.is_empty())
+                        .then_some(cookies_browser.as_str()),
+                    volume: live_volume.load(Ordering::Relaxed),
                 };
 
                 let result = tokio::select! {
                     _ = &mut play_stop_rx => {
-                        if let Some(tx) = skip_slot.lock().unwrap().take() {
-                            let _ = tx.send(());
-                        }
+                        let _ = mpv_tx.send(MpvControl::Skip);
                         if let Some(pid) = paused_player_id.take() {
                             media.lock().await.resume(&pid).await;
                         }
+                        prog_task.abort();
                         break;
                     }
-                    res = play_track(&play_opts, skip_rx) => res,
+                    res = play_track(&play_opts, mpv_rx, prog_tx) => res,
                 };
-                *skip_slot.lock().unwrap() = None;
+
+                *mpv_ctrl_slot.lock().unwrap() = None;
+                prog_task.abort();
+
+                let _ = ui_tx.send(BotUiUpdate::Progress {
+                    elapsed_sec: 0,
+                    duration_sec: None,
+                    paused: false,
+                });
 
                 match result {
                     Ok(PlayOutcome::Finished | PlayOutcome::Skipped) => {
-                        if !track.redemption_id.is_empty()
+                        if reward_manageable
+                            && !track.redemption_id.is_empty()
                             && let Ok(tok) = auth.lock().await.ensure_access_token().await
                         {
                             let _ = api
@@ -344,7 +437,8 @@ pub async fn run_twitch_bot(
                     }
                     Err(err) => {
                         warn!("Ошибка воспроизведения '{}': {err}", track.title);
-                        if auto_refund
+                        if reward_manageable
+                            && auto_refund
                             && !track.redemption_id.is_empty()
                             && let Ok(tok) = auth.lock().await.ensure_access_token().await
                         {
@@ -363,19 +457,21 @@ pub async fn run_twitch_bot(
                                 &tok,
                                 &broadcaster_id,
                                 &broadcaster_id,
-                                &format!("↩ @{}, не удалось проиграть трек: {err}", track.requester_name),
+                                &format!(
+                                    "↩ @{}, не удалось проиграть трек: {err}",
+                                    track.requester_name
+                                ),
                             )
                             .await;
                         }
                     }
                 }
 
-                sync(None);
+                sync_ui_and_overlay(&queue, &overlay_state, &ui_tx, None);
             }
         })
     };
 
-    // Wake player immediately if persisted queue had tracks
     if !queue.lock().unwrap().is_empty() {
         wake_player.notify_one();
     }
@@ -386,10 +482,8 @@ pub async fn run_twitch_bot(
     tokio::spawn(run_eventsub_loop(ev_tx, es_stop_rx));
 
     let _ = ui_tx.send(BotUiUpdate::Status(format!(
-        "Бот запущен для @{broadcaster_login} — ожидание заказов"
+        "Бот активен (@{broadcaster_login}) — ожидание заказов"
     )));
-
-    let bdir = bin_dir(&config_dir);
 
     loop {
         tokio::select! {
@@ -400,15 +494,137 @@ pub async fn run_twitch_bot(
             Some(cmd) = control_rx.recv() => {
                 match cmd {
                     ControlCommand::Skip => {
-                        if let Some(tx) = skip_slot.lock().unwrap().take() {
-                            let _ = tx.send(());
+                        if let Some(ref tx) = *mpv_ctrl_slot.lock().unwrap() {
+                            let _ = tx.send(MpvControl::Skip);
+                        }
+                    }
+                    ControlCommand::TogglePause => {
+                        if let Some(ref tx) = *mpv_ctrl_slot.lock().unwrap() {
+                            let _ = tx.send(MpvControl::TogglePause);
+                        }
+                    }
+                    ControlCommand::SetVolume(vol) => {
+                        let clamped = vol.clamp(10, 100);
+                        live_volume.store(clamped, Ordering::Relaxed);
+                        if let Some(ref tx) = *mpv_ctrl_slot.lock().unwrap() {
+                            let _ = tx.send(MpvControl::SetVolume(clamped));
+                        }
+                    }
+                    ControlCommand::RemoveAt(idx) => {
+                        let removed = {
+                            let mut q = queue.lock().unwrap();
+                            let r = q.remove_at(idx);
+                            q.save(&queue_path);
+                            r
+                        };
+                        if let Some(track) = removed {
+                            if reward_manageable && !track.redemption_id.is_empty() {
+                                let api_c = Arc::clone(&api);
+                                let auth_c = Arc::clone(&auth);
+                                let bid = broadcaster_id.clone();
+                                tokio::spawn(async move {
+                                    if let Ok(tok) = auth_c.lock().await.ensure_access_token().await {
+                                        let _ = api_c
+                                            .update_redemption(&tok, &bid, &track.reward_id, &track.redemption_id, "CANCELED")
+                                            .await;
+                                    }
+                                });
+                            }
+                            let np = overlay_state.lock().unwrap().now_playing.clone();
+                            sync_ui_and_overlay(&queue, &overlay_state, &ui_tx, np);
                         }
                     }
                     ControlCommand::ClearQueue => {
-                        queue.lock().unwrap().clear();
-                        queue.lock().unwrap().save(&queue_path);
+                        let drained = {
+                            let mut q = queue.lock().unwrap();
+                            let d = q.drain_all();
+                            q.save(&queue_path);
+                            d
+                        };
+                        if reward_manageable && !drained.is_empty() {
+                            let api_c = Arc::clone(&api);
+                            let auth_c = Arc::clone(&auth);
+                            let bid = broadcaster_id.clone();
+                            tokio::spawn(async move {
+                                if let Ok(tok) = auth_c.lock().await.ensure_access_token().await {
+                                    for t in drained {
+                                        if !t.redemption_id.is_empty() {
+                                            let _ = api_c
+                                                .update_redemption(&tok, &bid, &t.reward_id, &t.redemption_id, "CANCELED")
+                                                .await;
+                                        }
+                                    }
+                                }
+                            });
+                        }
                         let np = overlay_state.lock().unwrap().now_playing.clone();
-                        sync_ui_and_overlay(np);
+                        sync_ui_and_overlay(&queue, &overlay_state, &ui_tx, np);
+                    }
+                    ControlCommand::AddManual(query) => {
+                        let ctx = req_ctx.clone();
+                        let login = broadcaster_login.clone();
+                        tokio::spawn(async move {
+                            handle_song_request(
+                                ctx,
+                                "streamer".to_string(),
+                                login,
+                                query,
+                                String::new(),
+                                String::new(),
+                                true,
+                            )
+                            .await;
+                        });
+                    }
+                    ControlCommand::BanCurrent => {
+                        let url_opt = overlay_state
+                            .lock()
+                            .unwrap()
+                            .now_playing
+                            .as_ref()
+                            .map(|t| t.url.clone());
+                        if let Some(url) = url_opt {
+                            let mut q = queue.lock().unwrap();
+                            q.ban_url(url);
+                            q.save_bans(&ban_path);
+                        }
+                        if let Some(ref tx) = *mpv_ctrl_slot.lock().unwrap() {
+                            let _ = tx.send(MpvControl::Skip);
+                        }
+                    }
+                    ControlCommand::SyncReward { title, cost } => {
+                        if reward_manageable
+                            && let Some(ref rid) = reward_id
+                            && let Ok(tok) = auth.lock().await.ensure_access_token().await
+                        {
+                            match api
+                                .update_reward(
+                                    &tok,
+                                    &broadcaster_id,
+                                    rid,
+                                    Some(&title),
+                                    Some(cost),
+                                    None,
+                                    None,
+                                )
+                                .await
+                            {
+                                Ok(()) => {
+                                    let _ = ui_tx.send(BotUiUpdate::RewardInfo {
+                                        reward_id: Some(rid.clone()),
+                                        status_note: format!(
+                                            "Синхронизировано: «{title}» ({cost} баллов)"
+                                        ),
+                                    });
+                                }
+                                Err(err) => {
+                                    let _ = ui_tx.send(BotUiUpdate::RewardInfo {
+                                        reward_id: Some(rid.clone()),
+                                        status_note: format!("Ошибка обновления награды: {err}"),
+                                    });
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -443,25 +659,19 @@ pub async fn run_twitch_bot(
                         if let Some(ref expected_rid) = reward_id && &red.reward_id != expected_rid {
                             continue;
                         }
-                        handle_song_request(
-                            &config,
-                            &yt_dlp_path,
-                            &bdir,
-                            effective_proxy.as_deref(),
-                            &api,
-                            &auth,
-                            &broadcaster_id,
-                            &queue,
-                            &queue_path,
-                            &wake_player,
-                            &red.user_id,
-                            &red.user_name,
-                            &red.user_input,
-                            &red.redemption_id,
-                            &red.reward_id,
-                        ).await;
-                        let np = overlay_state.lock().unwrap().now_playing.clone();
-                        sync_ui_and_overlay(np);
+                        let ctx = req_ctx.clone();
+                        tokio::spawn(async move {
+                            handle_song_request(
+                                ctx,
+                                red.user_id,
+                                red.user_name,
+                                red.user_input,
+                                red.redemption_id,
+                                red.reward_id,
+                                false,
+                            )
+                            .await;
+                        });
                     }
                     TwitchEvent::ChatMessage(msg) => {
                         if !config.twitch.enable_chat_commands {
@@ -470,29 +680,23 @@ pub async fn run_twitch_bot(
                         let Some(cmd) = parse_chat_command(&msg.text) else { continue };
                         match cmd {
                             ChatCommand::SongRequest(query) => {
-                                handle_song_request(
-                                    &config,
-                                    &yt_dlp_path,
-                                    &bdir,
-                                    effective_proxy.as_deref(),
-                                    &api,
-                                    &auth,
-                                    &broadcaster_id,
-                                    &queue,
-                                    &queue_path,
-                                    &wake_player,
-                                    &msg.user_id,
-                                    &msg.user_name,
-                                    &query,
-                                    "",
-                                    "",
-                                ).await;
-                                let np = overlay_state.lock().unwrap().now_playing.clone();
-                                sync_ui_and_overlay(np);
+                                let ctx = req_ctx.clone();
+                                tokio::spawn(async move {
+                                    handle_song_request(
+                                        ctx,
+                                        msg.user_id,
+                                        msg.user_name,
+                                        query,
+                                        String::new(),
+                                        String::new(),
+                                        false,
+                                    )
+                                    .await;
+                                });
                             }
                             ChatCommand::Skip if msg.is_mod_or_broadcaster => {
-                                if let Some(tx) = skip_slot.lock().unwrap().take() {
-                                    let _ = tx.send(());
+                                if let Some(ref tx) = *mpv_ctrl_slot.lock().unwrap() {
+                                    let _ = tx.send(MpvControl::Skip);
                                 }
                             }
                             ChatCommand::NowPlaying => {
@@ -500,9 +704,14 @@ pub async fn run_twitch_bot(
                                     Some(t) => format!("🎵 Сейчас играет: {} (заказал {})", t.title, t.requester),
                                     None => "Сейчас играет фоновая музыка.".to_string(),
                                 };
-                                if let Ok(tok) = auth.lock().await.ensure_access_token().await {
-                                    api.send_chat_message(&tok, &broadcaster_id, &broadcaster_id, &reply).await;
-                                }
+                                let api_c = Arc::clone(&api);
+                                let auth_c = Arc::clone(&auth);
+                                let bid = broadcaster_id.clone();
+                                tokio::spawn(async move {
+                                    if let Ok(tok) = auth_c.lock().await.ensure_access_token().await {
+                                        api_c.send_chat_message(&tok, &bid, &bid, &reply).await;
+                                    }
+                                });
                             }
                             ChatCommand::Queue => {
                                 let list: Vec<String> = queue
@@ -519,9 +728,14 @@ pub async fn run_twitch_bot(
                                 } else {
                                     format!("Очередь: {}", list.join(" | "))
                                 };
-                                if let Ok(tok) = auth.lock().await.ensure_access_token().await {
-                                    api.send_chat_message(&tok, &broadcaster_id, &broadcaster_id, &reply).await;
-                                }
+                                let api_c = Arc::clone(&api);
+                                let auth_c = Arc::clone(&auth);
+                                let bid = broadcaster_id.clone();
+                                tokio::spawn(async move {
+                                    if let Ok(tok) = auth_c.lock().await.ensure_access_token().await {
+                                        api_c.send_chat_message(&tok, &bid, &bid, &reply).await;
+                                    }
+                                });
                             }
                             ChatCommand::Skip => {}
                         }
@@ -537,6 +751,18 @@ pub async fn run_twitch_bot(
         }
     }
 
+    // Auto-pause Twitch Channel Points reward on bot stop so viewers never spend points into a stopped bot
+    if config.twitch.auto_pause_reward
+        && reward_manageable
+        && let Some(ref rid) = reward_id
+        && let Ok(tok) = auth.lock().await.ensure_access_token().await
+    {
+        info!("Ставлю награду Twitch {rid} на паузу (бот остановлен).");
+        let _ = api
+            .set_reward_paused(&tok, &broadcaster_id, rid, true)
+            .await;
+    }
+
     let _ = es_stop_tx.send(());
     let _ = play_stop_tx.send(());
     let _ = playback_task.await;
@@ -548,61 +774,116 @@ pub async fn run_twitch_bot(
         snap.bot_running = false;
         snap.now_playing = None;
         snap.paused_by_bot = false;
+        snap.player_paused = false;
+        snap.elapsed_seconds = 0;
     }
     let _ = ui_tx.send(BotUiUpdate::Running(false));
-    let _ = ui_tx.send(BotUiUpdate::Status("Бот остановлен".into()));
+    let _ = ui_tx.send(BotUiUpdate::Status("Бот остановлен (награда на паузе)".into()));
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn handle_song_request(
-    config: &AppConfig,
-    yt_dlp_path: &str,
-    bin_dir: &std::path::Path,
-    effective_proxy: Option<&str>,
-    api: &TwitchApi,
-    auth: &tokio::sync::Mutex<TwitchAuth>,
-    broadcaster_id: &str,
+fn sync_ui_and_overlay(
     queue: &Mutex<RequestQueue>,
-    queue_path: &std::path::Path,
-    wake_player: &Notify,
-    user_id: &str,
-    user_name: &str,
-    input: &str,
-    redemption_id: &str,
-    reward_id: &str,
+    overlay_state: &Mutex<LiveSnapshot>,
+    ui_tx: &mpsc::UnboundedSender<BotUiUpdate>,
+    now_playing: Option<TrackSummary>,
 ) {
+    let items: Vec<TrackSummary> = queue
+        .lock()
+        .unwrap()
+        .items()
+        .iter()
+        .map(|t| TrackSummary {
+            title: t.title.clone(),
+            url: t.url.clone(),
+            requester: t.requester_name.clone(),
+            provider: t.provider.clone(),
+            duration_seconds: t.duration_seconds,
+        })
+        .collect();
+
+    let queue_lines: Vec<String> = items
+        .iter()
+        .enumerate()
+        .map(|(i, t)| format!("#{:02} {} — @{}", i + 1, t.title, t.requester))
+        .collect();
+
+    let np_text = now_playing
+        .as_ref()
+        .map(|t| format!("{} — @{} [{}]", t.title, t.requester, t.provider))
+        .unwrap_or_else(|| "Ничего не играет".to_string());
+
+    {
+        let mut snap = overlay_state.lock().unwrap();
+        snap.now_playing = now_playing;
+        snap.queue = items;
+        if snap.now_playing.is_none() {
+            snap.elapsed_seconds = 0;
+            snap.player_paused = false;
+        }
+    }
+    let _ = ui_tx.send(BotUiUpdate::QueueChanged {
+        now_playing: np_text,
+        queue_lines,
+    });
+}
+
+async fn handle_song_request(
+    ctx: RequestContext,
+    user_id: String,
+    user_name: String,
+    input: String,
+    redemption_id: String,
+    reward_id: String,
+    is_manual_streamer: bool,
+) {
+    let _permit = match ctx.resolve_sem.acquire().await {
+        Ok(p) => p,
+        Err(_) => return,
+    };
+
     let refund_or_reply = |reason: String| {
-        let announce = config.twitch.announce_in_chat;
-        let auto_refund = config.twitch.auto_refund_on_error;
-        let red_id = redemption_id.to_string();
-        let rew_id = reward_id.to_string();
-        let uname = user_name.to_string();
+        let ctx = ctx.clone();
+        let red_id = redemption_id.clone();
+        let rew_id = reward_id.clone();
+        let uname = user_name.clone();
         async move {
-            if let Ok(tok) = auth.lock().await.ensure_access_token().await {
-                if auto_refund && !red_id.is_empty() {
-                    let _ = api
-                        .update_redemption(&tok, broadcaster_id, &rew_id, &red_id, "CANCELED")
+            if is_manual_streamer {
+                let _ = ctx
+                    .ui_tx
+                    .send(BotUiUpdate::Status(format!("Не удалось добавить: {reason}")));
+                return;
+            }
+            if let Ok(tok) = ctx.auth.lock().await.ensure_access_token().await {
+                if ctx.reward_manageable && ctx.config.twitch.auto_refund_on_error && !red_id.is_empty()
+                {
+                    let _ = ctx
+                        .api
+                        .update_redemption(&tok, &ctx.broadcaster_id, &rew_id, &red_id, "CANCELED")
                         .await;
                 }
-                if announce {
-                    let prefix = if !red_id.is_empty() && auto_refund {
+                if ctx.config.twitch.announce_in_chat {
+                    let prefix = if ctx.reward_manageable
+                        && !red_id.is_empty()
+                        && ctx.config.twitch.auto_refund_on_error
+                    {
                         "↩ Баллы возвращены: "
                     } else {
                         "✗ "
                     };
-                    api.send_chat_message(
-                        &tok,
-                        broadcaster_id,
-                        broadcaster_id,
-                        &format!("@{uname}, {prefix}{reason}"),
-                    )
-                    .await;
+                    ctx.api
+                        .send_chat_message(
+                            &tok,
+                            &ctx.broadcaster_id,
+                            &ctx.broadcaster_id,
+                            &format!("@{uname}, {prefix}{reason}"),
+                        )
+                        .await;
                 }
             }
         }
     };
 
-    let parsed = match parse_request_input(input, config.twitch.allow_text_search) {
+    let parsed = match parse_request_input(&input, ctx.config.twitch.allow_text_search || is_manual_streamer) {
         Ok(p) => p,
         Err(reason) => {
             refund_or_reply(reason).await;
@@ -610,19 +891,21 @@ async fn handle_song_request(
         }
     };
 
-    let check = queue.lock().unwrap().can_add(user_id, &parsed.target);
-    if let Err(reason) = check {
-        refund_or_reply(reason).await;
-        return;
+    if !is_manual_streamer {
+        let check = ctx.queue.lock().unwrap().can_add(&user_id, &parsed.target);
+        if let Err(reason) = check {
+            refund_or_reply(reason).await;
+            return;
+        }
     }
 
     let opts = ResolveOptions {
-        yt_dlp_path,
-        bin_dir,
-        proxy_url: effective_proxy,
-        force_ipv4: config.network.force_ipv4,
-        cookies_browser: (!config.network.cookies_browser.is_empty())
-            .then_some(config.network.cookies_browser.as_str()),
+        yt_dlp_path: &ctx.yt_dlp_path,
+        bin_dir: &ctx.bin_dir,
+        proxy_url: ctx.effective_proxy.as_deref(),
+        force_ipv4: ctx.config.network.force_ipv4,
+        cookies_browser: (!ctx.config.network.cookies_browser.is_empty())
+            .then_some(ctx.config.network.cookies_browser.as_str()),
         timeout_secs: 25,
     };
 
@@ -634,53 +917,66 @@ async fn handle_song_request(
         }
     };
 
-    let max_secs = config.twitch.max_track_seconds;
-    if max_secs > 0
-        && let Some(dur) = resolved.duration_seconds
-        && dur > max_secs
-    {
-        refund_or_reply(format!(
-            "Трек слишком длинный ({} мин, лимит {} мин).",
-            dur / 60,
-            max_secs / 60
-        ))
-        .await;
-        return;
+    // Post-resolve ban + dedup check on canonical resolved URL (catches duplicate text searches too!)
+    if !is_manual_streamer {
+        let post_check = ctx.queue.lock().unwrap().check_resolved_url(&resolved.url);
+        if let Err(reason) = post_check {
+            refund_or_reply(reason).await;
+            return;
+        }
+
+        let max_secs = ctx.config.twitch.max_track_seconds;
+        if max_secs > 0
+            && let Some(dur) = resolved.duration_seconds
+            && dur > max_secs
+        {
+            refund_or_reply(format!(
+                "Трек слишком длинный ({} мин, лимит {} мин).",
+                dur / 60,
+                max_secs / 60
+            ))
+            .await;
+            return;
+        }
     }
 
     let pos = {
-        let mut q = queue.lock().unwrap();
+        let mut q = ctx.queue.lock().unwrap();
         let pos = q.push(QueuedTrack {
             title: resolved.title.clone(),
             url: resolved.url,
             duration_seconds: resolved.duration_seconds,
             provider: resolved.provider.label().to_string(),
             requires_proxy: resolved.provider.requires_proxy(),
-            requester_id: user_id.to_string(),
-            requester_name: user_name.to_string(),
-            redemption_id: redemption_id.to_string(),
-            reward_id: reward_id.to_string(),
+            requester_id: user_id,
+            requester_name: user_name.clone(),
+            redemption_id,
+            reward_id,
             redeemed_at: now_unix(),
         });
-        q.save(queue_path);
+        q.save(&ctx.queue_path);
         pos
     };
 
-    wake_player.notify_one();
+    let np = ctx.overlay_state.lock().unwrap().now_playing.clone();
+    sync_ui_and_overlay(&ctx.queue, &ctx.overlay_state, &ctx.ui_tx, np);
+    ctx.wake_player.notify_one();
 
-    if config.twitch.announce_in_chat
-        && let Ok(tok) = auth.lock().await.ensure_access_token().await
+    if !is_manual_streamer
+        && ctx.config.twitch.announce_in_chat
+        && let Ok(tok) = ctx.auth.lock().await.ensure_access_token().await
     {
-        api.send_chat_message(
-            &tok,
-            broadcaster_id,
-            broadcaster_id,
-            &format!(
-                "✅ {user_name} заказал: {} ({}, позиция #{pos})",
-                resolved.title,
-                resolved.provider.label()
-            ),
-        )
-        .await;
+        ctx.api
+            .send_chat_message(
+                &tok,
+                &ctx.broadcaster_id,
+                &ctx.broadcaster_id,
+                &format!(
+                    "✅ {user_name} заказал: {} ({}, позиция #{pos})",
+                    resolved.title,
+                    resolved.provider.label()
+                ),
+            )
+            .await;
     }
 }

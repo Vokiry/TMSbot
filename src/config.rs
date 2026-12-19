@@ -110,11 +110,14 @@ impl Default for NetworkConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TwitchConfig {
-    /// Twitch Public Application Client ID (no client_secret needed for Device Code Flow).
+    /// Optional custom Twitch Public Client ID (empty = uses built-in public app ID).
     pub client_id: String,
     /// Optional client_secret (only for Confidential apps; leave empty for Public apps).
     pub client_secret: String,
+    /// Remembered manageable reward ID created by our app so renaming in UI updates it cleanly.
+    pub managed_reward_id: String,
     pub enable_channel_points: bool,
+    pub auto_pause_reward: bool,
     pub enable_chat_commands: bool,
     pub allow_text_search: bool,
     pub announce_in_chat: bool,
@@ -133,7 +136,9 @@ impl Default for TwitchConfig {
         Self {
             client_id: String::new(),
             client_secret: String::new(),
+            managed_reward_id: String::new(),
             enable_channel_points: true,
+            auto_pause_reward: true,
             enable_chat_commands: true,
             allow_text_search: true,
             announce_in_chat: true,

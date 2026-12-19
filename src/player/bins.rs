@@ -62,6 +62,25 @@ async fn probe_tool(bin_dir: &Path, name: &str) -> Option<String> {
         return Some(local.to_string_lossy().into_owned());
     }
 
+    // Check common Windows install locations for mpv (WinGet / Scoop / C:\tools)
+    #[cfg(windows)]
+    if name == "mpv" {
+        if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
+            let winget = PathBuf::from(&local_app)
+                .join("Microsoft")
+                .join("WinGet")
+                .join("Links")
+                .join("mpv.exe");
+            if winget.exists() {
+                return Some(winget.to_string_lossy().into_owned());
+            }
+        }
+        let tools_mpv = PathBuf::from(r"C:\tools\mpv.exe");
+        if tools_mpv.exists() {
+            return Some(tools_mpv.to_string_lossy().into_owned());
+        }
+    }
+
     let mut cmd = Command::new(name);
     cmd.arg("--version")
         .stdin(Stdio::null())
@@ -97,7 +116,8 @@ pub async fn check_engine_status(config_dir: &Path) -> EngineStatus {
 }
 
 /// Download/update official `yt-dlp` and `deno` binaries into `<config_dir>/bin/`.
-pub async fn download_or_update_yt_dlp_and_deno(
+/// On Windows, also attempts installing `mpv` via built-in `winget` if missing.
+pub async fn download_or_update_engine(
     config_dir: &Path,
     proxy_url: Option<&str>,
 ) -> Result<String, String> {
@@ -138,7 +158,7 @@ pub async fn download_or_update_yt_dlp_and_deno(
     fs::write(&ytdlp_dest, &bytes).map_err(|e| format!("Ошибка записи yt-dlp: {e}"))?;
     make_executable(&ytdlp_dest);
 
-    // 2. Download latest deno (ZIP archive containing single deno binary)
+    // 2. Download latest deno
     let deno_url = if cfg!(windows) {
         "https://github.com/denoland/deno/releases/latest/download/deno-x86_64-pc-windows-msvc.zip"
     } else {
@@ -160,14 +180,38 @@ pub async fn download_or_update_yt_dlp_and_deno(
     extract_single_binary_from_zip(&zip_bytes, &exe_name("deno"), &deno_dest)?;
     make_executable(&deno_dest);
 
+    // 3. On Windows, if mpv is missing, attempt one-click install via built-in winget
     let status = check_engine_status(config_dir).await;
+    #[cfg(windows)]
+    let status = if status.mpv_path.is_none() {
+        info!("mpv не найден — пробую установить через winget...");
+        let mut wg = Command::new("winget");
+        wg.args([
+            "install",
+            "--id=Shinchiro.Mpv",
+            "-e",
+            "--silent",
+            "--accept-source-agreements",
+            "--accept-package-agreements",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW);
+        let _ = tokio::time::timeout(Duration::from_secs(180), wg.status()).await;
+        check_engine_status(config_dir).await
+    } else {
+        status
+    };
+
     if status.mpv_path.is_none() {
         Ok(format!(
-            "yt-dlp и deno обновлены! Осталось установить mpv (или положить mpv.exe в {}).",
+            "yt-dlp и deno обновлены! Установите mpv (или положите {} в {}).",
+            exe_name("mpv"),
             dir.display()
         ))
     } else {
-        Ok("Готово! yt-dlp и deno обновлены, mpv найден — движок полностью готов.".to_string())
+        Ok("Готово! yt-dlp, deno и mpv готовы к работе.".to_string())
     }
 }
 
