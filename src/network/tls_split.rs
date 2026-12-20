@@ -76,6 +76,11 @@ impl TlsSplitProxy {
         format!("socks5h://{}", self.addr)
     }
 
+    /// HTTP CONNECT proxy URL (natively supported by `mpv --http-proxy`, `yt-dlp`, and `reqwest`).
+    pub fn http_proxy_url(&self) -> String {
+        format!("http://{}", self.addr)
+    }
+
     pub fn stop(mut self) {
         if let Some(tx) = self.stop_tx.take() {
             let _ = tx.send(());
@@ -94,83 +99,129 @@ impl Drop for TlsSplitProxy {
 async fn handle_client(mut client: TcpStream, force_ipv4: bool) -> std::io::Result<()> {
     let _ = client.set_nodelay(true);
 
-    // 1. SOCKS5 Greeting: [VER, NMETHODS, METHODS...]
-    let mut header = [0u8; 2];
-    client.read_exact(&mut header).await?;
-    if header[0] != SOCKS5_VERSION {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "unsupported SOCKS version",
-        ));
-    }
-    let nmethods = header[1] as usize;
-    let mut methods = vec![0u8; nmethods];
-    client.read_exact(&mut methods).await?;
+    // Peek/read first byte to auto-detect SOCKS5 (0x05) vs HTTP CONNECT ('C')
+    let mut first_byte = [0u8; 1];
+    client.read_exact(&mut first_byte).await?;
 
-    if !methods.contains(&AUTH_NONE) {
-        client.write_all(&[SOCKS5_VERSION, 0xFF]).await?;
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::PermissionDenied,
-            "no acceptable SOCKS5 auth method",
-        ));
-    }
-    client.write_all(&[SOCKS5_VERSION, AUTH_NONE]).await?;
+    let mut upstream = if first_byte[0] == SOCKS5_VERSION {
+        // 1. SOCKS5 Greeting: [VER(already read), NMETHODS, METHODS...]
+        let mut nmethods_buf = [0u8; 1];
+        client.read_exact(&mut nmethods_buf).await?;
+        let mut methods = vec![0u8; nmethods_buf[0] as usize];
+        client.read_exact(&mut methods).await?;
 
-    // 2. SOCKS5 Request: [VER, CMD, RSV, ATYP, DST.ADDR, DST.PORT]
-    let mut req = [0u8; 4];
-    client.read_exact(&mut req).await?;
-    if req[0] != SOCKS5_VERSION || req[1] != CMD_CONNECT {
-        send_socks_reply(&mut client, 0x07).await?;
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
-            "only SOCKS5 CONNECT is supported",
-        ));
-    }
-
-    let target = match req[3] {
-        ATYP_IPV4 => {
-            let mut octets = [0u8; 4];
-            client.read_exact(&mut octets).await?;
-            let port = read_port(&mut client).await?;
-            TargetAddr::Ip(SocketAddr::from((Ipv4Addr::from(octets), port)))
-        }
-        ATYP_DOMAIN => {
-            let mut len_buf = [0u8; 1];
-            client.read_exact(&mut len_buf).await?;
-            let mut domain_buf = vec![0u8; len_buf[0] as usize];
-            client.read_exact(&mut domain_buf).await?;
-            let domain = String::from_utf8(domain_buf).map_err(|_| {
-                std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid domain UTF-8")
-            })?;
-            let port = read_port(&mut client).await?;
-            TargetAddr::Domain(domain, port)
-        }
-        ATYP_IPV6 => {
-            let mut octets = [0u8; 16];
-            client.read_exact(&mut octets).await?;
-            let port = read_port(&mut client).await?;
-            TargetAddr::Ip(SocketAddr::from((Ipv6Addr::from(octets), port)))
-        }
-        _ => {
-            send_socks_reply(&mut client, 0x08).await?;
+        if !methods.contains(&AUTH_NONE) {
+            client.write_all(&[SOCKS5_VERSION, 0xFF]).await?;
             return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "unsupported ATYP",
+                std::io::ErrorKind::PermissionDenied,
+                "no acceptable SOCKS5 auth method",
             ));
         }
-    };
+        client.write_all(&[SOCKS5_VERSION, AUTH_NONE]).await?;
 
-    let mut upstream = match connect_upstream(&target, force_ipv4).await {
-        Ok(stream) => stream,
-        Err(err) => {
-            let _ = send_socks_reply(&mut client, 0x05).await;
-            return Err(err);
+        // 2. SOCKS5 Request: [VER, CMD, RSV, ATYP, DST.ADDR, DST.PORT]
+        let mut req = [0u8; 4];
+        client.read_exact(&mut req).await?;
+        if req[0] != SOCKS5_VERSION || req[1] != CMD_CONNECT {
+            send_socks_reply(&mut client, 0x07).await?;
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "only SOCKS5 CONNECT is supported",
+            ));
         }
-    };
-    let _ = upstream.set_nodelay(true);
 
-    // Reply success (bound 0.0.0.0:0)
-    send_socks_reply(&mut client, 0x00).await?;
+        let target = match req[3] {
+            ATYP_IPV4 => {
+                let mut octets = [0u8; 4];
+                client.read_exact(&mut octets).await?;
+                let port = read_port(&mut client).await?;
+                TargetAddr::Ip(SocketAddr::from((Ipv4Addr::from(octets), port)))
+            }
+            ATYP_DOMAIN => {
+                let mut len_buf = [0u8; 1];
+                client.read_exact(&mut len_buf).await?;
+                let mut domain_buf = vec![0u8; len_buf[0] as usize];
+                client.read_exact(&mut domain_buf).await?;
+                let domain = String::from_utf8(domain_buf).map_err(|_| {
+                    std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid domain UTF-8")
+                })?;
+                let port = read_port(&mut client).await?;
+                TargetAddr::Domain(domain, port)
+            }
+            ATYP_IPV6 => {
+                let mut octets = [0u8; 16];
+                client.read_exact(&mut octets).await?;
+                let port = read_port(&mut client).await?;
+                TargetAddr::Ip(SocketAddr::from((Ipv6Addr::from(octets), port)))
+            }
+            _ => {
+                send_socks_reply(&mut client, 0x08).await?;
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "unsupported ATYP",
+                ));
+            }
+        };
+
+        let upstream = match connect_upstream(&target, force_ipv4).await {
+            Ok(stream) => stream,
+            Err(err) => {
+                let _ = send_socks_reply(&mut client, 0x05).await;
+                return Err(err);
+            }
+        };
+        send_socks_reply(&mut client, 0x00).await?;
+        upstream
+    } else if first_byte[0] == b'C' {
+        // HTTP CONNECT proxy tunnel: "CONNECT host:port HTTP/1.1\r\n...\r\n\r\n"
+        let mut req_buf = vec![b'C'];
+        let mut byte = [0u8; 1];
+        while req_buf.len() < 8192 {
+            client.read_exact(&mut byte).await?;
+            req_buf.push(byte[0]);
+            if req_buf.ends_with(b"\r\n\r\n") {
+                break;
+            }
+        }
+        let req_str = std::str::from_utf8(&req_buf).map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid HTTP CONNECT UTF-8")
+        })?;
+        let first_line = req_str.lines().next().unwrap_or("");
+        let mut parts = first_line.split_whitespace();
+        let method = parts.next().unwrap_or("");
+        let authority = parts.next().unwrap_or("");
+        if method != "CONNECT" || authority.is_empty() {
+            let _ = client
+                .write_all(b"HTTP/1.1 405 Method Not Allowed\r\n\r\n")
+                .await;
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "only HTTP CONNECT is supported",
+            ));
+        }
+
+        let target = parse_connect_authority(authority)?;
+        let upstream = match connect_upstream(&target, force_ipv4).await {
+            Ok(stream) => stream,
+            Err(err) => {
+                let _ = client
+                    .write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n")
+                    .await;
+                return Err(err);
+            }
+        };
+        client
+            .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+            .await?;
+        upstream
+    } else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "unsupported proxy protocol",
+        ));
+    };
+
+    let _ = upstream.set_nodelay(true);
 
     // 3. Intercept the very first outbound chunk: if it's a TLS ClientHello, split it across
     //    two separate TCP segments right inside the SNI hostname (or offset 2 as fallback).
@@ -204,6 +255,24 @@ async fn handle_client(mut client: TcpStream, force_ipv4: bool) -> std::io::Resu
 enum TargetAddr {
     Ip(SocketAddr),
     Domain(String, u16),
+}
+
+fn parse_connect_authority(authority: &str) -> std::io::Result<TargetAddr> {
+    if let Ok(addr) = authority.parse::<SocketAddr>() {
+        return Ok(TargetAddr::Ip(addr));
+    }
+    let (host, port_str) = authority.rsplit_once(':').ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidData, "missing port in CONNECT")
+    })?;
+    let port: u16 = port_str.parse().map_err(|_| {
+        std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid port in CONNECT")
+    })?;
+    let clean_host = host.trim_start_matches('[').trim_end_matches(']');
+    if let Ok(ip) = clean_host.parse::<std::net::IpAddr>() {
+        Ok(TargetAddr::Ip(SocketAddr::new(ip, port)))
+    } else {
+        Ok(TargetAddr::Domain(clean_host.to_string(), port))
+    }
 }
 
 async fn connect_upstream(target: &TargetAddr, force_ipv4: bool) -> std::io::Result<TcpStream> {
@@ -452,6 +521,50 @@ mod tests {
         let mut reply = [0u8; 7];
         client.read_exact(&mut reply).await.unwrap();
         assert_eq!(&reply, b"OK_ECHO");
+
+        let received = server_task.await.unwrap();
+        assert_eq!(received, hello);
+        proxy.stop();
+    }
+
+    #[tokio::test]
+    async fn http_connect_proxy_splits_client_hello_and_relays_intact() {
+        let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_addr = upstream_listener.local_addr().unwrap();
+
+        let hello = build_synthetic_client_hello("www.youtube.com");
+        let expected_len = hello.len();
+
+        let server_task = tokio::spawn(async move {
+            let (mut sock, _) = upstream_listener.accept().await.unwrap();
+            let mut received = vec![0u8; expected_len];
+            sock.read_exact(&mut received).await.unwrap();
+            sock.write_all(b"OK_HTTP").await.unwrap();
+            received
+        });
+
+        let proxy = TlsSplitProxy::start(0, true).await.unwrap();
+        assert!(proxy.http_proxy_url().starts_with("http://127.0.0.1:"));
+
+        let mut client = TcpStream::connect(proxy.addr()).await.unwrap();
+        let connect_req = format!(
+            "CONNECT {upstream_addr} HTTP/1.1\r\nHost: {upstream_addr}\r\n\r\n"
+        );
+        client.write_all(connect_req.as_bytes()).await.unwrap();
+
+        let mut resp_buf = Vec::new();
+        let mut b = [0u8; 1];
+        while !resp_buf.ends_with(b"\r\n\r\n") {
+            client.read_exact(&mut b).await.unwrap();
+            resp_buf.push(b[0]);
+        }
+        let resp_str = std::str::from_utf8(&resp_buf).unwrap();
+        assert!(resp_str.starts_with("HTTP/1.1 200"));
+
+        client.write_all(&hello).await.unwrap();
+        let mut reply = [0u8; 7];
+        client.read_exact(&mut reply).await.unwrap();
+        assert_eq!(&reply, b"OK_HTTP");
 
         let received = server_task.await.unwrap();
         assert_eq!(received, hello);

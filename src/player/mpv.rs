@@ -2,7 +2,9 @@
 //! - Live volume changes while a track is playing
 //! - Play / Pause toggle for the requested track itself
 //! - Real-time playback progress (`time-pos` / `duration`) for Slint UI, OBS Dock, and Overlay
-//! - Clean skip cancellation and strict exit-code error checking for automatic Channel Points refunds
+//! - Native HTTP CONNECT proxy support + automatic `yt-dlp | mpv -` pipe for SOCKS5 proxies and
+//!   stripped standalone `mpv.exe` builds on Windows
+//! - Active `stderr` capture so failures surface real diagnostic reasons instead of opaque codes
 
 use crate::player::bins::prepend_bin_to_path;
 use serde_json::{json, Value};
@@ -10,7 +12,7 @@ use std::path::Path;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
@@ -54,6 +56,16 @@ pub struct PlayOptions<'a> {
     pub volume: u8,
 }
 
+pub fn is_http_proxy(proxy: &str) -> bool {
+    let lower = proxy.trim().to_ascii_lowercase();
+    lower.starts_with("http://") || lower.starts_with("https://")
+}
+
+pub fn is_socks_proxy(proxy: &str) -> bool {
+    let lower = proxy.trim().to_ascii_lowercase();
+    lower.starts_with("socks")
+}
+
 fn next_ipc_endpoint() -> String {
     let pid = std::process::id();
     let seq = IPC_COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -75,11 +87,88 @@ pub fn format_ipc_command(cmd: Value, request_id: u64) -> String {
     format!("{payload}\n")
 }
 
+/// Drain an async stderr handle into a bounded UTF-8 string (last ~2 KiB) so the child process
+/// never blocks on a full pipe buffer and we always have the actual error message on failure.
+fn spawn_stderr_collector<R: AsyncRead + Unpin + Send + 'static>(
+    mut reader: R,
+) -> tokio::task::JoinHandle<String> {
+    tokio::spawn(async move {
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 1024];
+        loop {
+            match reader.read(&mut chunk).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    buf.extend_from_slice(&chunk[..n]);
+                    if buf.len() > 8192 {
+                        let excess = buf.len() - 4096;
+                        buf.drain(..excess);
+                    }
+                }
+            }
+        }
+        String::from_utf8_lossy(&buf).trim().to_string()
+    })
+}
+
+fn last_meaningful_line(stderr: &str) -> Option<String> {
+    stderr
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .map(|s| {
+            let truncated: String = s.chars().take(140).collect();
+            truncated
+        })
+}
+
 /// Play a single track via headless `mpv` with live JSON IPC control and progress telemetry.
+///
+/// - When a SOCKS5 proxy is required, streams via `yt-dlp -f bestaudio/best -o - | mpv -` because
+///   FFmpeg/`mpv --http-proxy` only supports HTTP proxies (passing `socks5h://` causes mpv exit 2).
+/// - Otherwise tries direct `mpv` + `ytdl_hook`, and automatically falls back to the `yt-dlp`
+///   pipe if direct playback fails (e.g., standalone `mpv.exe` without working Lua/ytdl_hook).
 pub async fn play_track(
     opts: &PlayOptions<'_>,
     mut ctrl_rx: mpsc::UnboundedReceiver<MpvControl>,
     progress_tx: mpsc::UnboundedSender<PlaybackProgress>,
+) -> Result<PlayOutcome, String> {
+    let active_proxy = opts
+        .requires_proxy
+        .then_some(opts.proxy_url)
+        .flatten()
+        .map(str::trim)
+        .filter(|p| !p.is_empty());
+
+    // FFmpeg / mpv --http-proxy rejects socks5/socks5h URLs (exit code 2).
+    // Stream through yt-dlp -> mpv stdin so yt-dlp handles SOCKS5 + deno + cookies natively.
+    if active_proxy.is_some_and(is_socks_proxy) {
+        info!(
+            "SOCKS5-прокси для '{}': запускаю через yt-dlp | mpv",
+            opts.title
+        );
+        return play_via_ytdlp_pipe(opts, active_proxy, &mut ctrl_rx, &progress_tx).await;
+    }
+
+    match play_via_mpv_direct(opts, active_proxy, &mut ctrl_rx, &progress_tx).await {
+        Ok(outcome) => Ok(outcome),
+        Err(direct_err) => {
+            warn!(
+                "Прямой запуск mpv не удался ({direct_err}) — пробую fallback через yt-dlp | mpv"
+            );
+            play_via_ytdlp_pipe(opts, active_proxy, &mut ctrl_rx, &progress_tx)
+                .await
+                .map_err(|pipe_err| format!("{pipe_err} (прямой mpv: {direct_err})"))
+        }
+    }
+}
+
+async fn play_via_mpv_direct(
+    opts: &PlayOptions<'_>,
+    active_proxy: Option<&str>,
+    ctrl_rx: &mut mpsc::UnboundedReceiver<MpvControl>,
+    progress_tx: &mpsc::UnboundedSender<PlaybackProgress>,
 ) -> Result<PlayOutcome, String> {
     let ipc_path = next_ipc_endpoint();
     #[cfg(unix)]
@@ -89,11 +178,8 @@ pub async fn play_track(
     if opts.force_ipv4 {
         ytdl_opts.push("force-ipv4=".to_string());
     }
-    if opts.requires_proxy
-        && let Some(proxy) = opts.proxy_url
-        && !proxy.trim().is_empty()
-    {
-        ytdl_opts.push(format!("proxy={}", proxy.trim()));
+    if let Some(proxy) = active_proxy {
+        ytdl_opts.push(format!("proxy={proxy}"));
     }
     if let Some(browser) = opts.cookies_browser
         && !browser.trim().is_empty()
@@ -101,25 +187,29 @@ pub async fn play_track(
         ytdl_opts.push(format!("cookies-from-browser={}", browser.trim()));
     }
 
+    // Forward slashes avoid Windows backslash escaping issues inside mpv --script-opts
+    let ytdl_path_clean = opts.yt_dlp_path.replace('\\', "/");
+
     let mut cmd = Command::new(opts.mpv_path);
     cmd.args([
         "--no-video",
-        "--really-quiet",
         "--no-terminal",
+        "--msg-level=all=error",
+        "--ytdl=yes",
+        "--ytdl-format=bestaudio/best",
         &format!("--input-ipc-server={ipc_path}"),
         &format!("--volume={}", opts.volume.min(100)),
-        &format!("--script-opts=ytdl_hook-ytdl_path={}", opts.yt_dlp_path),
+        &format!("--script-opts=ytdl_hook-ytdl_path={ytdl_path_clean}"),
         &format!("--force-media-title={}", opts.title),
     ]);
 
     if !ytdl_opts.is_empty() {
         cmd.arg(format!("--ytdl-raw-options={}", ytdl_opts.join(",")));
     }
-    if opts.requires_proxy
-        && let Some(proxy) = opts.proxy_url
-        && !proxy.trim().is_empty()
+    if let Some(proxy) = active_proxy
+        && is_http_proxy(proxy)
     {
-        cmd.arg(format!("--http-proxy={}", proxy.trim()));
+        cmd.arg(format!("--http-proxy={proxy}"));
     }
 
     cmd.arg("--")
@@ -139,12 +229,15 @@ pub async fn play_track(
         .spawn()
         .map_err(|e| format!("Не удалось запустить mpv ({}): {e}", opts.mpv_path))?;
 
+    let stderr_task = child.stderr.take().map(spawn_stderr_collector);
+
     let (ipc_stop_tx, ipc_stop_rx) = tokio::sync::oneshot::channel::<()>();
     let (ipc_cmd_tx, ipc_cmd_rx) = mpsc::unbounded_channel::<MpvControl>();
     let ipc_path_task = ipc_path.clone();
+    let progress_tx_clone = progress_tx.clone();
 
     let ipc_task = tokio::spawn(async move {
-        run_ipc_loop(ipc_path_task, ipc_cmd_rx, progress_tx, ipc_stop_rx).await;
+        run_ipc_loop(ipc_path_task, ipc_cmd_rx, progress_tx_clone, ipc_stop_rx).await;
     });
 
     let outcome = loop {
@@ -171,8 +264,17 @@ pub async fn play_track(
                     }
                     Ok(st) => {
                         let code = st.code().unwrap_or(-1);
-                        warn!("mpv завершился с ошибкой (код {code}) для '{}'", opts.title);
-                        break Err(format!("Не удалось воспроизвести трек (mpv код {code})."));
+                        let stderr = match stderr_task {
+                            Some(t) => t.await.unwrap_or_default(),
+                            None => String::new(),
+                        };
+                        if let Some(detail) = last_meaningful_line(&stderr) {
+                            warn!("mpv завершился с кодом {code} для '{}': {detail}", opts.title);
+                            break Err(format!("mpv код {code}: {detail}"));
+                        } else {
+                            warn!("mpv завершился с кодом {code} для '{}'", opts.title);
+                            break Err(format!("mpv код {code}"));
+                        }
                     }
                     Err(e) => break Err(e),
                 }
@@ -180,6 +282,166 @@ pub async fn play_track(
         }
     };
 
+    let _ = ipc_stop_tx.send(());
+    let _ = ipc_task.await;
+    #[cfg(unix)]
+    let _ = std::fs::remove_file(&ipc_path);
+
+    outcome
+}
+
+/// Robust streaming pipeline: `yt-dlp -f bestaudio/best -o - <url>` piped into `mpv -`.
+/// Works with SOCKS5/HTTP/TLS-Split proxies and even with bare standalone `mpv.exe`.
+async fn play_via_ytdlp_pipe(
+    opts: &PlayOptions<'_>,
+    active_proxy: Option<&str>,
+    ctrl_rx: &mut mpsc::UnboundedReceiver<MpvControl>,
+    progress_tx: &mpsc::UnboundedSender<PlaybackProgress>,
+) -> Result<PlayOutcome, String> {
+    let ipc_path = next_ipc_endpoint();
+    #[cfg(unix)]
+    let _ = std::fs::remove_file(&ipc_path);
+
+    let path_env = prepend_bin_to_path(opts.bin_dir);
+
+    let mut ytdlp_cmd = Command::new(opts.yt_dlp_path);
+    ytdlp_cmd.args([
+        "--no-warnings",
+        "--no-playlist",
+        "-f",
+        "bestaudio/best",
+        "-o",
+        "-",
+    ]);
+    if opts.force_ipv4 {
+        ytdlp_cmd.arg("-4");
+    }
+    if let Some(proxy) = active_proxy {
+        ytdlp_cmd.args(["--proxy", proxy]);
+    }
+    if let Some(browser) = opts.cookies_browser
+        && !browser.trim().is_empty()
+    {
+        ytdlp_cmd.args(["--cookies-from-browser", browser.trim()]);
+    }
+    ytdlp_cmd
+        .args(["--", opts.url])
+        .env("PATH", &path_env)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        ytdlp_cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    let mut mpv_cmd = Command::new(opts.mpv_path);
+    mpv_cmd
+        .args([
+            "--no-video",
+            "--no-terminal",
+            "--msg-level=all=error",
+            "--cache=yes",
+            "--demuxer-max-bytes=32MiB",
+            &format!("--input-ipc-server={ipc_path}"),
+            &format!("--volume={}", opts.volume.min(100)),
+            &format!("--force-media-title={}", opts.title),
+            "-",
+        ])
+        .env("PATH", &path_env)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        mpv_cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    info!("yt-dlp | mpv старт: '{}' ({})", opts.title, opts.url);
+    let mut ytdlp = ytdlp_cmd
+        .spawn()
+        .map_err(|e| format!("Не удалось запустить yt-dlp ({}): {e}", opts.yt_dlp_path))?;
+    let mut mpv = match mpv_cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = ytdlp.kill().await;
+            let _ = ytdlp.wait().await;
+            return Err(format!("Не удалось запустить mpv ({}): {e}", opts.mpv_path));
+        }
+    };
+
+    let ytdlp_stderr_task = ytdlp.stderr.take().map(spawn_stderr_collector);
+    let mpv_stderr_task = mpv.stderr.take().map(spawn_stderr_collector);
+
+    let ytdlp_out = ytdlp.stdout.take();
+    let mpv_in = mpv.stdin.take();
+    let pipe_task = tokio::spawn(async move {
+        if let (Some(mut out), Some(mut inp)) = (ytdlp_out, mpv_in) {
+            let _ = tokio::io::copy(&mut out, &mut inp).await;
+            let _ = inp.shutdown().await;
+        }
+    });
+
+    let (ipc_stop_tx, ipc_stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let (ipc_cmd_tx, ipc_cmd_rx) = mpsc::unbounded_channel::<MpvControl>();
+    let ipc_path_task = ipc_path.clone();
+    let progress_tx_clone = progress_tx.clone();
+
+    let ipc_task = tokio::spawn(async move {
+        run_ipc_loop(ipc_path_task, ipc_cmd_rx, progress_tx_clone, ipc_stop_rx).await;
+    });
+
+    let outcome = loop {
+        tokio::select! {
+            maybe_ctrl = ctrl_rx.recv() => {
+                match maybe_ctrl {
+                    Some(MpvControl::Skip) | None => {
+                        info!("yt-dlp | mpv пропущен вручную: '{}'", opts.title);
+                        let _ = ytdlp.kill().await;
+                        let _ = mpv.kill().await;
+                        let _ = ytdlp.wait().await;
+                        let _ = mpv.wait().await;
+                        break Ok(PlayOutcome::Skipped);
+                    }
+                    Some(other) => {
+                        let _ = ipc_cmd_tx.send(other);
+                    }
+                }
+            }
+            status_res = mpv.wait() => {
+                let _ = ytdlp.kill().await;
+                let _ = ytdlp.wait().await;
+                match status_res {
+                    Ok(st) if st.success() => {
+                        info!("yt-dlp | mpv завершил трек: '{}'", opts.title);
+                        break Ok(PlayOutcome::Finished);
+                    }
+                    Ok(st) => {
+                        let code = st.code().unwrap_or(-1);
+                        let mpv_err = match mpv_stderr_task {
+                            Some(t) => t.await.unwrap_or_default(),
+                            None => String::new(),
+                        };
+                        let ytdlp_err = match ytdlp_stderr_task {
+                            Some(t) => t.await.unwrap_or_default(),
+                            None => String::new(),
+                        };
+                        let detail = last_meaningful_line(&ytdlp_err)
+                            .or_else(|| last_meaningful_line(&mpv_err));
+                        if let Some(d) = detail {
+                            warn!("yt-dlp | mpv ошибка (код {code}) для '{}': {d}", opts.title);
+                            break Err(format!("Не удалось проиграть трек (mpv код {code}): {d}"));
+                        }
+                        warn!("yt-dlp | mpv ошибка (код {code}) для '{}'", opts.title);
+                        break Err(format!("Не удалось проиграть трек (mpv код {code})."));
+                    }
+                    Err(e) => break Err(format!("Ошибка ожидания mpv: {e}")),
+                }
+            }
+        }
+    };
+
+    pipe_task.abort();
     let _ = ipc_stop_tx.send(());
     let _ = ipc_task.await;
     #[cfg(unix)]
@@ -306,6 +568,16 @@ mod tests {
         assert_eq!(parsed["request_id"], 42);
         assert_eq!(parsed["command"][0], "set_property");
         assert_eq!(parsed["command"][2], 75);
+    }
+
+    #[test]
+    fn detects_http_vs_socks_proxy_schemes() {
+        assert!(is_http_proxy("http://127.0.0.1:8080"));
+        assert!(is_http_proxy("HTTPS://127.0.0.1:8443"));
+        assert!(!is_http_proxy("socks5h://127.0.0.1:10808"));
+        assert!(is_socks_proxy("socks5h://127.0.0.1:10808"));
+        assert!(is_socks_proxy("socks5://127.0.0.1:10808"));
+        assert!(!is_socks_proxy("http://127.0.0.1:8080"));
     }
 
     #[test]

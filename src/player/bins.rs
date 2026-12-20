@@ -47,9 +47,21 @@ pub fn exe_name(base: &str) -> String {
     }
 }
 
-/// Prepend `bin_dir` to the current `PATH` so `yt-dlp` finds `deno` and `mpv` finds `yt-dlp`.
+/// Prepend `bin_dir` (plus executable dir and cwd for portable drops) to `PATH`
+/// so `yt-dlp` finds `deno` and `mpv` finds `yt-dlp`.
 pub fn prepend_bin_to_path(bin_dir: &Path) -> OsString {
     let mut paths = vec![bin_dir.to_path_buf()];
+    if let Ok(curr) = std::env::current_exe()
+        && let Some(exe_dir) = curr.parent()
+        && exe_dir != bin_dir
+    {
+        paths.push(exe_dir.to_path_buf());
+    }
+    if let Ok(cwd) = std::env::current_dir()
+        && !paths.iter().any(|p| p == &cwd)
+    {
+        paths.push(cwd);
+    }
     if let Some(existing) = std::env::var_os("PATH") {
         paths.extend(std::env::split_paths(&existing));
     }
@@ -57,9 +69,30 @@ pub fn prepend_bin_to_path(bin_dir: &Path) -> OsString {
 }
 
 async fn probe_tool(bin_dir: &Path, name: &str) -> Option<String> {
-    let local = bin_dir.join(exe_name(name));
+    let exe = exe_name(name);
+
+    // 1. Managed <config_dir>/bin/
+    let local = bin_dir.join(&exe);
     if local.exists() {
         return Some(local.to_string_lossy().into_owned());
+    }
+
+    // 2. Directory next to our own executable (portable folder where user drops mpv.exe)
+    if let Ok(curr) = std::env::current_exe()
+        && let Some(exe_dir) = curr.parent()
+    {
+        let sibling = exe_dir.join(&exe);
+        if sibling.exists() {
+            return Some(sibling.to_string_lossy().into_owned());
+        }
+    }
+
+    // 3. Current working directory
+    if let Ok(cwd) = std::env::current_dir() {
+        let cwd_bin = cwd.join(&exe);
+        if cwd_bin.exists() {
+            return Some(cwd_bin.to_string_lossy().into_owned());
+        }
     }
 
     // Check common Windows install locations for mpv (WinGet / Scoop / C:\tools)

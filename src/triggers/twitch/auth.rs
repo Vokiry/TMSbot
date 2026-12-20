@@ -98,8 +98,11 @@ pub struct StoredTokens {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct ValidateResponse {
+    pub client_id: String,
     pub user_id: String,
     pub login: String,
+    #[serde(default)]
+    pub scopes: Option<Vec<String>>,
 }
 
 fn now_unix() -> u64 {
@@ -335,6 +338,42 @@ impl TwitchAuth {
             return self.refresh().await;
         }
         Ok(self.tokens.as_ref().unwrap().access_token.clone())
+    }
+
+    /// Validate the current token against Twitch `/oauth2/validate` on startup, refreshing if
+    /// expired/revoked and verifying that the token belongs to the active `client_id` and has
+    /// the required Channel Points scopes.
+    pub async fn validate_session(&mut self, require_redemptions: bool) -> Result<String, String> {
+        let mut token = self.ensure_access_token().await?;
+        let info = match self.validate_token(&token).await {
+            Ok(i) => i,
+            Err(_) => {
+                token = self.refresh().await?;
+                self.validate_token(&token).await?
+            }
+        };
+
+        if !info.client_id.eq_ignore_ascii_case(&self.client_id) {
+            return Err(
+                "Сохранённый токен выдан другому Twitch Client ID — нажмите «Выйти» и войдите через Twitch заново."
+                    .to_string(),
+            );
+        }
+
+        if require_redemptions {
+            let scopes = info.scopes.unwrap_or_default();
+            let has_manage = scopes
+                .iter()
+                .any(|s| s == "channel:manage:redemptions");
+            if !has_manage {
+                return Err(
+                    "У токена нет права channel:manage:redemptions — нажмите «Выйти» и войдите через Twitch заново."
+                        .to_string(),
+                );
+            }
+        }
+
+        Ok(token)
     }
 }
 

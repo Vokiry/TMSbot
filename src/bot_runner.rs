@@ -22,7 +22,7 @@ use crate::web::{ControlCommand, LiveSnapshot, TrackSummary};
 
 use serde_json::json;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::{mpsc, oneshot, Notify, Semaphore};
@@ -65,7 +65,7 @@ struct RequestContext {
     api: Arc<TwitchApi>,
     auth: Arc<tokio::sync::Mutex<TwitchAuth>>,
     broadcaster_id: Arc<String>,
-    reward_manageable: bool,
+    reward_manageable: Arc<AtomicBool>,
     queue: Arc<Mutex<RequestQueue>>,
     queue_path: Arc<PathBuf>,
     wake_player: Arc<Notify>,
@@ -98,10 +98,17 @@ pub async fn run_twitch_bot(
 
     let (access_token, broadcaster_id, broadcaster_login) = {
         let mut a = auth.lock().await;
-        let token = match a.ensure_access_token().await {
+        let token = match a
+            .validate_session(config.twitch.enable_channel_points)
+            .await
+        {
             Ok(t) => t,
             Err(err) => {
                 let _ = ui_tx.send(BotUiUpdate::Status(format!("Ошибка авторизации: {err}")));
+                let _ = ui_tx.send(BotUiUpdate::RewardInfo {
+                    reward_id: None,
+                    status_note: err,
+                });
                 let _ = ui_tx.send(BotUiUpdate::Running(false));
                 return;
             }
@@ -145,13 +152,13 @@ pub async fn run_twitch_bot(
             let p = config.network.proxy_url.trim();
             (!p.is_empty()).then(|| p.to_string())
         }
-        YoutubeTransportMode::UserspaceTlsSplit => split_proxy.as_ref().map(|p| p.socks5h_url()),
+        YoutubeTransportMode::UserspaceTlsSplit => split_proxy.as_ref().map(|p| p.http_proxy_url()),
         YoutubeTransportMode::Auto => {
             let p = config.network.proxy_url.trim();
             if !p.is_empty() {
                 Some(p.to_string())
             } else {
-                split_proxy.as_ref().map(|s| s.socks5h_url())
+                split_proxy.as_ref().map(|s| s.http_proxy_url())
             }
         }
     };
@@ -159,8 +166,11 @@ pub async fn run_twitch_bot(
     let api = Arc::new(TwitchApi::new(config.twitch.client_id.clone()));
 
     // 4. Smart Channel Points reward lifecycle (find/create/sync + auto-unpause on start)
+    const REWARD_PROMPT: &str =
+        "Ссылка (YouTube / VK Video / Rutube / SoundCloud) или название трека";
     let mut reward_id: Option<String> = None;
-    let mut reward_manageable = false;
+    let reward_manageable = Arc::new(AtomicBool::new(false));
+    let mut reward_warning: Option<String> = None;
 
     if config.twitch.enable_channel_points {
         match api
@@ -170,19 +180,22 @@ pub async fn run_twitch_bot(
                 &config.twitch.managed_reward_id,
                 &config.twitch.reward_title,
                 config.twitch.reward_cost,
-                "Ссылка (YouTube / VK Video / Rutube / SoundCloud) или название трека",
+                REWARD_PROMPT,
                 true,
             )
             .await
         {
             Ok(res) => {
-                reward_manageable = res.manageable;
+                reward_manageable.store(res.manageable, Ordering::Relaxed);
                 let note = res.note.unwrap_or_else(|| {
                     format!(
                         "Награда «{}» ({} баллов) активна",
                         config.twitch.reward_title, config.twitch.reward_cost
                     )
                 });
+                if !res.manageable {
+                    reward_warning = Some("награда в режиме чтения (см. вкладку 02)".to_string());
+                }
                 let _ = ui_tx.send(BotUiUpdate::RewardInfo {
                     reward_id: res.manageable.then(|| res.reward_id.clone()),
                     status_note: note,
@@ -191,9 +204,10 @@ pub async fn run_twitch_bot(
             }
             Err(err) => {
                 warn!("Награда за баллы недоступна ({err}); чат-команды !sr продолжат работать.");
+                reward_warning = Some(err.clone());
                 let _ = ui_tx.send(BotUiUpdate::RewardInfo {
                     reward_id: None,
-                    status_note: format!("Баллы недоступны ({err}); работает чат !sr"),
+                    status_note: format!("Баллы недоступны: {err}"),
                 });
             }
         }
@@ -231,7 +245,7 @@ pub async fn run_twitch_bot(
         api: Arc::clone(&api),
         auth: Arc::clone(&auth),
         broadcaster_id: Arc::new(broadcaster_id.clone()),
-        reward_manageable,
+        reward_manageable: Arc::clone(&reward_manageable),
         queue: Arc::clone(&queue),
         queue_path: Arc::new(queue_path.clone()),
         wake_player: Arc::clone(&wake_player),
@@ -243,7 +257,7 @@ pub async fn run_twitch_bot(
     sync_ui_and_overlay(&queue, &overlay_state, &ui_tx, None);
 
     // Recover pending UNFULFILLED redemptions created right before bot start
-    if reward_manageable && let Some(ref rid) = reward_id {
+    if reward_manageable.load(Ordering::Relaxed) && let Some(ref rid) = reward_id {
         let pending = api
             .get_unfulfilled_redemptions(&access_token, &broadcaster_id, rid)
             .await;
@@ -276,6 +290,7 @@ pub async fn run_twitch_bot(
         let media = Arc::clone(&media);
         let api = Arc::clone(&api);
         let auth = Arc::clone(&auth);
+        let reward_manageable = Arc::clone(&reward_manageable);
         let overlay_state = Arc::clone(&overlay_state);
         let ui_tx = ui_tx.clone();
         let bdir = bin_dir(&config_dir);
@@ -420,7 +435,7 @@ pub async fn run_twitch_bot(
 
                 match result {
                     Ok(PlayOutcome::Finished | PlayOutcome::Skipped) => {
-                        if reward_manageable
+                        if reward_manageable.load(Ordering::Relaxed)
                             && !track.redemption_id.is_empty()
                             && let Ok(tok) = auth.lock().await.ensure_access_token().await
                         {
@@ -437,7 +452,7 @@ pub async fn run_twitch_bot(
                     }
                     Err(err) => {
                         warn!("Ошибка воспроизведения '{}': {err}", track.title);
-                        if reward_manageable
+                        if reward_manageable.load(Ordering::Relaxed)
                             && auto_refund
                             && !track.redemption_id.is_empty()
                             && let Ok(tok) = auth.lock().await.ensure_access_token().await
@@ -481,9 +496,13 @@ pub async fn run_twitch_bot(
     let (es_stop_tx, es_stop_rx) = oneshot::channel();
     tokio::spawn(run_eventsub_loop(ev_tx, es_stop_rx));
 
-    let _ = ui_tx.send(BotUiUpdate::Status(format!(
-        "Бот активен (@{broadcaster_login}) — ожидание заказов"
-    )));
+    let mut current_session_id: Option<String> = None;
+
+    let initial_status = match reward_warning {
+        Some(ref w) => format!("Активен (@{broadcaster_login}) · ⚠ {w}"),
+        None => format!("Бот активен (@{broadcaster_login}) — ожидание заказов"),
+    };
+    let _ = ui_tx.send(BotUiUpdate::Status(initial_status));
 
     loop {
         tokio::select! {
@@ -518,7 +537,9 @@ pub async fn run_twitch_bot(
                             r
                         };
                         if let Some(track) = removed {
-                            if reward_manageable && !track.redemption_id.is_empty() {
+                            if reward_manageable.load(Ordering::Relaxed)
+                                && !track.redemption_id.is_empty()
+                            {
                                 let api_c = Arc::clone(&api);
                                 let auth_c = Arc::clone(&auth);
                                 let bid = broadcaster_id.clone();
@@ -541,7 +562,7 @@ pub async fn run_twitch_bot(
                             q.save(&queue_path);
                             d
                         };
-                        if reward_manageable && !drained.is_empty() {
+                        if reward_manageable.load(Ordering::Relaxed) && !drained.is_empty() {
                             let api_c = Arc::clone(&api);
                             let auth_c = Arc::clone(&auth);
                             let bid = broadcaster_id.clone();
@@ -593,9 +614,17 @@ pub async fn run_twitch_bot(
                         }
                     }
                     ControlCommand::SyncReward { title, cost } => {
-                        if reward_manageable
+                        let Ok(tok) = auth.lock().await.ensure_access_token().await else {
+                            let _ = ui_tx.send(BotUiUpdate::RewardInfo {
+                                reward_id: None,
+                                status_note: "Нет активного токена Twitch — войдите заново.".into(),
+                            });
+                            continue;
+                        };
+
+                        let mut updated_existing = false;
+                        if reward_manageable.load(Ordering::Relaxed)
                             && let Some(ref rid) = reward_id
-                            && let Ok(tok) = auth.lock().await.ensure_access_token().await
                         {
                             match api
                                 .update_reward(
@@ -605,22 +634,84 @@ pub async fn run_twitch_bot(
                                     Some(&title),
                                     Some(cost),
                                     None,
-                                    None,
+                                    Some(true),
+                                    Some(false),
                                 )
                                 .await
                             {
                                 Ok(()) => {
+                                    updated_existing = true;
+                                    reward_warning = None;
                                     let _ = ui_tx.send(BotUiUpdate::RewardInfo {
                                         reward_id: Some(rid.clone()),
                                         status_note: format!(
                                             "Синхронизировано: «{title}» ({cost} баллов)"
                                         ),
                                     });
+                                    let _ = ui_tx.send(BotUiUpdate::Status(format!(
+                                        "Подключено к Twitch (@{broadcaster_login})"
+                                    )));
                                 }
                                 Err(err) => {
+                                    warn!("update_reward({rid}) не удался ({err}) — пробую пересоздать");
+                                }
+                            }
+                        }
+
+                        if !updated_existing {
+                            match api
+                                .ensure_reward(
+                                    &tok,
+                                    &broadcaster_id,
+                                    "",
+                                    &title,
+                                    cost,
+                                    REWARD_PROMPT,
+                                    true,
+                                )
+                                .await
+                            {
+                                Ok(res) => {
+                                    let new_id = res.reward_id.clone();
+                                    reward_manageable.store(res.manageable, Ordering::Relaxed);
+                                    reward_id = Some(new_id.clone());
+                                    if let Some(ref sid) = current_session_id {
+                                        let _ = api
+                                            .create_eventsub_subscription(
+                                                &tok,
+                                                SUB_REDEMPTION,
+                                                "1",
+                                                json!({
+                                                    "broadcaster_user_id": broadcaster_id,
+                                                    "reward_id": new_id,
+                                                }),
+                                                sid,
+                                            )
+                                            .await;
+                                    }
+                                    let note = res.note.unwrap_or_else(|| {
+                                        format!("Награда «{title}» ({cost} баллов) создана и активна")
+                                    });
+                                    reward_warning = if res.manageable {
+                                        None
+                                    } else {
+                                        Some("награда в режиме чтения (см. вкладку 02)".to_string())
+                                    };
                                     let _ = ui_tx.send(BotUiUpdate::RewardInfo {
-                                        reward_id: Some(rid.clone()),
-                                        status_note: format!("Ошибка обновления награды: {err}"),
+                                        reward_id: res.manageable.then_some(res.reward_id),
+                                        status_note: note,
+                                    });
+                                    let status = match reward_warning {
+                                        Some(ref w) => format!("Подключено (@{broadcaster_login}) · ⚠ {w}"),
+                                        None => format!("Подключено к Twitch (@{broadcaster_login})"),
+                                    };
+                                    let _ = ui_tx.send(BotUiUpdate::Status(status));
+                                }
+                                Err(err) => {
+                                    reward_warning = Some(err.clone());
+                                    let _ = ui_tx.send(BotUiUpdate::RewardInfo {
+                                        reward_id: None,
+                                        status_note: format!("Ошибка награды: {err}"),
                                     });
                                 }
                             }
@@ -631,29 +722,36 @@ pub async fn run_twitch_bot(
             Some(ev) = ev_rx.recv() => {
                 match ev {
                     TwitchEvent::SessionWelcome { session_id, is_reconnect } => {
+                        current_session_id = Some(session_id.clone());
                         if !is_reconnect && let Ok(tok) = auth.lock().await.ensure_access_token().await {
-                            if let Some(ref rid) = reward_id {
-                                let _ = api.create_eventsub_subscription(
+                            if let Some(ref rid) = reward_id
+                                && let Err(err) = api.create_eventsub_subscription(
                                     &tok,
                                     SUB_REDEMPTION,
                                     "1",
                                     json!({ "broadcaster_user_id": broadcaster_id, "reward_id": rid }),
                                     &session_id,
-                                ).await;
+                                ).await
+                            {
+                                warn!("Ошибка подписки EventSub на награду {rid}: {err}");
                             }
-                            if config.twitch.enable_chat_commands {
-                                let _ = api.create_eventsub_subscription(
+                            if config.twitch.enable_chat_commands
+                                && let Err(err) = api.create_eventsub_subscription(
                                     &tok,
                                     SUB_CHAT_MESSAGE,
                                     "1",
                                     json!({ "broadcaster_user_id": broadcaster_id, "user_id": broadcaster_id }),
                                     &session_id,
-                                ).await;
+                                ).await
+                            {
+                                warn!("Ошибка подписки EventSub на чат: {err}");
                             }
                         }
-                        let _ = ui_tx.send(BotUiUpdate::Status(format!(
-                            "Подключено к Twitch (@{broadcaster_login})"
-                        )));
+                        let status = match reward_warning {
+                            Some(ref w) => format!("Подключено (@{broadcaster_login}) · ⚠ {w}"),
+                            None => format!("Подключено к Twitch (@{broadcaster_login})"),
+                        };
+                        let _ = ui_tx.send(BotUiUpdate::Status(status));
                     }
                     TwitchEvent::Redemption(red) => {
                         if let Some(ref expected_rid) = reward_id && &red.reward_id != expected_rid {
@@ -753,7 +851,7 @@ pub async fn run_twitch_bot(
 
     // Auto-pause Twitch Channel Points reward on bot stop so viewers never spend points into a stopped bot
     if config.twitch.auto_pause_reward
-        && reward_manageable
+        && reward_manageable.load(Ordering::Relaxed)
         && let Some(ref rid) = reward_id
         && let Ok(tok) = auth.lock().await.ensure_access_token().await
     {
@@ -854,7 +952,9 @@ async fn handle_song_request(
                 return;
             }
             if let Ok(tok) = ctx.auth.lock().await.ensure_access_token().await {
-                if ctx.reward_manageable && ctx.config.twitch.auto_refund_on_error && !red_id.is_empty()
+                if ctx.reward_manageable.load(Ordering::Relaxed)
+                    && ctx.config.twitch.auto_refund_on_error
+                    && !red_id.is_empty()
                 {
                     let _ = ctx
                         .api
@@ -862,7 +962,7 @@ async fn handle_song_request(
                         .await;
                 }
                 if ctx.config.twitch.announce_in_chat {
-                    let prefix = if ctx.reward_manageable
+                    let prefix = if ctx.reward_manageable.load(Ordering::Relaxed)
                         && !red_id.is_empty()
                         && ctx.config.twitch.auto_refund_on_error
                     {
