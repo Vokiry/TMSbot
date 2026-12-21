@@ -96,25 +96,22 @@ pub async fn run_twitch_bot(
         token_path,
     )));
 
-    let (access_token, broadcaster_id, broadcaster_login) = {
+    let (broadcaster_id, broadcaster_login) = {
         let mut a = auth.lock().await;
-        let token = match a
+        if let Err(err) = a
             .validate_session(config.twitch.enable_channel_points)
             .await
         {
-            Ok(t) => t,
-            Err(err) => {
-                let _ = ui_tx.send(BotUiUpdate::Status(format!("Ошибка авторизации: {err}")));
-                let _ = ui_tx.send(BotUiUpdate::RewardInfo {
-                    reward_id: None,
-                    status_note: err,
-                });
-                let _ = ui_tx.send(BotUiUpdate::Running(false));
-                return;
-            }
-        };
+            let _ = ui_tx.send(BotUiUpdate::Status(format!("Ошибка авторизации: {err}")));
+            let _ = ui_tx.send(BotUiUpdate::RewardInfo {
+                reward_id: None,
+                status_note: err,
+            });
+            let _ = ui_tx.send(BotUiUpdate::Running(false));
+            return;
+        }
         let stored = a.stored().cloned().unwrap();
-        (token, stored.user_id, stored.login)
+        (stored.user_id, stored.login)
     };
 
     // 2. Check mpv / yt-dlp availability
@@ -175,7 +172,7 @@ pub async fn run_twitch_bot(
     if config.twitch.enable_channel_points {
         match api
             .ensure_reward(
-                &access_token,
+                &auth,
                 &broadcaster_id,
                 &config.twitch.managed_reward_id,
                 &config.twitch.reward_title,
@@ -259,7 +256,7 @@ pub async fn run_twitch_bot(
     // Recover pending UNFULFILLED redemptions created right before bot start
     if reward_manageable.load(Ordering::Relaxed) && let Some(ref rid) = reward_id {
         let pending = api
-            .get_unfulfilled_redemptions(&access_token, &broadcaster_id, rid)
+            .get_unfulfilled_redemptions(&auth, &broadcaster_id, rid)
             .await;
         for red in pending {
             if !queue.lock().unwrap().has_redemption(&red.id) {
@@ -358,9 +355,9 @@ pub async fn run_twitch_bot(
                     }),
                 );
 
-                if announce && let Ok(tok) = auth.lock().await.ensure_access_token().await {
+                if announce {
                     api.send_chat_message(
-                        &tok,
+                        &auth,
                         &broadcaster_id,
                         &broadcaster_id,
                         &format!(
@@ -437,11 +434,10 @@ pub async fn run_twitch_bot(
                     Ok(PlayOutcome::Finished | PlayOutcome::Skipped) => {
                         if reward_manageable.load(Ordering::Relaxed)
                             && !track.redemption_id.is_empty()
-                            && let Ok(tok) = auth.lock().await.ensure_access_token().await
                         {
                             let _ = api
                                 .update_redemption(
-                                    &tok,
+                                    &auth,
                                     &broadcaster_id,
                                     &track.reward_id,
                                     &track.redemption_id,
@@ -455,11 +451,10 @@ pub async fn run_twitch_bot(
                         if reward_manageable.load(Ordering::Relaxed)
                             && auto_refund
                             && !track.redemption_id.is_empty()
-                            && let Ok(tok) = auth.lock().await.ensure_access_token().await
                         {
                             let _ = api
                                 .update_redemption(
-                                    &tok,
+                                    &auth,
                                     &broadcaster_id,
                                     &track.reward_id,
                                     &track.redemption_id,
@@ -467,9 +462,9 @@ pub async fn run_twitch_bot(
                                 )
                                 .await;
                         }
-                        if announce && let Ok(tok) = auth.lock().await.ensure_access_token().await {
+                        if announce {
                             api.send_chat_message(
-                                &tok,
+                                &auth,
                                 &broadcaster_id,
                                 &broadcaster_id,
                                 &format!(
@@ -491,12 +486,17 @@ pub async fn run_twitch_bot(
         wake_player.notify_one();
     }
 
-    // 6. Start EventSub WebSocket loop
+    // 6. Start EventSub WebSocket loop + hourly /oauth2/validate timer (per Twitch OAuth spec)
     let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
     let (es_stop_tx, es_stop_rx) = oneshot::channel();
     tokio::spawn(run_eventsub_loop(ev_tx, es_stop_rx));
 
     let mut current_session_id: Option<String> = None;
+    let mut redemptions_subscribed = false;
+
+    let mut hourly_validate = tokio::time::interval(Duration::from_secs(3600));
+    hourly_validate.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    hourly_validate.tick().await; // skip immediate t=0 tick (already validated on startup)
 
     let initial_status = match reward_warning {
         Some(ref w) => format!("Активен (@{broadcaster_login}) · ⚠ {w}"),
@@ -509,6 +509,22 @@ pub async fn run_twitch_bot(
             _ = &mut stop_rx => {
                 info!("Остановка Twitch-бота по запросу пользователя.");
                 break;
+            }
+            _ = hourly_validate.tick() => {
+                let res = auth
+                    .lock()
+                    .await
+                    .validate_session(config.twitch.enable_channel_points)
+                    .await;
+                match res {
+                    Ok(_) => info!("Ежечасная проверка токена Twitch (/oauth2/validate) пройдена."),
+                    Err(err) => {
+                        warn!("Ежечасная проверка токена Twitch не удалась: {err}");
+                        let _ = ui_tx.send(BotUiUpdate::Status(format!(
+                            "⚠ Сессия Twitch требует повторного входа: {err}"
+                        )));
+                    }
+                }
             }
             Some(cmd) = control_rx.recv() => {
                 match cmd {
@@ -544,11 +560,9 @@ pub async fn run_twitch_bot(
                                 let auth_c = Arc::clone(&auth);
                                 let bid = broadcaster_id.clone();
                                 tokio::spawn(async move {
-                                    if let Ok(tok) = auth_c.lock().await.ensure_access_token().await {
-                                        let _ = api_c
-                                            .update_redemption(&tok, &bid, &track.reward_id, &track.redemption_id, "CANCELED")
-                                            .await;
-                                    }
+                                    let _ = api_c
+                                        .update_redemption(&auth_c, &bid, &track.reward_id, &track.redemption_id, "CANCELED")
+                                        .await;
                                 });
                             }
                             let np = overlay_state.lock().unwrap().now_playing.clone();
@@ -567,13 +581,11 @@ pub async fn run_twitch_bot(
                             let auth_c = Arc::clone(&auth);
                             let bid = broadcaster_id.clone();
                             tokio::spawn(async move {
-                                if let Ok(tok) = auth_c.lock().await.ensure_access_token().await {
-                                    for t in drained {
-                                        if !t.redemption_id.is_empty() {
-                                            let _ = api_c
-                                                .update_redemption(&tok, &bid, &t.reward_id, &t.redemption_id, "CANCELED")
-                                                .await;
-                                        }
+                                for t in drained {
+                                    if !t.redemption_id.is_empty() {
+                                        let _ = api_c
+                                            .update_redemption(&auth_c, &bid, &t.reward_id, &t.redemption_id, "CANCELED")
+                                            .await;
                                     }
                                 }
                             });
@@ -614,21 +626,13 @@ pub async fn run_twitch_bot(
                         }
                     }
                     ControlCommand::SyncReward { title, cost } => {
-                        let Ok(tok) = auth.lock().await.ensure_access_token().await else {
-                            let _ = ui_tx.send(BotUiUpdate::RewardInfo {
-                                reward_id: None,
-                                status_note: "Нет активного токена Twitch — войдите заново.".into(),
-                            });
-                            continue;
-                        };
-
                         let mut updated_existing = false;
                         if reward_manageable.load(Ordering::Relaxed)
                             && let Some(ref rid) = reward_id
                         {
                             match api
                                 .update_reward(
-                                    &tok,
+                                    &auth,
                                     &broadcaster_id,
                                     rid,
                                     Some(&title),
@@ -661,7 +665,7 @@ pub async fn run_twitch_bot(
                         if !updated_existing {
                             match api
                                 .ensure_reward(
-                                    &tok,
+                                    &auth,
                                     &broadcaster_id,
                                     "",
                                     &title,
@@ -674,29 +678,35 @@ pub async fn run_twitch_bot(
                                 Ok(res) => {
                                     let new_id = res.reward_id.clone();
                                     reward_manageable.store(res.manageable, Ordering::Relaxed);
-                                    reward_id = Some(new_id.clone());
-                                    if let Some(ref sid) = current_session_id {
-                                        let _ = api
+                                    reward_id = Some(new_id);
+                                    if !redemptions_subscribed
+                                        && let Some(ref sid) = current_session_id
+                                    {
+                                        match api
                                             .create_eventsub_subscription(
-                                                &tok,
+                                                &auth,
                                                 SUB_REDEMPTION,
                                                 "1",
-                                                json!({
-                                                    "broadcaster_user_id": broadcaster_id,
-                                                    "reward_id": new_id,
-                                                }),
+                                                json!({ "broadcaster_user_id": broadcaster_id }),
                                                 sid,
                                             )
-                                            .await;
+                                            .await
+                                        {
+                                            Ok(()) => redemptions_subscribed = true,
+                                            Err(err) => {
+                                                warn!("Ошибка подписки EventSub на баллы: {err}");
+                                                reward_warning = Some(err.clone());
+                                            }
+                                        }
                                     }
                                     let note = res.note.unwrap_or_else(|| {
                                         format!("Награда «{title}» ({cost} баллов) создана и активна")
                                     });
-                                    reward_warning = if res.manageable {
-                                        None
-                                    } else {
-                                        Some("награда в режиме чтения (см. вкладку 02)".to_string())
-                                    };
+                                    if reward_warning.is_none() && !res.manageable {
+                                        reward_warning = Some("награда в режиме чтения (см. вкладку 02)".to_string());
+                                    } else if res.manageable && redemptions_subscribed {
+                                        reward_warning = None;
+                                    }
                                     let _ = ui_tx.send(BotUiUpdate::RewardInfo {
                                         reward_id: res.manageable.then_some(res.reward_id),
                                         status_note: note,
@@ -723,26 +733,40 @@ pub async fn run_twitch_bot(
                 match ev {
                     TwitchEvent::SessionWelcome { session_id, is_reconnect } => {
                         current_session_id = Some(session_id.clone());
-                        if !is_reconnect && let Ok(tok) = auth.lock().await.ensure_access_token().await {
-                            if let Some(ref rid) = reward_id
-                                && let Err(err) = api.create_eventsub_subscription(
-                                    &tok,
-                                    SUB_REDEMPTION,
-                                    "1",
-                                    json!({ "broadcaster_user_id": broadcaster_id, "reward_id": rid }),
-                                    &session_id,
-                                ).await
-                            {
-                                warn!("Ошибка подписки EventSub на награду {rid}: {err}");
+                        if !is_reconnect {
+                            redemptions_subscribed = false;
+                            if config.twitch.enable_channel_points {
+                                // Subscribe at channel level so changing/recreating rewards in UI
+                                // never drops or requires re-registering the EventSub subscription.
+                                match api
+                                    .create_eventsub_subscription(
+                                        &auth,
+                                        SUB_REDEMPTION,
+                                        "1",
+                                        json!({ "broadcaster_user_id": broadcaster_id }),
+                                        &session_id,
+                                    )
+                                    .await
+                                {
+                                    Ok(()) => redemptions_subscribed = true,
+                                    Err(err) => {
+                                        warn!("Ошибка подписки EventSub на баллы канала: {err}");
+                                        if reward_warning.is_none() {
+                                            reward_warning = Some(format!("EventSub баллов: {err}"));
+                                        }
+                                    }
+                                }
                             }
                             if config.twitch.enable_chat_commands
-                                && let Err(err) = api.create_eventsub_subscription(
-                                    &tok,
-                                    SUB_CHAT_MESSAGE,
-                                    "1",
-                                    json!({ "broadcaster_user_id": broadcaster_id, "user_id": broadcaster_id }),
-                                    &session_id,
-                                ).await
+                                && let Err(err) = api
+                                    .create_eventsub_subscription(
+                                        &auth,
+                                        SUB_CHAT_MESSAGE,
+                                        "1",
+                                        json!({ "broadcaster_user_id": broadcaster_id, "user_id": broadcaster_id }),
+                                        &session_id,
+                                    )
+                                    .await
                             {
                                 warn!("Ошибка подписки EventSub на чат: {err}");
                             }
@@ -806,9 +830,7 @@ pub async fn run_twitch_bot(
                                 let auth_c = Arc::clone(&auth);
                                 let bid = broadcaster_id.clone();
                                 tokio::spawn(async move {
-                                    if let Ok(tok) = auth_c.lock().await.ensure_access_token().await {
-                                        api_c.send_chat_message(&tok, &bid, &bid, &reply).await;
-                                    }
+                                    api_c.send_chat_message(&auth_c, &bid, &bid, &reply).await;
                                 });
                             }
                             ChatCommand::Queue => {
@@ -830,9 +852,7 @@ pub async fn run_twitch_bot(
                                 let auth_c = Arc::clone(&auth);
                                 let bid = broadcaster_id.clone();
                                 tokio::spawn(async move {
-                                    if let Ok(tok) = auth_c.lock().await.ensure_access_token().await {
-                                        api_c.send_chat_message(&tok, &bid, &bid, &reply).await;
-                                    }
+                                    api_c.send_chat_message(&auth_c, &bid, &bid, &reply).await;
                                 });
                             }
                             ChatCommand::Skip => {}
@@ -840,6 +860,19 @@ pub async fn run_twitch_bot(
                     }
                     TwitchEvent::Revoked { sub_type, status } => {
                         warn!("EventSub подписка отозвана: {sub_type} ({status})");
+                        if sub_type == SUB_REDEMPTION {
+                            redemptions_subscribed = false;
+                        }
+                        let msg = format!(
+                            "⚠ Подписка Twitch отозвана ({sub_type}: {status}) — выйдите и войдите заново"
+                        );
+                        let _ = ui_tx.send(BotUiUpdate::Status(msg.clone()));
+                        if sub_type == SUB_REDEMPTION {
+                            let _ = ui_tx.send(BotUiUpdate::RewardInfo {
+                                reward_id: None,
+                                status_note: msg,
+                            });
+                        }
                     }
                     TwitchEvent::Disconnected { reason } => {
                         let _ = ui_tx.send(BotUiUpdate::Status(format!("Twitch: {reason}")));
@@ -853,11 +886,10 @@ pub async fn run_twitch_bot(
     if config.twitch.auto_pause_reward
         && reward_manageable.load(Ordering::Relaxed)
         && let Some(ref rid) = reward_id
-        && let Ok(tok) = auth.lock().await.ensure_access_token().await
     {
         info!("Ставлю награду Twitch {rid} на паузу (бот остановлен).");
         let _ = api
-            .set_reward_paused(&tok, &broadcaster_id, rid, true)
+            .set_reward_paused(&auth, &broadcaster_id, rid, true)
             .await;
     }
 
@@ -951,34 +983,32 @@ async fn handle_song_request(
                     .send(BotUiUpdate::Status(format!("Не удалось добавить: {reason}")));
                 return;
             }
-            if let Ok(tok) = ctx.auth.lock().await.ensure_access_token().await {
-                if ctx.reward_manageable.load(Ordering::Relaxed)
-                    && ctx.config.twitch.auto_refund_on_error
+            if ctx.reward_manageable.load(Ordering::Relaxed)
+                && ctx.config.twitch.auto_refund_on_error
+                && !red_id.is_empty()
+            {
+                let _ = ctx
+                    .api
+                    .update_redemption(&ctx.auth, &ctx.broadcaster_id, &rew_id, &red_id, "CANCELED")
+                    .await;
+            }
+            if ctx.config.twitch.announce_in_chat {
+                let prefix = if ctx.reward_manageable.load(Ordering::Relaxed)
                     && !red_id.is_empty()
+                    && ctx.config.twitch.auto_refund_on_error
                 {
-                    let _ = ctx
-                        .api
-                        .update_redemption(&tok, &ctx.broadcaster_id, &rew_id, &red_id, "CANCELED")
-                        .await;
-                }
-                if ctx.config.twitch.announce_in_chat {
-                    let prefix = if ctx.reward_manageable.load(Ordering::Relaxed)
-                        && !red_id.is_empty()
-                        && ctx.config.twitch.auto_refund_on_error
-                    {
-                        "↩ Баллы возвращены: "
-                    } else {
-                        "✗ "
-                    };
-                    ctx.api
-                        .send_chat_message(
-                            &tok,
-                            &ctx.broadcaster_id,
-                            &ctx.broadcaster_id,
-                            &format!("@{uname}, {prefix}{reason}"),
-                        )
-                        .await;
-                }
+                    "↩ Баллы возвращены: "
+                } else {
+                    "✗ "
+                };
+                ctx.api
+                    .send_chat_message(
+                        &ctx.auth,
+                        &ctx.broadcaster_id,
+                        &ctx.broadcaster_id,
+                        &format!("@{uname}, {prefix}{reason}"),
+                    )
+                    .await;
             }
         }
     };
@@ -1062,13 +1092,10 @@ async fn handle_song_request(
     sync_ui_and_overlay(&ctx.queue, &ctx.overlay_state, &ctx.ui_tx, np);
     ctx.wake_player.notify_one();
 
-    if !is_manual_streamer
-        && ctx.config.twitch.announce_in_chat
-        && let Ok(tok) = ctx.auth.lock().await.ensure_access_token().await
-    {
+    if !is_manual_streamer && ctx.config.twitch.announce_in_chat {
         ctx.api
             .send_chat_message(
-                &tok,
+                &ctx.auth,
                 &ctx.broadcaster_id,
                 &ctx.broadcaster_id,
                 &format!(

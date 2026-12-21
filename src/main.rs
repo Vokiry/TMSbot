@@ -245,9 +245,15 @@ fn main() -> Result<(), slint::PlatformError> {
             token_path.clone(),
         );
         if let Some(stored) = auth.stored() {
-            ui.set_twitch_logged_in(true);
-            ui.set_twitch_account_text(format!("@{}", stored.login).into());
-            ui.set_bot_status_text("Авторизован — нажмите «Запустить плеер»".into());
+            if auth.has_matching_client() {
+                ui.set_twitch_logged_in(true);
+                ui.set_twitch_account_text(format!("@{}", stored.login).into());
+                ui.set_bot_status_text("Авторизован — нажмите «Запустить плеер»".into());
+            } else {
+                ui.set_bot_status_text(
+                    "Client ID изменился — нажмите «Войти через Twitch» заново".into(),
+                );
+            }
         }
     }
 
@@ -937,28 +943,48 @@ fn main() -> Result<(), slint::PlatformError> {
         });
     }
 
-    // Twitch logout
+    // Twitch logout: wait cleanly for bot shutdown (so reward auto-pauses and no token write races),
+    // then revoke token on Twitch (`POST /oauth2/revoke`) and remove local `tokens.json`.
     {
+        let rt = Arc::clone(&rt);
         let shared = Arc::clone(&shared);
         let token_path = token_path.clone();
         let ui_weak = ui.as_weak();
         ui.on_twitch_logout(move || {
-            let mut st = shared.lock().unwrap();
-            if let Some(tx) = st.bot_stop_tx.take() {
-                let _ = tx.send(());
-            }
-            st.bot_cmd_tx = None;
-            let mut auth = TwitchAuth::new(
-                st.config.twitch.client_id.clone(),
-                st.config.twitch.client_secret.clone(),
-                token_path.clone(),
-            );
-            auth.clear();
+            let (bot_handle, client_id, client_secret) = {
+                let mut st = shared.lock().unwrap();
+                if let Some(tx) = st.bot_stop_tx.take() {
+                    let _ = tx.send(());
+                }
+                st.bot_cmd_tx = None;
+                (
+                    st.bot_task.take(),
+                    st.config.twitch.client_id.clone(),
+                    st.config.twitch.client_secret.clone(),
+                )
+            };
+
             if let Some(ui) = ui_weak.upgrade() {
-                ui.set_twitch_logged_in(false);
-                ui.set_twitch_account_text("Не авторизован".into());
-                ui.set_bot_status_text("Вы вышли из аккаунта Twitch".into());
+                ui.set_bot_status_text("Отзываю токен Twitch и выхожу...".into());
             }
+
+            let token_path = token_path.clone();
+            let ui_weak = ui_weak.clone();
+            rt.spawn(async move {
+                if let Some(handle) = bot_handle {
+                    let _ = tokio::time::timeout(Duration::from_secs(3), handle).await;
+                }
+                let mut auth = TwitchAuth::new(client_id, client_secret, token_path);
+                auth.revoke_and_clear().await;
+
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(ui) = ui_weak.upgrade() {
+                        ui.set_twitch_logged_in(false);
+                        ui.set_twitch_account_text("Не авторизован".into());
+                        ui.set_bot_status_text("Токен отозван — вы вышли из аккаунта Twitch".into());
+                    }
+                });
+            });
         });
     }
 

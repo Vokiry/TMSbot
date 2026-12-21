@@ -1,18 +1,26 @@
 //! Twitch EventSub WebSocket client.
 //!
-//! Properly parses `msg["payload"]["subscription"]` and `msg["payload"]["event"]` per Twitch's
-//! EventSub WS specification, handles `session_reconnect`, and never sends forbidden text frames.
+//! Spec-compliant implementation:
+//! - Uses `keepalive_timeout_seconds=30` and enforces a live keepalive deadline (+15s grace) so
+//!   silently half-open TCP connections always recover automatically
+//! - Keeps the WebSocket sink alive to answer `Ping` frames with `Pong` and close cleanly
+//! - Performs zero-downtime `session_reconnect`: connects to `reconnect_url` and waits for
+//!   `session_welcome` BEFORE closing the old socket (falls back to fresh subscribe on error)
+//! - Properly parses `msg["payload"]["subscription"]` and `msg["payload"]["event"]`
 
-use futures_util::StreamExt;
+use futures_util::{SinkExt, StreamExt};
 use serde_json::Value;
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
 use tokio_tungstenite::{connect_async, tungstenite::Message};
 use tracing::{debug, info, warn};
 
-pub const EVENTSUB_WS_URL: &str = "wss://eventsub.wss.twitch.tv/ws";
+pub const EVENTSUB_WS_URL: &str = "wss://eventsub.wss.twitch.tv/ws?keepalive_timeout_seconds=30";
 pub const SUB_REDEMPTION: &str = "channel.channel_points_custom_reward_redemption.add";
 pub const SUB_CHAT_MESSAGE: &str = "channel.chat.message";
+
+const WELCOME_TIMEOUT: Duration = Duration::from_secs(15);
+const KEEPALIVE_GRACE_SECS: u64 = 15;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RedemptionEvent {
@@ -35,16 +43,27 @@ pub struct ChatMessageEvent {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TwitchEvent {
-    SessionWelcome { session_id: String, is_reconnect: bool },
+    SessionWelcome {
+        session_id: String,
+        is_reconnect: bool,
+    },
     Redemption(RedemptionEvent),
     ChatMessage(ChatMessageEvent),
-    Revoked { sub_type: String, status: String },
-    Disconnected { reason: String },
+    Revoked {
+        sub_type: String,
+        status: String,
+    },
+    Disconnected {
+        reason: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ParsedFrame {
-    Welcome(String),
+    Welcome {
+        session_id: String,
+        keepalive_secs: u64,
+    },
     Reconnect(String),
     Keepalive,
     Event(TwitchEvent),
@@ -60,7 +79,15 @@ fn parse_eventsub_frame(raw: &str) -> Option<ParsedFrame> {
     match mtype {
         "session_welcome" => {
             let sid = payload.pointer("/session/id").and_then(Value::as_str)?;
-            Some(ParsedFrame::Welcome(sid.to_string()))
+            let keepalive = payload
+                .pointer("/session/keepalive_timeout_seconds")
+                .and_then(Value::as_u64)
+                .unwrap_or(30)
+                .max(10);
+            Some(ParsedFrame::Welcome {
+                session_id: sid.to_string(),
+                keepalive_secs: keepalive,
+            })
         }
         "session_keepalive" => Some(ParsedFrame::Keepalive),
         "session_reconnect" => {
@@ -144,36 +171,58 @@ fn str_field(v: &Value, key: &str) -> String {
         .to_string()
 }
 
-/// Run the EventSub WebSocket client loop with automatic reconnects until `stop_rx` fires.
+async fn wait_for_welcome<S>(ws: &mut S) -> Result<(String, u64), String>
+where
+    S: StreamExt<Item = Result<Message, tokio_tungstenite::tungstenite::Error>>
+        + SinkExt<Message, Error = tokio_tungstenite::tungstenite::Error>
+        + Unpin,
+{
+    while let Some(msg_res) = ws.next().await {
+        let msg = msg_res.map_err(|e| format!("Ошибка чтения WS до welcome: {e}"))?;
+        match msg {
+            Message::Text(txt) => {
+                if let Some(ParsedFrame::Welcome {
+                    session_id,
+                    keepalive_secs,
+                }) = parse_eventsub_frame(&txt)
+                {
+                    return Ok((session_id, keepalive_secs));
+                }
+            }
+            Message::Ping(p) => {
+                let _ = ws.send(Message::Pong(p)).await;
+            }
+            Message::Close(_) => {
+                return Err("Сервер закрыл соединение до session_welcome".to_string());
+            }
+            _ => {}
+        }
+    }
+    Err("Соединение оборвалось до получения session_welcome".to_string())
+}
+
+/// Run the EventSub WebSocket client loop with keepalive monitoring, Ping/Pong replies,
+/// zero-downtime `session_reconnect` migration, and automatic backoff until `stop_rx` fires.
 pub async fn run_eventsub_loop(
     tx: mpsc::UnboundedSender<TwitchEvent>,
     mut stop_rx: oneshot::Receiver<()>,
 ) {
-    let mut reconnect_url: Option<String> = None;
     let mut backoff_sec = 2u64;
 
     loop {
-        let (url, is_reconnect) = match reconnect_url.take() {
-            Some(u) => (u, true),
-            None => (EVENTSUB_WS_URL.to_string(), false),
-        };
-
-        info!("Подключение к Twitch EventSub: {url}");
-        let ws = match tokio::select! {
+        info!("Подключение к Twitch EventSub: {EVENTSUB_WS_URL}");
+        let mut ws = match tokio::select! {
             _ = &mut stop_rx => {
                 let _ = tx.send(TwitchEvent::Disconnected { reason: "Остановлено".into() });
                 return;
             }
-            res = connect_async(&url) => res,
+            res = connect_async(EVENTSUB_WS_URL) => res,
         } {
-            Ok((stream, _)) => {
-                backoff_sec = 2;
-                stream
-            }
+            Ok((stream, _)) => stream,
             Err(err) => {
                 warn!("EventSub ошибка подключения: {err}, повтор через {backoff_sec}с");
                 let _ = tx.send(TwitchEvent::Disconnected {
-                    reason: format!("Переподключение ({err})..."),
+                    reason: format!("Переподключение ({backoff_sec}с)..."),
                 });
                 tokio::select! {
                     _ = &mut stop_rx => return,
@@ -184,59 +233,175 @@ pub async fn run_eventsub_loop(
             }
         };
 
-        let (_sink, mut stream) = ws.split();
+        // 1. Wait for `session_welcome` within 15 seconds
+        let welcome_res = tokio::select! {
+            _ = &mut stop_rx => {
+                let _ = ws.close(None).await;
+                let _ = tx.send(TwitchEvent::Disconnected { reason: "Остановлено".into() });
+                return;
+            }
+            res = tokio::time::timeout(WELCOME_TIMEOUT, wait_for_welcome(&mut ws)) => res,
+        };
 
+        let (session_id, mut keepalive_secs) = match welcome_res {
+            Ok(Ok(pair)) => {
+                backoff_sec = 2;
+                pair
+            }
+            Ok(Err(err)) => {
+                warn!("EventSub не получил welcome: {err}");
+                let _ = ws.close(None).await;
+                tokio::select! {
+                    _ = &mut stop_rx => return,
+                    _ = tokio::time::sleep(Duration::from_secs(backoff_sec)) => {}
+                }
+                backoff_sec = (backoff_sec * 2).min(30);
+                continue;
+            }
+            Err(_) => {
+                warn!("EventSub таймаут ожидания session_welcome (15с)");
+                let _ = ws.close(None).await;
+                tokio::select! {
+                    _ = &mut stop_rx => return,
+                    _ = tokio::time::sleep(Duration::from_secs(backoff_sec)) => {}
+                }
+                backoff_sec = (backoff_sec * 2).min(30);
+                continue;
+            }
+        };
+
+        info!("EventSub session_welcome: {session_id} (keepalive={keepalive_secs}с)");
+        let _ = tx.send(TwitchEvent::SessionWelcome {
+            session_id,
+            is_reconnect: false,
+        });
+
+        let mut deadline =
+            tokio::time::Instant::now() + Duration::from_secs(keepalive_secs + KEEPALIVE_GRACE_SECS);
+
+        // 2. Active frame loop with keepalive deadline + seamless reconnect migration
         loop {
             let next_msg = tokio::select! {
                 _ = &mut stop_rx => {
+                    let _ = ws.close(None).await;
                     let _ = tx.send(TwitchEvent::Disconnected { reason: "Остановлено".into() });
                     return;
                 }
-                item = stream.next() => item,
+                _ = tokio::time::sleep_until(deadline) => {
+                    warn!("EventSub таймаут keepalive ({}с без пакетов) — переподключаюсь", keepalive_secs + KEEPALIVE_GRACE_SECS);
+                    let _ = ws.close(None).await;
+                    let _ = tx.send(TwitchEvent::Disconnected {
+                        reason: "Потеря связи с Twitch (keepalive timeout), переподключаюсь...".into(),
+                    });
+                    break;
+                }
+                item = ws.next() => item,
             };
 
             let Some(msg_res) = next_msg else {
                 warn!("EventSub поток закрыт, переподключаюсь...");
+                let _ = tx.send(TwitchEvent::Disconnected {
+                    reason: "Соединение Twitch закрыто, переподключаюсь...".into(),
+                });
                 break;
             };
 
             match msg_res {
-                Ok(Message::Text(txt)) => match parse_eventsub_frame(&txt) {
-                    Some(ParsedFrame::Welcome(session_id)) => {
-                        info!("EventSub session_welcome: {session_id}");
-                        let _ = tx.send(TwitchEvent::SessionWelcome {
-                            session_id,
-                            is_reconnect,
-                        });
+                Ok(Message::Text(txt)) => {
+                    deadline = tokio::time::Instant::now()
+                        + Duration::from_secs(keepalive_secs + KEEPALIVE_GRACE_SECS);
+                    match parse_eventsub_frame(&txt) {
+                        Some(ParsedFrame::Welcome {
+                            session_id: sid,
+                            keepalive_secs: k,
+                        }) => {
+                            keepalive_secs = k;
+                            info!("EventSub повторный welcome: {sid}");
+                        }
+                        Some(ParsedFrame::Reconnect(new_url)) => {
+                            // Zero-downtime migration per Twitch spec: connect & welcome on the new
+                            // URL BEFORE closing the old socket so zero events are lost in transit.
+                            info!("EventSub запросил бесшовную миграцию: {new_url}");
+                            match tokio::time::timeout(WELCOME_TIMEOUT, async {
+                                let (mut new_ws, _) = connect_async(&new_url)
+                                    .await
+                                    .map_err(|e| format!("connect: {e}"))?;
+                                let (new_sid, new_k) = wait_for_welcome(&mut new_ws).await?;
+                                Ok::<_, String>((new_ws, new_sid, new_k))
+                            })
+                            .await
+                            {
+                                Ok(Ok((new_ws, new_sid, new_k))) => {
+                                    info!(
+                                        "EventSub миграция успешна: {new_sid} (keepalive={new_k}с)"
+                                    );
+                                    let _ = ws.close(None).await;
+                                    ws = new_ws;
+                                    keepalive_secs = new_k;
+                                    deadline = tokio::time::Instant::now()
+                                        + Duration::from_secs(keepalive_secs + KEEPALIVE_GRACE_SECS);
+                                    let _ = tx.send(TwitchEvent::SessionWelcome {
+                                        session_id: new_sid,
+                                        is_reconnect: true,
+                                    });
+                                }
+                                Ok(Err(err)) => {
+                                    warn!(
+                                        "Бесшовная миграция EventSub не удалась ({err}) — переподключаюсь с нуля"
+                                    );
+                                    let _ = ws.close(None).await;
+                                    break;
+                                }
+                                Err(_) => {
+                                    warn!(
+                                        "Таймаут бесшовной миграции EventSub — переподключаюсь с нуля"
+                                    );
+                                    let _ = ws.close(None).await;
+                                    break;
+                                }
+                            }
+                        }
+                        Some(ParsedFrame::Event(ev)) => {
+                            let _ = tx.send(ev);
+                        }
+                        Some(ParsedFrame::Keepalive) => debug!("EventSub keepalive"),
+                        Some(ParsedFrame::Close) => {
+                            let _ = ws.close(None).await;
+                            break;
+                        }
+                        Some(ParsedFrame::Ignore) | None => {}
                     }
-                    Some(ParsedFrame::Reconnect(new_url)) => {
-                        info!("EventSub запросил миграцию: {new_url}");
-                        reconnect_url = Some(new_url);
+                }
+                Ok(Message::Ping(payload)) => {
+                    deadline = tokio::time::Instant::now()
+                        + Duration::from_secs(keepalive_secs + KEEPALIVE_GRACE_SECS);
+                    if let Err(err) = ws.send(Message::Pong(payload)).await {
+                        warn!("Не удалось отправить WS Pong в EventSub: {err}");
                         break;
                     }
-                    Some(ParsedFrame::Event(ev)) => {
-                        let _ = tx.send(ev);
-                    }
-                    Some(ParsedFrame::Keepalive) => debug!("EventSub keepalive"),
-                    Some(ParsedFrame::Close) => break,
-                    Some(ParsedFrame::Ignore) | None => {}
-                },
-                Ok(Message::Close(_)) => break,
+                }
+                Ok(Message::Close(_)) => {
+                    let _ = tx.send(TwitchEvent::Disconnected {
+                        reason: "Сервер Twitch закрыл EventSub, переподключаюсь...".into(),
+                    });
+                    break;
+                }
                 Err(err) => {
                     warn!("EventSub WS ошибка: {err}");
+                    let _ = tx.send(TwitchEvent::Disconnected {
+                        reason: format!("Ошибка Twitch WS, переподключаюсь ({backoff_sec}с)..."),
+                    });
                     break;
                 }
                 _ => {}
             }
         }
 
-        if reconnect_url.is_none() {
-            tokio::select! {
-                _ = &mut stop_rx => return,
-                _ = tokio::time::sleep(Duration::from_secs(backoff_sec)) => {}
-            }
-            backoff_sec = (backoff_sec * 2).min(30);
+        tokio::select! {
+            _ = &mut stop_rx => return,
+            _ = tokio::time::sleep(Duration::from_secs(backoff_sec)) => {}
         }
+        backoff_sec = (backoff_sec * 2).min(30);
     }
 }
 
@@ -308,10 +473,23 @@ mod tests {
 
     #[test]
     fn parses_welcome_reconnect_and_revocation() {
-        let welcome = r#"{"metadata":{"message_type":"session_welcome"},"payload":{"session":{"id":"sess_1"}}}"#;
+        let welcome = r#"{"metadata":{"message_type":"session_welcome"},"payload":{"session":{"id":"sess_1","keepalive_timeout_seconds":30}}}"#;
         assert_eq!(
             parse_eventsub_frame(welcome),
-            Some(ParsedFrame::Welcome("sess_1".into()))
+            Some(ParsedFrame::Welcome {
+                session_id: "sess_1".into(),
+                keepalive_secs: 30,
+            })
+        );
+
+        let welcome_default =
+            r#"{"metadata":{"message_type":"session_welcome"},"payload":{"session":{"id":"sess_2"}}}"#;
+        assert_eq!(
+            parse_eventsub_frame(welcome_default),
+            Some(ParsedFrame::Welcome {
+                session_id: "sess_2".into(),
+                keepalive_secs: 30,
+            })
         );
 
         let reconnect = r#"{"metadata":{"message_type":"session_reconnect"},"payload":{"session":{"reconnect_url":"wss://new.twitch.tv/ws"}}}"#;

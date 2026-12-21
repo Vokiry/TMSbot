@@ -3,6 +3,12 @@
 //! Zero `client_secret`, zero manual 8-character codes: clicking "Войти через Twitch" opens
 //! the browser, Twitch redirects back to `http://localhost:17455/auth/callback`, and the app
 //! exchanges the code + PKCE verifier for a renewable access + refresh token pair.
+//!
+//! Security & spec compliance:
+//! - Atomic `tokens.json` writes via `.tmp` + `rename` with `0600` permissions on Unix
+//! - Stores actual granted `scopes` and `client_id` from `/oauth2/validate`
+//! - Never sends `client_secret` for the built-in Public Client
+//! - Supports startup + hourly `/oauth2/validate` and `POST /oauth2/revoke` on logout
 
 use base64::Engine;
 use serde::{Deserialize, Serialize};
@@ -19,9 +25,10 @@ pub const DEFAULT_PUBLIC_CLIENT_ID: &str = "dwascffx4ksq9k5eano539zk0zlq6d";
 const AUTHORIZE_URL: &str = "https://id.twitch.tv/oauth2/authorize";
 const TOKEN_URL: &str = "https://id.twitch.tv/oauth2/token";
 const VALIDATE_URL: &str = "https://id.twitch.tv/oauth2/validate";
+const REVOKE_URL: &str = "https://id.twitch.tv/oauth2/revoke";
 
-pub const DEFAULT_SCOPES: &str =
-    "channel:read:redemptions channel:manage:redemptions user:read:chat user:write:chat";
+/// `channel:manage:redemptions` includes full read + create/update/delete + fulfill/refund rights.
+pub const DEFAULT_SCOPES: &str = "channel:manage:redemptions user:read:chat user:write:chat";
 
 /// Resolve the active Client ID: custom override if non-empty, otherwise built-in Public Client ID.
 pub fn effective_client_id(custom: &str) -> String {
@@ -88,11 +95,14 @@ pub fn compute_pkce_s256_challenge(verifier: &str) -> String {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StoredTokens {
+    #[serde(default)]
+    pub client_id: String,
     pub access_token: String,
     pub refresh_token: Option<String>,
     pub expires_at: u64,
     pub user_id: String,
     pub login: String,
+    #[serde(default)]
     pub scopes: String,
 }
 
@@ -103,6 +113,8 @@ pub struct ValidateResponse {
     pub login: String,
     #[serde(default)]
     pub scopes: Option<Vec<String>>,
+    #[serde(default)]
+    pub expires_in: u64,
 }
 
 fn now_unix() -> u64 {
@@ -116,7 +128,6 @@ pub struct TwitchAuth {
     client: reqwest::Client,
     client_id: String,
     client_secret: String,
-    scopes: String,
     token_path: PathBuf,
     tokens: Option<StoredTokens>,
 }
@@ -138,7 +149,6 @@ impl TwitchAuth {
             client,
             client_id: cid,
             client_secret: client_secret.into(),
-            scopes: DEFAULT_SCOPES.to_string(),
             token_path,
             tokens: None,
         };
@@ -146,8 +156,24 @@ impl TwitchAuth {
         this
     }
 
+    /// Never send `client_secret` for the built-in Public Client even if an old config still has one.
+    fn confidential_secret(&self) -> Option<&str> {
+        if self.client_id.eq_ignore_ascii_case(DEFAULT_PUBLIC_CLIENT_ID) {
+            return None;
+        }
+        let s = self.client_secret.trim();
+        (!s.is_empty()).then_some(s)
+    }
+
     pub fn stored(&self) -> Option<&StoredTokens> {
         self.tokens.as_ref()
+    }
+
+    /// True if stored tokens belong to the currently configured `client_id` (or legacy file without one).
+    pub fn has_matching_client(&self) -> bool {
+        self.tokens.as_ref().is_some_and(|t| {
+            t.client_id.is_empty() || t.client_id.eq_ignore_ascii_case(&self.client_id)
+        })
     }
 
     pub fn load(&mut self) -> bool {
@@ -157,10 +183,15 @@ impl TwitchAuth {
         let Ok(parsed) = serde_json::from_str::<StoredTokens>(&raw) else {
             return false;
         };
+        if parsed.access_token.is_empty() || parsed.user_id.is_empty() {
+            return false;
+        }
         self.tokens = Some(parsed);
         true
     }
 
+    /// Atomically persist tokens (`.tmp` + `0600` permissions on Unix + rename) so a crash
+    /// during token refresh never corrupts or loses the single-use `refresh_token`.
     pub fn save(&self) -> std::io::Result<()> {
         let Some(ref tokens) = self.tokens else {
             return Ok(());
@@ -170,7 +201,17 @@ impl TwitchAuth {
         }
         let body = serde_json::to_string_pretty(tokens)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-        fs::write(&self.token_path, body)
+
+        let tmp_path = self.token_path.with_extension("json.tmp");
+        fs::write(&tmp_path, body)?;
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600));
+        }
+
+        fs::rename(&tmp_path, &self.token_path)
     }
 
     pub fn clear(&mut self) {
@@ -178,11 +219,41 @@ impl TwitchAuth {
         let _ = fs::remove_file(&self.token_path);
     }
 
+    /// Revoke the active access token on Twitch (`POST /oauth2/revoke`) and clear local storage.
+    pub async fn revoke_and_clear(&mut self) {
+        if let Some(ref stored) = self.tokens {
+            let cid = if stored.client_id.is_empty() {
+                self.client_id.as_str()
+            } else {
+                stored.client_id.as_str()
+            };
+            match self
+                .client
+                .post(REVOKE_URL)
+                .form(&[("client_id", cid), ("token", stored.access_token.as_str())])
+                .timeout(Duration::from_secs(10))
+                .send()
+                .await
+            {
+                Ok(resp) if resp.status().is_success() => {
+                    info!("Twitch OAuth токен отозван через /oauth2/revoke");
+                }
+                Ok(resp) => {
+                    warn!("Twitch /oauth2/revoke вернул HTTP {}", resp.status().as_u16());
+                }
+                Err(err) => {
+                    warn!("Не удалось отозвать Twitch токен (продолжаю локальный выход): {err}");
+                }
+            }
+        }
+        self.clear();
+    }
+
     pub fn is_expired(&self) -> bool {
         let Some(ref t) = self.tokens else {
             return true;
         };
-        now_unix() + 60 >= t.expires_at
+        now_unix().saturating_add(120) >= t.expires_at
     }
 
     /// Exchange the OAuth authorization `code` + PKCE `code_verifier` for tokens.
@@ -198,8 +269,8 @@ impl TwitchAuth {
             ("grant_type", "authorization_code"),
             ("redirect_uri", session.redirect_uri.as_str()),
         ];
-        if !self.client_secret.trim().is_empty() {
-            form.push(("client_secret", self.client_secret.as_str()));
+        if let Some(secret) = self.confidential_secret() {
+            form.push(("client_secret", secret));
         }
 
         let resp = self
@@ -235,13 +306,25 @@ impl TwitchAuth {
             .unwrap_or(14400);
 
         let info = self.validate_token(&access_token).await?;
+        let granted_scopes = info
+            .scopes
+            .clone()
+            .unwrap_or_default()
+            .join(" ");
+        let actual_expires_in = if info.expires_in > 0 {
+            info.expires_in
+        } else {
+            expires_in
+        };
+
         let stored = StoredTokens {
+            client_id: info.client_id,
             access_token,
             refresh_token,
-            expires_at: now_unix() + expires_in,
+            expires_at: now_unix().saturating_add(actual_expires_in),
             user_id: info.user_id,
             login: info.login,
-            scopes: self.scopes.clone(),
+            scopes: granted_scopes,
         };
         self.tokens = Some(stored.clone());
         let _ = self.save();
@@ -281,8 +364,8 @@ impl TwitchAuth {
             ("grant_type", "refresh_token"),
             ("refresh_token", refresh_token.as_str()),
         ];
-        if !self.client_secret.trim().is_empty() {
-            form.push(("client_secret", self.client_secret.as_str()));
+        if let Some(secret) = self.confidential_secret() {
+            form.push(("client_secret", secret));
         }
 
         let resp = self
@@ -297,7 +380,7 @@ impl TwitchAuth {
             let status = resp.status();
             let text = resp.text().await.unwrap_or_default();
             warn!("Не удалось обновить Twitch токен ({status}): {text}");
-            return Err(format!("Не удалось обновить токен ({status})"));
+            return Err(format!("Не удалось обновить токен ({status}) — войдите заново."));
         }
 
         let body: serde_json::Value = resp
@@ -318,13 +401,30 @@ impl TwitchAuth {
             .get("expires_in")
             .and_then(|v| v.as_u64())
             .unwrap_or(14400);
+        let new_scopes = body
+            .get("scope")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|x| x.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            });
 
         if let Some(ref mut stored) = self.tokens {
+            stored.client_id = self.client_id.clone();
             stored.access_token = access_token.clone();
             stored.refresh_token = new_refresh;
-            stored.expires_at = now_unix() + expires_in;
+            stored.expires_at = now_unix().saturating_add(expires_in);
+            if let Some(sc) = new_scopes
+                && !sc.is_empty()
+            {
+                stored.scopes = sc;
+            }
         }
-        let _ = self.save();
+        if let Err(err) = self.save() {
+            warn!("Не удалось сохранить обновлённый Twitch токен: {err}");
+        }
         info!("Twitch access_token обновлён");
         Ok(access_token)
     }
@@ -340,9 +440,9 @@ impl TwitchAuth {
         Ok(self.tokens.as_ref().unwrap().access_token.clone())
     }
 
-    /// Validate the current token against Twitch `/oauth2/validate` on startup, refreshing if
-    /// expired/revoked and verifying that the token belongs to the active `client_id` and has
-    /// the required Channel Points scopes.
+    /// Validate the current token against Twitch `/oauth2/validate` (called on startup and
+    /// hourly per Twitch OAuth guidelines), refreshing automatically if expired/revoked and
+    /// verifying `client_id` + required Channel Points scope.
     pub async fn validate_session(&mut self, require_redemptions: bool) -> Result<String, String> {
         let mut token = self.ensure_access_token().await?;
         let info = match self.validate_token(&token).await {
@@ -360,17 +460,30 @@ impl TwitchAuth {
             );
         }
 
-        if require_redemptions {
-            let scopes = info.scopes.unwrap_or_default();
-            let has_manage = scopes
+        let granted_scopes = info.scopes.clone().unwrap_or_default();
+        if require_redemptions
+            && !granted_scopes
                 .iter()
-                .any(|s| s == "channel:manage:redemptions");
-            if !has_manage {
-                return Err(
-                    "У токена нет права channel:manage:redemptions — нажмите «Выйти» и войдите через Twitch заново."
-                        .to_string(),
-                );
+                .any(|s| s == "channel:manage:redemptions")
+        {
+            return Err(
+                "У токена нет права channel:manage:redemptions — нажмите «Выйти» и войдите через Twitch заново."
+                    .to_string(),
+            );
+        }
+
+        // Sync validated metadata (real scopes, expiry, client_id) back to disk
+        if let Some(ref mut stored) = self.tokens {
+            stored.client_id = info.client_id;
+            stored.user_id = info.user_id;
+            stored.login = info.login;
+            if !granted_scopes.is_empty() {
+                stored.scopes = granted_scopes.join(" ");
             }
+            if info.expires_in > 0 {
+                stored.expires_at = now_unix().saturating_add(info.expires_in);
+            }
+            let _ = self.save();
         }
 
         Ok(token)
@@ -404,5 +517,52 @@ mod tests {
         assert!(url.contains("redirect_uri=http%3A%2F%2Flocalhost%3A17455%2Fauth%2Fcallback"));
         assert!(url.contains("code_challenge_method=S256"));
         assert!(url.contains("response_type=code"));
+        assert!(url.contains("channel%3Amanage%3Aredemptions"));
+        assert!(!url.contains("channel%3Aread%3Aredemptions"));
+    }
+
+    #[test]
+    fn builtin_public_client_never_sends_client_secret() {
+        let path = std::env::temp_dir().join("tms_test_public_secret.json");
+        let _ = fs::remove_file(&path);
+        let auth = TwitchAuth::new("", "stale-secret-from-old-config", path.clone());
+        assert_eq!(auth.confidential_secret(), None);
+
+        let custom = TwitchAuth::new("custom_cid", "my_secret", path);
+        assert_eq!(custom.confidential_secret(), Some("my_secret"));
+    }
+
+    #[test]
+    fn atomic_save_and_legacy_token_load_roundtrip() {
+        let dir = std::env::temp_dir().join(format!("tms_auth_test_{}", std::process::id()));
+        let path = dir.join("tokens.json");
+        let _ = fs::remove_dir_all(&dir);
+
+        // Legacy file without client_id field must still load cleanly
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            &path,
+            r#"{"access_token":"acc1","refresh_token":"ref1","expires_at":9999999999,"user_id":"42","login":"streamer","scopes":"channel:manage:redemptions"}"#,
+        )
+        .unwrap();
+
+        let mut auth = TwitchAuth::new("", "", path.clone());
+        assert!(auth.stored().is_some());
+        assert!(auth.has_matching_client());
+        assert_eq!(auth.stored().unwrap().login, "streamer");
+
+        // Atomic save writes clean JSON and leaves no .tmp file behind
+        auth.tokens.as_mut().unwrap().client_id = DEFAULT_PUBLIC_CLIENT_ID.to_string();
+        auth.save().unwrap();
+        assert!(!path.with_extension("json.tmp").exists());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
