@@ -12,7 +12,7 @@ use crate::player::bins::{bin_dir, check_engine_status};
 use crate::player::mpv::{play_track, MpvControl, PlayOptions, PlayOutcome, PlaybackProgress};
 use crate::player::queue::{QueueLimits, QueuedTrack, RequestQueue};
 use crate::player::resolver::{parse_request_input, resolve_track, ResolveOptions};
-use crate::triggers::twitch::api::TwitchApi;
+use crate::triggers::twitch::api::{TwitchApi, DEFAULT_REWARD_PROMPT};
 use crate::triggers::twitch::auth::TwitchAuth;
 use crate::triggers::twitch::eventsub::{
     run_eventsub_loop, TwitchEvent, SUB_CHAT_MESSAGE, SUB_REDEMPTION,
@@ -163,8 +163,6 @@ pub async fn run_twitch_bot(
     let api = Arc::new(TwitchApi::new(config.twitch.client_id.clone()));
 
     // 4. Smart Channel Points reward lifecycle (find/create/sync + auto-unpause on start)
-    const REWARD_PROMPT: &str =
-        "Ссылка (YouTube / VK Video / Rutube / SoundCloud) или название трека";
     let mut reward_id: Option<String> = None;
     let reward_manageable = Arc::new(AtomicBool::new(false));
     let mut reward_warning: Option<String> = None;
@@ -177,7 +175,7 @@ pub async fn run_twitch_bot(
                 &config.twitch.managed_reward_id,
                 &config.twitch.reward_title,
                 config.twitch.reward_cost,
-                REWARD_PROMPT,
+                DEFAULT_REWARD_PROMPT,
                 true,
             )
             .await
@@ -670,7 +668,7 @@ pub async fn run_twitch_bot(
                                     "",
                                     &title,
                                     cost,
-                                    REWARD_PROMPT,
+                                    DEFAULT_REWARD_PROMPT,
                                     true,
                                 )
                                 .await
@@ -726,6 +724,75 @@ pub async fn run_twitch_bot(
                                 }
                             }
                         }
+                    }
+                    ControlCommand::SelectReward {
+                        reward_id: new_rid,
+                        title,
+                        cost,
+                        manageable,
+                    } => {
+                        if new_rid.is_empty() {
+                            reward_id = None;
+                            reward_manageable.store(false, Ordering::Relaxed);
+                            reward_warning = Some("награда не выбрана (см. вкладку 02)".to_string());
+                            let _ = ui_tx.send(BotUiUpdate::RewardInfo {
+                                reward_id: None,
+                                status_note: "Активная награда удалена. Выберите или создайте новую награду.".into(),
+                            });
+                            let _ = ui_tx.send(BotUiUpdate::Status(format!(
+                                "Подключено (@{broadcaster_login}) · ⚠ награда не выбрана"
+                            )));
+                            continue;
+                        }
+
+                        if manageable {
+                            let _ = api
+                                .set_reward_paused(&auth, &broadcaster_id, &new_rid, false)
+                                .await;
+                        }
+
+                        reward_manageable.store(manageable, Ordering::Relaxed);
+                        reward_id = Some(new_rid.clone());
+
+                        // Ensure channel-level redemption subscription is active if enabled later
+                        if !redemptions_subscribed
+                            && let Some(ref sid) = current_session_id
+                            && api
+                                .create_eventsub_subscription(
+                                    &auth,
+                                    SUB_REDEMPTION,
+                                    "1",
+                                    json!({ "broadcaster_user_id": broadcaster_id }),
+                                    sid,
+                                )
+                                .await
+                                .is_ok()
+                        {
+                            redemptions_subscribed = true;
+                        }
+
+                        let (note, warn_opt) = if manageable {
+                            (
+                                format!("Активна управляемая награда «{title}» ({cost} баллов) — авто-возврат и авто-пауза включены."),
+                                None,
+                            )
+                        } else {
+                            (
+                                format!("Выбрана ручная награда «{title}» ({cost} баллов) — режим чтения (авто-возврат и авто-пауза недоступны)."),
+                                Some("награда в режиме чтения (см. вкладку 02)".to_string()),
+                            )
+                        };
+                        reward_warning = warn_opt;
+
+                        let _ = ui_tx.send(BotUiUpdate::RewardInfo {
+                            reward_id: Some(new_rid),
+                            status_note: note,
+                        });
+                        let status = match reward_warning {
+                            Some(ref w) => format!("Подключено (@{broadcaster_login}) · ⚠ {w}"),
+                            None => format!("Подключено к Twitch (@{broadcaster_login})"),
+                        };
+                        let _ = ui_tx.send(BotUiUpdate::Status(status));
                     }
                 }
             }

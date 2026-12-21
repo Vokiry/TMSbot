@@ -527,6 +527,17 @@ component SwissTabButton inherits Rectangle {
     }
 }
 
+export struct RewardRow {
+    id: string,
+    title: string,
+    cost: string,
+    manageable: bool,
+    enabled: bool,
+    paused: bool,
+    selected: bool,
+    needs-input: bool,
+}
+
 export component AppTray inherits SystemTrayIcon {
     in property <string> tray-status: "Twitch Music Stack";
     in property <image> tray-icon-image;
@@ -623,6 +634,8 @@ export component AppWindow inherits Window {
     in-out property <string> max-track-min: "6";
     in-out property <string> user-cooldown-sec: "60";
     in property <string> reward-status-text: "Награда создастся автоматически при запуске бота (с авто-паузой при остановке).";
+    in property <[RewardRow]> channel-rewards: [];
+    in property <bool> rewards-loading: false;
     in-out property <bool> enable-channel-points: true;
     in-out property <bool> auto-pause-reward: true;
     in-out property <bool> enable-chat-commands: true;
@@ -667,6 +680,11 @@ export component AppWindow inherits Window {
     callback twitch-logout();
     callback toggle-bot();
     callback sync-reward();
+    callback refresh-rewards();
+    callback create-reward();
+    callback select-reward(int);
+    callback toggle-reward-enabled(int);
+    callback delete-reward(int);
     callback toggle-pause();
     callback skip-track();
     callback ban-current();
@@ -1328,37 +1346,144 @@ export component AppWindow inherits Window {
                 // ------------------------------------------------------------
                 // TAB 02: TWITCH OAUTH PKCE & CHANNEL POINTS REWARD
                 // ------------------------------------------------------------
-                if active-tab == 1 : Rectangle {
+                if active-tab == 1 : ScrollView {
                     vertical-stretch: 1;
-                    background: Palette.seam;
 
-                    VerticalLayout {
-                        spacing: 1px;
+                    Rectangle {
+                        background: Palette.seam;
 
-                        // Cell 02.1: 1-Click Twitch OAuth PKCE Account
-                        Rectangle {
-                            background: Palette.mantle;
+                        VerticalLayout {
+                            spacing: 1px;
 
+                            // Cell 02.1: 1-Click Twitch OAuth PKCE Account
                             Rectangle {
-                                x: 0px;
-                                y: 0px;
-                                width: parent.width;
-                                height: 1px;
-                                background: Palette.specular-top;
+                                background: Palette.mantle;
+
+                                Rectangle {
+                                    x: 0px;
+                                    y: 0px;
+                                    width: parent.width;
+                                    height: 1px;
+                                    background: Palette.specular-top;
+                                }
+
+                                VerticalLayout {
+                                    padding: 14px;
+                                    spacing: 10px;
+
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        alignment: space-between;
+
+                                        HorizontalLayout {
+                                            spacing: 8px;
+                                            Text {
+                                                text: "[ 01 ]";
+                                                font-family: Palette.font-mono;
+                                                font-size: 11px;
+                                                font-weight: 600;
+                                                color: Palette.sky;
+                                                vertical-alignment: center;
+                                            }
+                                            Text {
+                                                text: "Аккаунт Twitch (вход в 1 клик · OAuth PKCE)";
+                                                font-family: Palette.font-sans;
+                                                font-size: 14px;
+                                                font-weight: 700;
+                                                color: Palette.text;
+                                                vertical-alignment: center;
+                                            }
+                                        }
+
+                                        StatusTag {
+                                            text: twitch-account-text;
+                                            accent: twitch-logged-in ? Palette.green : Palette.overlay1;
+                                            bg: twitch-logged-in ? Palette.green-tint : Palette.oled;
+                                            border-col: twitch-logged-in ? Palette.green-border : Palette.seam-strong;
+                                        }
+                                    }
+
+                                    HorizontalLayout {
+                                        spacing: 8px;
+
+                                        if !twitch-logged-in : SwissButton {
+                                            text: twitch-auth-busy ? "ОТКРЫТ БРАУЗЕР..." : "ВОЙТИ ЧЕРЕЗ TWITCH";
+                                            variant: "ink";
+                                            enabled: !twitch-auth-busy;
+                                            clicked => { twitch-login(); }
+                                        }
+
+                                        if twitch-logged-in : SwissButton {
+                                            text: "ВЫЙТИ ИЗ АККАУНТА";
+                                            variant: "default";
+                                            clicked => { twitch-logout(); }
+                                        }
+
+                                        SwissButton {
+                                            text: bot-running ? "ОСТАНОВИТЬ ПЛЕЕР" : "ЗАПУСТИТЬ ПЛЕЕР";
+                                            variant: bot-running ? "danger" : (twitch-logged-in ? "signal" : "default");
+                                            enabled: twitch-logged-in;
+                                            clicked => { toggle-bot(); }
+                                        }
+
+                                        Text {
+                                            horizontal-stretch: 1;
+                                            text: bot-status-text;
+                                            font-family: Palette.font-mono;
+                                            font-size: 11px;
+                                            color: bot-running ? Palette.mauve : Palette.subtext0;
+                                            vertical-alignment: center;
+                                            overflow: elide;
+                                        }
+                                    }
+
+                                    // Collapsible advanced override (hidden by default for zero-friction UX)
+                                    SwissCheckBox {
+                                        text: "Расширенные настройки: свой Twitch Client ID (для разработчиков)";
+                                        checked <=> show-advanced-auth;
+                                    }
+
+                                    if show-advanced-auth : HorizontalLayout {
+                                        spacing: 8px;
+                                        Text {
+                                            text: "CLIENT ID:";
+                                            font-family: Palette.font-mono;
+                                            font-size: 11px;
+                                            font-weight: 600;
+                                            color: Palette.overlay1;
+                                            vertical-alignment: center;
+                                        }
+                                        SwissInput {
+                                            horizontal-stretch: 1;
+                                            mono: true;
+                                            text <=> twitch-client-id;
+                                            placeholder-text: "Пусто = встроенный Public Client (http://localhost:17455/auth/callback)";
+                                            edited => { settings-changed(); }
+                                        }
+                                    }
+                                }
                             }
 
-                            VerticalLayout {
-                                padding: 14px;
-                                spacing: 10px;
+                            // Cell 02.2: Channel Points Reward & Request Rules
+                            Rectangle {
+                                background: Palette.mantle;
 
-                                HorizontalLayout {
-                                    spacing: 8px;
-                                    alignment: space-between;
+                                Rectangle {
+                                    x: 0px;
+                                    y: 0px;
+                                    width: parent.width;
+                                    height: 1px;
+                                    background: Palette.specular-top;
+                                }
+
+                                VerticalLayout {
+                                    padding: 14px;
+                                    spacing: 11px;
 
                                     HorizontalLayout {
                                         spacing: 8px;
                                         Text {
-                                            text: "[ 01 ]";
+                                            text: "[ 02 ]";
                                             font-family: Palette.font-mono;
                                             font-size: 11px;
                                             font-weight: 600;
@@ -1366,7 +1491,7 @@ export component AppWindow inherits Window {
                                             vertical-alignment: center;
                                         }
                                         Text {
-                                            text: "Аккаунт Twitch (вход в 1 клик · OAuth PKCE)";
+                                            text: "Награды за баллы канала и правила заказов";
                                             font-family: Palette.font-sans;
                                             font-size: 14px;
                                             font-weight: 700;
@@ -1375,268 +1500,357 @@ export component AppWindow inherits Window {
                                         }
                                     }
 
-                                    StatusTag {
-                                        text: twitch-account-text;
-                                        accent: twitch-logged-in ? Palette.green : Palette.overlay1;
-                                        bg: twitch-logged-in ? Palette.green-tint : Palette.oled;
-                                        border-col: twitch-logged-in ? Palette.green-border : Palette.seam-strong;
-                                    }
-                                }
+                                    // Reward Title + Cost + Create / Sync
+                                    HorizontalLayout {
+                                        spacing: 8px;
 
-                                HorizontalLayout {
-                                    spacing: 8px;
-
-                                    if !twitch-logged-in : SwissButton {
-                                        text: twitch-auth-busy ? "ОТКРЫТ БРАУЗЕР..." : "ВОЙТИ ЧЕРЕЗ TWITCH";
-                                        variant: "ink";
-                                        enabled: !twitch-auth-busy;
-                                        clicked => { twitch-login(); }
-                                    }
-
-                                    if twitch-logged-in : SwissButton {
-                                        text: "ВЫЙТИ ИЗ АККАУНТА";
-                                        variant: "default";
-                                        clicked => { twitch-logout(); }
-                                    }
-
-                                    SwissButton {
-                                        text: bot-running ? "ОСТАНОВИТЬ ПЛЕЕР" : "ЗАПУСТИТЬ ПЛЕЕР";
-                                        variant: bot-running ? "danger" : (twitch-logged-in ? "signal" : "default");
-                                        enabled: twitch-logged-in;
-                                        clicked => { toggle-bot(); }
-                                    }
-
-                                    Text {
-                                        horizontal-stretch: 1;
-                                        text: bot-status-text;
-                                        font-family: Palette.font-mono;
-                                        font-size: 11px;
-                                        color: bot-running ? Palette.mauve : Palette.subtext0;
-                                        vertical-alignment: center;
-                                        overflow: elide;
-                                    }
-                                }
-
-                                // Collapsible advanced override (hidden by default for zero-friction UX)
-                                SwissCheckBox {
-                                    text: "Расширенные настройки: свой Twitch Client ID (для разработчиков)";
-                                    checked <=> show-advanced-auth;
-                                }
-
-                                if show-advanced-auth : HorizontalLayout {
-                                    spacing: 8px;
-                                    Text {
-                                        text: "CLIENT ID:";
-                                        font-family: Palette.font-mono;
-                                        font-size: 11px;
-                                        font-weight: 600;
-                                        color: Palette.overlay1;
-                                        vertical-alignment: center;
-                                    }
-                                    SwissInput {
-                                        horizontal-stretch: 1;
-                                        mono: true;
-                                        text <=> twitch-client-id;
-                                        placeholder-text: "Пусто = встроенный Public Client (http://localhost:17455/auth/callback)";
-                                        edited => { settings-changed(); }
-                                    }
-                                }
-                            }
-                        }
-
-                        // Cell 02.2: Channel Points Reward & Request Rules
-                        Rectangle {
-                            vertical-stretch: 1;
-                            background: Palette.mantle;
-
-                            Rectangle {
-                                x: 0px;
-                                y: 0px;
-                                width: parent.width;
-                                height: 1px;
-                                background: Palette.specular-top;
-                            }
-
-                            VerticalLayout {
-                                padding: 14px;
-                                spacing: 11px;
-
-                                HorizontalLayout {
-                                    spacing: 8px;
-                                    Text {
-                                        text: "[ 02 ]";
-                                        font-family: Palette.font-mono;
-                                        font-size: 11px;
-                                        font-weight: 600;
-                                        color: Palette.sky;
-                                        vertical-alignment: center;
-                                    }
-                                    Text {
-                                        text: "Награда за баллы канала и правила заказов";
-                                        font-family: Palette.font-sans;
-                                        font-size: 14px;
-                                        font-weight: 700;
-                                        color: Palette.text;
-                                        vertical-alignment: center;
-                                    }
-                                }
-
-                                // Reward Title + Cost + Apply to Twitch
-                                HorizontalLayout {
-                                    spacing: 8px;
-
-                                    VerticalLayout {
-                                        horizontal-stretch: 1;
-                                        spacing: 4px;
-                                        Text {
-                                            text: "НАЗВАНИЕ НАГРАДЫ";
-                                            font-family: Palette.font-mono;
-                                            font-size: 9px;
-                                            font-weight: 600;
-                                            color: Palette.overlay1;
+                                        VerticalLayout {
+                                            horizontal-stretch: 1;
+                                            spacing: 4px;
+                                            Text {
+                                                text: "НАЗВАНИЕ НАГРАДЫ";
+                                                font-family: Palette.font-mono;
+                                                font-size: 9px;
+                                                font-weight: 600;
+                                                color: Palette.overlay1;
+                                            }
+                                            SwissInput {
+                                                text <=> reward-title;
+                                                placeholder-text: "Заказ музыки";
+                                                edited => { settings-changed(); }
+                                            }
                                         }
-                                        SwissInput {
-                                            text <=> reward-title;
-                                            placeholder-text: "Заказ музыки";
-                                            edited => { settings-changed(); }
+
+                                        VerticalLayout {
+                                            width: 96px;
+                                            spacing: 4px;
+                                            Text {
+                                                text: "ЦЕНА (БАЛЛЫ)";
+                                                font-family: Palette.font-mono;
+                                                font-size: 9px;
+                                                font-weight: 600;
+                                                color: Palette.overlay1;
+                                            }
+                                            SwissInput {
+                                                mono: true;
+                                                text <=> reward-cost;
+                                                placeholder-text: "500";
+                                                edited => { settings-changed(); }
+                                            }
+                                        }
+
+                                        VerticalLayout {
+                                            spacing: 4px;
+                                            Text {
+                                                text: " ";
+                                                font-size: 9px;
+                                            }
+                                            HorizontalLayout {
+                                                spacing: 6px;
+
+                                                SwissButton {
+                                                    text: "+ СОЗДАТЬ";
+                                                    variant: "ink";
+                                                    enabled: twitch-logged-in && !rewards-loading;
+                                                    clicked => { create-reward(); }
+                                                }
+
+                                                SwissButton {
+                                                    text: "ПРИМЕНИТЬ";
+                                                    variant: "signal";
+                                                    enabled: bot-running;
+                                                    clicked => { sync-reward(); }
+                                                }
+                                            }
                                         }
                                     }
 
-                                    VerticalLayout {
-                                        width: 110px;
-                                        spacing: 4px;
-                                        Text {
-                                            text: "ЦЕНА (БАЛЛЫ)";
-                                            font-family: Palette.font-mono;
-                                            font-size: 9px;
-                                            font-weight: 600;
-                                            color: Palette.overlay1;
-                                        }
-                                        SwissInput {
-                                            mono: true;
-                                            text <=> reward-cost;
-                                            placeholder-text: "500";
-                                            edited => { settings-changed(); }
+                                    // Recessed OLED Channel Rewards List (fetched from Twitch Helix)
+                                    Rectangle {
+                                        background: Palette.oled;
+                                        border-width: 1px;
+                                        border-color: Palette.seam-strong;
+
+                                        VerticalLayout {
+                                            padding: 8px;
+                                            spacing: 6px;
+
+                                            HorizontalLayout {
+                                                alignment: space-between;
+                                                spacing: 8px;
+
+                                                HorizontalLayout {
+                                                    spacing: 10px;
+                                                    Text {
+                                                        text: "[ НАГРАДЫ КАНАЛА TWITCH ]";
+                                                        font-family: Palette.font-mono;
+                                                        font-size: 9px;
+                                                        font-weight: 600;
+                                                        letter-spacing: 0.6px;
+                                                        color: Palette.sky;
+                                                        vertical-alignment: center;
+                                                    }
+                                                    Text {
+                                                        text: rewards-loading ? "ЗАГРУЗКА..." : ("ВСЕГО: " + channel-rewards.length);
+                                                        font-family: Palette.font-mono;
+                                                        font-size: 9px;
+                                                        font-weight: 600;
+                                                        color: Palette.overlay1;
+                                                        vertical-alignment: center;
+                                                    }
+                                                }
+
+                                                SwissButton {
+                                                    text: "ОБНОВИТЬ";
+                                                    variant: "ghost";
+                                                    compact: true;
+                                                    enabled: twitch-logged-in && !rewards-loading;
+                                                    clicked => { refresh-rewards(); }
+                                                }
+                                            }
+
+                                            if channel-rewards.length == 0 : Rectangle {
+                                                min-height: 36px;
+                                                Text {
+                                                    text: !twitch-logged-in
+                                                        ? "Войдите в Twitch выше, чтобы загрузить список наград канала или создать управляемую награду."
+                                                        : (rewards-loading
+                                                            ? "Загружаю награды канала через Twitch Helix..."
+                                                            : "Наград на канале пока нет (или аккаунт без Affiliate/Partner). Нажмите «+ СОЗДАТЬ» выше.");
+                                                    font-family: Palette.font-mono;
+                                                    font-size: 10px;
+                                                    color: Palette.overlay0;
+                                                    wrap: word-wrap;
+                                                    vertical-alignment: center;
+                                                }
+                                            }
+
+                                            if channel-rewards.length > 0 : VerticalLayout {
+                                                spacing: 2px;
+
+                                                for rew[idx] in channel-rewards : Rectangle {
+                                                    height: 32px;
+                                                    background: rew.selected ? #19222b : Palette.crust;
+                                                    border-width: 1px;
+                                                    border-color: rew.selected ? Palette.sky-border : Palette.seam;
+
+                                                    HorizontalLayout {
+                                                        padding-left: 8px;
+                                                        padding-right: 6px;
+                                                        spacing: 6px;
+                                                        alignment: stretch;
+
+                                                        // Active diode
+                                                        Rectangle {
+                                                            width: 6px;
+                                                            height: 6px;
+                                                            y: (parent.height - self.height) / 2;
+                                                            background: rew.selected ? Palette.sky : (rew.enabled ? Palette.overlay0 : Palette.red);
+                                                        }
+
+                                                        Text {
+                                                            horizontal-stretch: 1;
+                                                            text: rew.title;
+                                                            font-family: Palette.font-sans;
+                                                            font-size: 12px;
+                                                            font-weight: rew.selected ? 700 : 500;
+                                                            color: rew.enabled ? Palette.text : Palette.overlay1;
+                                                            vertical-alignment: center;
+                                                            overflow: elide;
+                                                        }
+
+                                                        Text {
+                                                            text: rew.cost + " Б";
+                                                            font-family: Palette.font-mono;
+                                                            font-size: 10px;
+                                                            font-weight: 600;
+                                                            color: Palette.subtext0;
+                                                            vertical-alignment: center;
+                                                        }
+
+                                                        // Ownership badge (manageable vs read-only)
+                                                        Rectangle {
+                                                            height: 18px;
+                                                            y: (parent.height - self.height) / 2;
+                                                            background: rew.manageable ? Palette.teal-tint : Palette.oled;
+                                                            border-width: 1px;
+                                                            border-color: rew.manageable ? Palette.teal-border : Palette.seam;
+
+                                                            HorizontalLayout {
+                                                                padding-left: 5px;
+                                                                padding-right: 5px;
+                                                                Text {
+                                                                    text: rew.manageable ? "АВТО-ВОЗВРАТ" : "ЧТЕНИЕ";
+                                                                    font-family: Palette.font-mono;
+                                                                    font-size: 9px;
+                                                                    font-weight: 600;
+                                                                    color: rew.manageable ? Palette.teal : Palette.overlay1;
+                                                                    vertical-alignment: center;
+                                                                }
+                                                            }
+                                                        }
+
+                                                        if !rew.needs-input : Rectangle {
+                                                            height: 18px;
+                                                            y: (parent.height - self.height) / 2;
+                                                            background: Palette.yellow-tint;
+                                                            border-width: 1px;
+                                                            border-color: Palette.yellow-border;
+
+                                                            HorizontalLayout {
+                                                                padding-left: 5px;
+                                                                padding-right: 5px;
+                                                                Text {
+                                                                    text: "БЕЗ ТЕКСТА";
+                                                                    font-family: Palette.font-mono;
+                                                                    font-size: 9px;
+                                                                    font-weight: 600;
+                                                                    color: Palette.yellow;
+                                                                    vertical-alignment: center;
+                                                                }
+                                                            }
+                                                        }
+
+                                                        if !rew.enabled || rew.paused : Text {
+                                                            text: !rew.enabled ? "ВЫКЛ" : "ПАУЗА";
+                                                            font-family: Palette.font-mono;
+                                                            font-size: 9px;
+                                                            font-weight: 600;
+                                                            color: Palette.yellow;
+                                                            vertical-alignment: center;
+                                                        }
+
+                                                        SwissButton {
+                                                            text: rew.selected ? "ВЫБРАНА" : "ВЫБРАТЬ";
+                                                            variant: rew.selected ? "signal" : "default";
+                                                            compact: true;
+                                                            enabled: !rew.selected;
+                                                            clicked => { select-reward(idx); }
+                                                        }
+
+                                                        if rew.manageable : SwissButton {
+                                                            text: rew.enabled ? "ВЫКЛ" : "ВКЛ";
+                                                            variant: "ghost";
+                                                            compact: true;
+                                                            enabled: !rewards-loading;
+                                                            clicked => { toggle-reward-enabled(idx); }
+                                                        }
+
+                                                        if rew.manageable : SwissButton {
+                                                            text: "×";
+                                                            variant: "danger";
+                                                            compact: true;
+                                                            enabled: !rewards-loading;
+                                                            clicked => { delete-reward(idx); }
+                                                        }
+                                                    }
+                                                }
+                                            }
                                         }
                                     }
 
-                                    VerticalLayout {
-                                        spacing: 4px;
-                                        Text {
-                                            text: " ";
-                                            font-size: 9px;
-                                        }
-                                        SwissButton {
-                                            text: "ПРИМЕНИТЬ К TWITCH";
-                                            variant: "signal";
-                                            enabled: bot-running;
-                                            clicked => { sync-reward(); }
-                                        }
-                                    }
-                                }
+                                    // Limits: Max track length & Cooldown
+                                    HorizontalLayout {
+                                        spacing: 12px;
 
-                                // Limits: Max track length & Cooldown
-                                HorizontalLayout {
-                                    spacing: 12px;
-
-                                    VerticalLayout {
-                                        horizontal-stretch: 1;
-                                        spacing: 4px;
-                                        Text {
-                                            text: "МАКС. ДЛИТЕЛЬНОСТЬ ТРЕКА (МИН)";
-                                            font-family: Palette.font-mono;
-                                            font-size: 9px;
-                                            font-weight: 600;
-                                            color: Palette.overlay1;
-                                        }
-                                        SwissInput {
-                                            mono: true;
-                                            text <=> max-track-min;
-                                            placeholder-text: "6";
-                                            edited => { settings-changed(); }
-                                        }
-                                    }
-
-                                    VerticalLayout {
-                                        horizontal-stretch: 1;
-                                        spacing: 4px;
-                                        Text {
-                                            text: "КУЛДАУН НА ЗРИТЕЛЯ (СЕК)";
-                                            font-family: Palette.font-mono;
-                                            font-size: 9px;
-                                            font-weight: 600;
-                                            color: Palette.overlay1;
-                                        }
-                                        SwissInput {
-                                            mono: true;
-                                            text <=> user-cooldown-sec;
-                                            placeholder-text: "60";
-                                            edited => { settings-changed(); }
-                                        }
-                                    }
-                                }
-
-                                // Checkboxes (2 rows)
-                                HorizontalLayout {
-                                    spacing: 16px;
-                                    SwissCheckBox {
-                                        text: "Баллы канала";
-                                        checked <=> enable-channel-points;
-                                        toggled => { settings-changed(); }
-                                    }
-                                    SwissCheckBox {
-                                        text: "Авто-пауза награды при стопе";
-                                        checked <=> auto-pause-reward;
-                                        toggled => { settings-changed(); }
-                                    }
-                                    SwissCheckBox {
-                                        text: "Авто-возврат баллов";
-                                        checked <=> auto-refund-on-error;
-                                        toggled => { settings-changed(); }
-                                    }
-                                }
-
-                                HorizontalLayout {
-                                    spacing: 16px;
-                                    SwissCheckBox {
-                                        text: "Чат-команды (!sr / !skip / !song)";
-                                        checked <=> enable-chat-commands;
-                                        toggled => { settings-changed(); }
-                                    }
-                                    SwissCheckBox {
-                                        text: "Поиск по названию (не только ссылки)";
-                                        checked <=> allow-text-search;
-                                        toggled => { settings-changed(); }
-                                    }
-                                }
-
-                                // Recessed OLED Reward Telemetry Box
-                                Rectangle {
-                                    vertical-stretch: 1;
-                                    min-height: 58px;
-                                    background: Palette.oled;
-                                    border-width: 1px;
-                                    border-color: Palette.seam-strong;
-
-                                    VerticalLayout {
-                                        padding: 10px;
-                                        spacing: 4px;
-
-                                        Text {
-                                            text: "[ СТАТУС НАГРАДЫ TWITCH ]";
-                                            font-family: Palette.font-mono;
-                                            font-size: 9px;
-                                            font-weight: 600;
-                                            letter-spacing: 0.6px;
-                                            color: Palette.teal;
+                                        VerticalLayout {
+                                            horizontal-stretch: 1;
+                                            spacing: 4px;
+                                            Text {
+                                                text: "МАКС. ДЛИТЕЛЬНОСТЬ ТРЕКА (МИН)";
+                                                font-family: Palette.font-mono;
+                                                font-size: 9px;
+                                                font-weight: 600;
+                                                color: Palette.overlay1;
+                                            }
+                                            SwissInput {
+                                                mono: true;
+                                                text <=> max-track-min;
+                                                placeholder-text: "6";
+                                                edited => { settings-changed(); }
+                                            }
                                         }
 
-                                        Text {
-                                            text: reward-status-text;
-                                            font-family: Palette.font-mono;
-                                            font-size: 11px;
-                                            color: Palette.subtext1;
-                                            wrap: word-wrap;
+                                        VerticalLayout {
+                                            horizontal-stretch: 1;
+                                            spacing: 4px;
+                                            Text {
+                                                text: "КУЛДАУН НА ЗРИТЕЛЯ (СЕК)";
+                                                font-family: Palette.font-mono;
+                                                font-size: 9px;
+                                                font-weight: 600;
+                                                color: Palette.overlay1;
+                                            }
+                                            SwissInput {
+                                                mono: true;
+                                                text <=> user-cooldown-sec;
+                                                placeholder-text: "60";
+                                                edited => { settings-changed(); }
+                                            }
+                                        }
+                                    }
+
+                                    // Checkboxes (2 rows)
+                                    HorizontalLayout {
+                                        spacing: 16px;
+                                        SwissCheckBox {
+                                            text: "Баллы канала";
+                                            checked <=> enable-channel-points;
+                                            toggled => { settings-changed(); }
+                                        }
+                                        SwissCheckBox {
+                                            text: "Авто-пауза награды при стопе";
+                                            checked <=> auto-pause-reward;
+                                            toggled => { settings-changed(); }
+                                        }
+                                        SwissCheckBox {
+                                            text: "Авто-возврат баллов";
+                                            checked <=> auto-refund-on-error;
+                                            toggled => { settings-changed(); }
+                                        }
+                                    }
+
+                                    HorizontalLayout {
+                                        spacing: 16px;
+                                        SwissCheckBox {
+                                            text: "Чат-команды (!sr / !skip / !song)";
+                                            checked <=> enable-chat-commands;
+                                            toggled => { settings-changed(); }
+                                        }
+                                        SwissCheckBox {
+                                            text: "Поиск по названию (не только ссылки)";
+                                            checked <=> allow-text-search;
+                                            toggled => { settings-changed(); }
+                                        }
+                                    }
+
+                                    // Recessed OLED Reward Telemetry Box
+                                    Rectangle {
+                                        min-height: 54px;
+                                        background: Palette.oled;
+                                        border-width: 1px;
+                                        border-color: Palette.seam-strong;
+
+                                        VerticalLayout {
+                                            padding: 10px;
+                                            spacing: 4px;
+
+                                            Text {
+                                                text: "[ СТАТУС НАГРАДЫ TWITCH ]";
+                                                font-family: Palette.font-mono;
+                                                font-size: 9px;
+                                                font-weight: 600;
+                                                letter-spacing: 0.6px;
+                                                color: Palette.teal;
+                                            }
+
+                                            Text {
+                                                text: reward-status-text;
+                                                font-family: Palette.font-mono;
+                                                font-size: 11px;
+                                                color: Palette.subtext1;
+                                                wrap: word-wrap;
+                                            }
                                         }
                                     }
                                 }

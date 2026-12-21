@@ -17,6 +17,7 @@ use crate::media::{MediaController, PlayerSession};
 use crate::player::bins::{check_engine_status, download_or_update_engine};
 use crate::state::{PauseAction, PauseGuard};
 use crate::triggers::obs_ws::{run_obs_session, ObsEvent};
+use crate::triggers::twitch::api::{CustomReward, TwitchApi, DEFAULT_REWARD_PROMPT};
 use crate::triggers::twitch::auth::{effective_client_id, PkceAuthSession, TwitchAuth};
 use crate::web::{start_web_server, ControlCommand, LiveSnapshot, PendingOAuthSlot, WebState};
 
@@ -38,12 +39,29 @@ struct SharedRuntime {
     config: AppConfig,
     players: Vec<PlayerSession>,
     obs_sources: Vec<String>,
+    channel_rewards: Vec<CustomReward>,
     obs_stop_tx: Option<oneshot::Sender<()>>,
     bot_stop_tx: Option<oneshot::Sender<()>>,
     bot_task: Option<tokio::task::JoinHandle<()>>,
     bot_cmd_tx: Option<mpsc::UnboundedSender<ControlCommand>>,
     guard: PauseGuard,
     last_meter_ui_update: Instant,
+}
+
+fn build_reward_rows(rewards: &[CustomReward], selected_id: &str) -> Vec<RewardRow> {
+    rewards
+        .iter()
+        .map(|r| RewardRow {
+            id: r.id.clone().into(),
+            title: r.title.clone().into(),
+            cost: r.cost.to_string().into(),
+            manageable: r.is_manageable,
+            enabled: r.is_enabled,
+            paused: r.is_paused,
+            selected: !selected_id.is_empty() && r.id == selected_id,
+            needs_input: r.is_user_input_required,
+        })
+        .collect()
 }
 
 fn format_mmss(sec: u64) -> String {
@@ -173,6 +191,7 @@ fn main() -> Result<(), slint::PlatformError> {
         config: cfg.clone(),
         players: Vec::new(),
         obs_sources: Vec::new(),
+        channel_rewards: Vec::new(),
         obs_stop_tx: None,
         bot_stop_tx: None,
         bot_task: None,
@@ -238,7 +257,7 @@ fn main() -> Result<(), slint::PlatformError> {
     ui.set_overlay_url_text(format!("http://localhost:{}/overlay", cfg.http_port).into());
 
     // Check existing stored Twitch token
-    {
+    let initial_logged_in = {
         let auth = TwitchAuth::new(
             cfg.twitch.client_id.clone(),
             cfg.twitch.client_secret.clone(),
@@ -249,12 +268,105 @@ fn main() -> Result<(), slint::PlatformError> {
                 ui.set_twitch_logged_in(true);
                 ui.set_twitch_account_text(format!("@{}", stored.login).into());
                 ui.set_bot_status_text("Авторизован — нажмите «Запустить плеер»".into());
+                true
             } else {
                 ui.set_bot_status_text(
                     "Client ID изменился — нажмите «Войти через Twitch» заново".into(),
                 );
+                false
             }
+        } else {
+            false
         }
+    };
+
+    // Helper: fetch full list of Channel Points rewards from Twitch Helix
+    let trigger_refresh_rewards = {
+        let rt = Arc::clone(&rt);
+        let shared = Arc::clone(&shared);
+        let token_path = token_path.clone();
+        let ui_weak = ui.as_weak();
+        move || {
+            let (client_id, client_secret, selected_id) = {
+                let st = shared.lock().unwrap();
+                (
+                    st.config.twitch.client_id.clone(),
+                    st.config.twitch.client_secret.clone(),
+                    st.config.twitch.managed_reward_id.clone(),
+                )
+            };
+
+            let _ = slint::invoke_from_event_loop({
+                let ui_weak = ui_weak.clone();
+                move || {
+                    if let Some(ui) = ui_weak.upgrade() {
+                        ui.set_rewards_loading(true);
+                    }
+                }
+            });
+
+            let shared = Arc::clone(&shared);
+            let token_path = token_path.clone();
+            let ui_weak = ui_weak.clone();
+            rt.spawn(async move {
+                let auth = tokio::sync::Mutex::new(TwitchAuth::new(
+                    client_id.clone(),
+                    client_secret,
+                    token_path,
+                ));
+                let broadcaster_id = {
+                    let a = auth.lock().await;
+                    if !a.has_matching_client() {
+                        None
+                    } else {
+                        a.stored().map(|s| s.user_id.clone())
+                    }
+                };
+
+                let result = match broadcaster_id {
+                    Some(bid) => {
+                        let api = TwitchApi::new(client_id);
+                        api.list_all_rewards(&auth, &bid).await
+                    }
+                    None => Ok(Vec::new()),
+                };
+
+                match result {
+                    Ok(rewards) => {
+                        let rows = {
+                            let mut st = shared.lock().unwrap();
+                            st.channel_rewards = rewards.clone();
+                            let active_id = if !st.config.twitch.managed_reward_id.is_empty() {
+                                st.config.twitch.managed_reward_id.clone()
+                            } else {
+                                selected_id
+                            };
+                            build_reward_rows(&rewards, &active_id)
+                        };
+                        let _ = slint::invoke_from_event_loop(move || {
+                            if let Some(ui) = ui_weak.upgrade() {
+                                ui.set_rewards_loading(false);
+                                ui.set_channel_rewards(ModelRc::from(Rc::new(VecModel::from(
+                                    rows,
+                                ))));
+                            }
+                        });
+                    }
+                    Err(err) => {
+                        let _ = slint::invoke_from_event_loop(move || {
+                            if let Some(ui) = ui_weak.upgrade() {
+                                ui.set_rewards_loading(false);
+                                ui.set_reward_status_text(err.into());
+                            }
+                        });
+                    }
+                }
+            });
+        }
+    };
+
+    if initial_logged_in {
+        trigger_refresh_rewards();
     }
 
     // Check engine binaries on startup
@@ -692,6 +804,330 @@ fn main() -> Result<(), slint::PlatformError> {
             let _ = tx.send(ControlCommand::SetVolume(vol));
         });
     }
+    // Channel Rewards list management (Package 2)
+    ui.on_refresh_rewards(trigger_refresh_rewards.clone());
+
+    {
+        let rt = Arc::clone(&rt);
+        let shared = Arc::clone(&shared);
+        let token_path = token_path.clone();
+        let config_path = config_path.clone();
+        let tx = web_cmd_tx.clone();
+        let ui_weak = ui.as_weak();
+        let refresh_cb = trigger_refresh_rewards.clone();
+        ui.on_create_reward(move || {
+            let Some(ui) = ui_weak.upgrade() else { return };
+            let title = ui.get_reward_title().trim().to_string();
+            let title = if title.is_empty() {
+                "Заказ музыки".to_string()
+            } else {
+                title
+            };
+            let cost = ui
+                .get_reward_cost()
+                .trim()
+                .parse::<u32>()
+                .unwrap_or(500)
+                .max(1);
+
+            let (client_id, client_secret) = {
+                let mut st = shared.lock().unwrap();
+                st.config.twitch.reward_title = title.clone();
+                st.config.twitch.reward_cost = cost;
+                let _ = st.config.save(&config_path);
+                (
+                    st.config.twitch.client_id.clone(),
+                    st.config.twitch.client_secret.clone(),
+                )
+            };
+
+            ui.set_rewards_loading(true);
+            ui.set_reward_status_text(format!("Создаю награду «{title}» ({cost} баллов)...").into());
+
+            let shared = Arc::clone(&shared);
+            let token_path = token_path.clone();
+            let config_path = config_path.clone();
+            let tx = tx.clone();
+            let ui_weak = ui_weak.clone();
+            let refresh_cb = refresh_cb.clone();
+            rt.spawn(async move {
+                let auth = tokio::sync::Mutex::new(TwitchAuth::new(
+                    client_id.clone(),
+                    client_secret,
+                    token_path,
+                ));
+                let broadcaster_id = auth.lock().await.stored().map(|s| s.user_id.clone());
+                let Some(bid) = broadcaster_id else {
+                    let _ = slint::invoke_from_event_loop(move || {
+                        if let Some(ui) = ui_weak.upgrade() {
+                            ui.set_rewards_loading(false);
+                            ui.set_reward_status_text("Сначала войдите в Twitch.".into());
+                        }
+                    });
+                    return;
+                };
+
+                let api = TwitchApi::new(client_id);
+                match api
+                    .create_reward(&auth, &bid, &title, cost, DEFAULT_REWARD_PROMPT)
+                    .await
+                {
+                    Ok(created) => {
+                        {
+                            let mut st = shared.lock().unwrap();
+                            st.config.twitch.managed_reward_id = created.id.clone();
+                            st.config.twitch.reward_title = created.title.clone();
+                            st.config.twitch.reward_cost = created.cost;
+                            let _ = st.config.save(&config_path);
+                        }
+                        let _ = tx.send(ControlCommand::SelectReward {
+                            reward_id: created.id.clone(),
+                            title: created.title.clone(),
+                            cost: created.cost,
+                            manageable: true,
+                        });
+                        let msg = format!(
+                            "Создана и выбрана управляемая награда «{}» ({} баллов) — авто-возврат и авто-пауза доступны.",
+                            created.title, created.cost
+                        );
+                        let _ = slint::invoke_from_event_loop(move || {
+                            if let Some(ui) = ui_weak.upgrade() {
+                                ui.set_reward_status_text(msg.into());
+                            }
+                            refresh_cb();
+                        });
+                    }
+                    Err(err) => {
+                        let _ = slint::invoke_from_event_loop(move || {
+                            if let Some(ui) = ui_weak.upgrade() {
+                                ui.set_rewards_loading(false);
+                                ui.set_reward_status_text(err.into());
+                            }
+                        });
+                    }
+                }
+            });
+        });
+    }
+
+    {
+        let shared = Arc::clone(&shared);
+        let config_path = config_path.clone();
+        let tx = web_cmd_tx.clone();
+        let ui_weak = ui.as_weak();
+        ui.on_select_reward(move |idx| {
+            if idx < 0 {
+                return;
+            }
+            let (chosen, rows) = {
+                let mut st = shared.lock().unwrap();
+                let Some(rew) = st.channel_rewards.get(idx as usize).cloned() else {
+                    return;
+                };
+                st.config.twitch.managed_reward_id = rew.id.clone();
+                st.config.twitch.reward_title = rew.title.clone();
+                st.config.twitch.reward_cost = rew.cost;
+                let _ = st.config.save(&config_path);
+                let rows = build_reward_rows(&st.channel_rewards, &rew.id);
+                (rew, rows)
+            };
+
+            if let Some(ui) = ui_weak.upgrade() {
+                ui.set_reward_title(chosen.title.clone().into());
+                ui.set_reward_cost(chosen.cost.to_string().into());
+                ui.set_channel_rewards(ModelRc::from(Rc::new(VecModel::from(rows))));
+                let note = if chosen.is_manageable {
+                    format!(
+                        "Выбрана управляемая награда «{}» ({} баллов) — авто-возврат и авто-пауза включены.",
+                        chosen.title, chosen.cost
+                    )
+                } else {
+                    let input_hint = if chosen.is_user_input_required {
+                        ""
+                    } else {
+                        " Внимание: у награды выключен ввод текста — зрители не смогут ввести ссылку!"
+                    };
+                    format!(
+                        "Выбрана ручная награда «{}» ({} баллов) — режим чтения (авто-возврат недоступен).{input_hint}",
+                        chosen.title, chosen.cost
+                    )
+                };
+                ui.set_reward_status_text(note.into());
+            }
+
+            let _ = tx.send(ControlCommand::SelectReward {
+                reward_id: chosen.id,
+                title: chosen.title,
+                cost: chosen.cost,
+                manageable: chosen.is_manageable,
+            });
+        });
+    }
+
+    {
+        let rt = Arc::clone(&rt);
+        let shared = Arc::clone(&shared);
+        let token_path = token_path.clone();
+        let ui_weak = ui.as_weak();
+        let refresh_cb = trigger_refresh_rewards.clone();
+        ui.on_toggle_reward_enabled(move |idx| {
+            if idx < 0 {
+                return;
+            }
+            let (rew, client_id, client_secret) = {
+                let st = shared.lock().unwrap();
+                let Some(r) = st.channel_rewards.get(idx as usize).cloned() else {
+                    return;
+                };
+                (
+                    r,
+                    st.config.twitch.client_id.clone(),
+                    st.config.twitch.client_secret.clone(),
+                )
+            };
+            if !rew.is_manageable {
+                return;
+            }
+            let new_enabled = !rew.is_enabled;
+            if let Some(ui) = ui_weak.upgrade() {
+                ui.set_rewards_loading(true);
+            }
+
+            let token_path = token_path.clone();
+            let ui_weak = ui_weak.clone();
+            let refresh_cb = refresh_cb.clone();
+            rt.spawn(async move {
+                let auth = tokio::sync::Mutex::new(TwitchAuth::new(
+                    client_id.clone(),
+                    client_secret,
+                    token_path,
+                ));
+                let Some(bid) = auth.lock().await.stored().map(|s| s.user_id.clone()) else {
+                    return;
+                };
+                let api = TwitchApi::new(client_id);
+                let res = api
+                    .update_reward(
+                        &auth,
+                        &bid,
+                        &rew.id,
+                        None,
+                        None,
+                        None,
+                        Some(new_enabled),
+                        None,
+                    )
+                    .await;
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(ui) = ui_weak.upgrade() {
+                        match res {
+                            Ok(()) => {
+                                let state_str = if new_enabled { "включена" } else { "выключена" };
+                                ui.set_reward_status_text(
+                                    format!("Награда «{}» {state_str}.", rew.title).into(),
+                                );
+                            }
+                            Err(err) => {
+                                ui.set_rewards_loading(false);
+                                ui.set_reward_status_text(err.into());
+                                return;
+                            }
+                        }
+                    }
+                    refresh_cb();
+                });
+            });
+        });
+    }
+
+    {
+        let rt = Arc::clone(&rt);
+        let shared = Arc::clone(&shared);
+        let token_path = token_path.clone();
+        let config_path = config_path.clone();
+        let tx = web_cmd_tx.clone();
+        let ui_weak = ui.as_weak();
+        let refresh_cb = trigger_refresh_rewards.clone();
+        ui.on_delete_reward(move |idx| {
+            if idx < 0 {
+                return;
+            }
+            let (rew, client_id, client_secret) = {
+                let st = shared.lock().unwrap();
+                let Some(r) = st.channel_rewards.get(idx as usize).cloned() else {
+                    return;
+                };
+                (
+                    r,
+                    st.config.twitch.client_id.clone(),
+                    st.config.twitch.client_secret.clone(),
+                )
+            };
+            if !rew.is_manageable {
+                return;
+            }
+            if let Some(ui) = ui_weak.upgrade() {
+                ui.set_rewards_loading(true);
+            }
+
+            let shared = Arc::clone(&shared);
+            let token_path = token_path.clone();
+            let config_path = config_path.clone();
+            let tx = tx.clone();
+            let ui_weak = ui_weak.clone();
+            let refresh_cb = refresh_cb.clone();
+            rt.spawn(async move {
+                let auth = tokio::sync::Mutex::new(TwitchAuth::new(
+                    client_id.clone(),
+                    client_secret,
+                    token_path,
+                ));
+                let Some(bid) = auth.lock().await.stored().map(|s| s.user_id.clone()) else {
+                    return;
+                };
+                let api = TwitchApi::new(client_id);
+                let res = api.delete_reward(&auth, &bid, &rew.id).await;
+                if res.is_ok() {
+                    let was_active = {
+                        let mut st = shared.lock().unwrap();
+                        if st.config.twitch.managed_reward_id == rew.id {
+                            st.config.twitch.managed_reward_id.clear();
+                            let _ = st.config.save(&config_path);
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if was_active {
+                        let _ = tx.send(ControlCommand::SelectReward {
+                            reward_id: String::new(),
+                            title: String::new(),
+                            cost: 0,
+                            manageable: false,
+                        });
+                    }
+                }
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(ui) = ui_weak.upgrade() {
+                        match res {
+                            Ok(()) => {
+                                ui.set_reward_status_text(
+                                    format!("Награда «{}» удалена из Twitch.", rew.title).into(),
+                                );
+                            }
+                            Err(err) => {
+                                ui.set_rewards_loading(false);
+                                ui.set_reward_status_text(err.into());
+                                return;
+                            }
+                        }
+                    }
+                    refresh_cb();
+                });
+            });
+        });
+    }
+
     {
         let tx = web_cmd_tx.clone();
         let shared = Arc::clone(&shared);
@@ -860,6 +1296,7 @@ fn main() -> Result<(), slint::PlatformError> {
         let token_path = token_path.clone();
         let config_path = config_path.clone();
         let ui_weak = ui.as_weak();
+        let trigger_refresh_rewards = trigger_refresh_rewards.clone();
         ui.on_twitch_login(move || {
             let Some(ui) = ui_weak.upgrade() else { return };
             let custom_client_id = ui.get_twitch_client_id().trim().to_string();
@@ -896,6 +1333,7 @@ fn main() -> Result<(), slint::PlatformError> {
             let token_path = token_path.clone();
             let oauth_slot = Arc::clone(&oauth_slot);
             let ui_weak = ui_weak.clone();
+            let refresh_cb = trigger_refresh_rewards.clone();
 
             rt.spawn(async move {
                 let cb_result = tokio::time::timeout(Duration::from_secs(180), cb_rx).await;
@@ -932,6 +1370,7 @@ fn main() -> Result<(), slint::PlatformError> {
                                 ui.set_bot_status_text(
                                     "Вход выполнен! Нажмите «Запустить плеер».".into(),
                                 );
+                                refresh_cb();
                             }
                             Err(err) => {
                                 ui.set_bot_status_text(err.into());
@@ -957,6 +1396,7 @@ fn main() -> Result<(), slint::PlatformError> {
                     let _ = tx.send(());
                 }
                 st.bot_cmd_tx = None;
+                st.channel_rewards.clear();
                 (
                     st.bot_task.take(),
                     st.config.twitch.client_id.clone(),
@@ -966,6 +1406,7 @@ fn main() -> Result<(), slint::PlatformError> {
 
             if let Some(ui) = ui_weak.upgrade() {
                 ui.set_bot_status_text("Отзываю токен Twitch и выхожу...".into());
+                ui.set_channel_rewards(ModelRc::from(Rc::new(VecModel::from(Vec::<RewardRow>::new()))));
             }
 
             let token_path = token_path.clone();
@@ -998,6 +1439,7 @@ fn main() -> Result<(), slint::PlatformError> {
         let config_path = config_path.clone();
         let ui_weak = ui.as_weak();
         let tray_weak = tray.as_weak();
+        let trigger_refresh_rewards = trigger_refresh_rewards.clone();
 
         ui.on_toggle_bot(move || {
             {
@@ -1035,11 +1477,13 @@ fn main() -> Result<(), slint::PlatformError> {
             let tray_weak_ev = tray_weak.clone();
             let shared_ev = Arc::clone(&shared);
             let config_path_ev = config_path.clone();
+            let refresh_ev = trigger_refresh_rewards.clone();
 
             rt.spawn(async move {
                 while let Some(upd) = ui_rx.recv().await {
                     let ui_w = ui_weak_ev.clone();
                     let tray_w = tray_weak_ev.clone();
+                    let refresh_c = refresh_ev.clone();
                     match upd {
                         BotUiUpdate::Status(text) => {
                             let _ = slint::invoke_from_event_loop(move || {
@@ -1052,16 +1496,21 @@ fn main() -> Result<(), slint::PlatformError> {
                             reward_id,
                             status_note,
                         } => {
+                            let mut need_refresh = false;
                             if let Some(id) = reward_id {
                                 let mut st = shared_ev.lock().unwrap();
                                 if st.config.twitch.managed_reward_id != id {
                                     st.config.twitch.managed_reward_id = id;
                                     let _ = st.config.save(&config_path_ev);
+                                    need_refresh = true;
                                 }
                             }
                             let _ = slint::invoke_from_event_loop(move || {
                                 if let Some(ui) = ui_w.upgrade() {
                                     ui.set_reward_status_text(status_note.into());
+                                }
+                                if need_refresh {
+                                    refresh_c();
                                 }
                             });
                         }

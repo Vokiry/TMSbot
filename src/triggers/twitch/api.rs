@@ -19,8 +19,9 @@ use tracing::{info, warn};
 const HELIX_BASE: &str = "https://api.twitch.tv/helix";
 const MAX_REWARD_TITLE_CHARS: usize = 45;
 const MAX_REWARD_PROMPT_CHARS: usize = 200;
+pub const DEFAULT_REWARD_PROMPT: &str =
+    "Ссылка (YouTube / VK Video / Rutube / SoundCloud) или название трека";
 
-#[allow(dead_code)]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CustomReward {
     pub id: String,
@@ -174,7 +175,6 @@ impl TwitchApi {
 
     /// Fetch ALL Channel Points custom rewards for the broadcaster, marking which ones were
     /// created by our Client ID (`is_manageable = true`, supporting edit/delete/auto-refund).
-    #[allow(dead_code)]
     pub async fn list_all_rewards(
         &self,
         auth: &Mutex<TwitchAuth>,
@@ -418,7 +418,6 @@ impl TwitchApi {
     }
 
     /// Create a brand-new manageable custom reward owned by our Client ID.
-    #[allow(dead_code)]
     pub async fn create_reward(
         &self,
         auth: &Mutex<TwitchAuth>,
@@ -502,7 +501,6 @@ impl TwitchApi {
     }
 
     /// Delete a manageable custom reward created by our Client ID.
-    #[allow(dead_code)]
     pub async fn delete_reward(
         &self,
         auth: &Mutex<TwitchAuth>,

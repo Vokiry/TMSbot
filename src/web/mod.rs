@@ -46,6 +46,12 @@ pub enum ControlCommand {
     AddManual(String),
     BanCurrent,
     SyncReward { title: String, cost: u32 },
+    SelectReward {
+        reward_id: String,
+        title: String,
+        cost: u32,
+        manageable: bool,
+    },
 }
 
 #[derive(Debug, Clone)]
