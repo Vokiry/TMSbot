@@ -19,6 +19,7 @@ use crate::state::{PauseAction, PauseGuard};
 use crate::triggers::obs_ws::{run_obs_session, ObsEvent};
 use crate::triggers::twitch::api::{CustomReward, TwitchApi, DEFAULT_REWARD_PROMPT};
 use crate::triggers::twitch::auth::{effective_client_id, PkceAuthSession, TwitchAuth};
+use crate::triggers::twitch::{normalize_command, normalize_login};
 use crate::web::{start_web_server, ControlCommand, LiveSnapshot, PendingOAuthSlot, WebState};
 
 use slint::{
@@ -250,6 +251,15 @@ fn main() -> Result<(), slint::PlatformError> {
     ui.set_enable_channel_points(cfg.twitch.enable_channel_points);
     ui.set_auto_pause_reward(cfg.twitch.auto_pause_reward);
     ui.set_enable_chat_commands(cfg.twitch.enable_chat_commands);
+    ui.set_sr_command(normalize_command(&cfg.twitch.sr_command).into());
+    ui.set_sr_whitelist_only(cfg.twitch.sr_whitelist_only);
+    ui.set_sr_whitelist_items(ModelRc::from(Rc::new(VecModel::from(
+        cfg.twitch
+            .sr_whitelist
+            .iter()
+            .map(|u| SharedString::from(u.as_str()))
+            .collect::<Vec<_>>(),
+    ))));
     ui.set_allow_text_search(cfg.twitch.allow_text_search);
     ui.set_auto_refund_on_error(cfg.twitch.auto_refund_on_error);
     ui.set_player_volume(cfg.twitch.player_volume as f32);
@@ -1128,6 +1138,93 @@ fn main() -> Result<(), slint::PlatformError> {
         });
     }
 
+    // Whitelist management for free-request chat command (live-synced to running bot)
+    {
+        let shared = Arc::clone(&shared);
+        let config_path = config_path.clone();
+        let tx = web_cmd_tx.clone();
+        let ui_weak = ui.as_weak();
+        ui.on_add_whitelist_user(move || {
+            let Some(ui) = ui_weak.upgrade() else { return };
+            let raw = ui.get_whitelist_input().to_string();
+            let candidates: Vec<String> = raw
+                .split(|c: char| c == ',' || c == ';' || c.is_whitespace())
+                .map(normalize_login)
+                .filter(|s| !s.is_empty())
+                .collect();
+            if candidates.is_empty() {
+                return;
+            }
+            ui.set_whitelist_input("".into());
+
+            let (items, cmd_update) = {
+                let mut st = shared.lock().unwrap();
+                for login in candidates {
+                    if !st.config.twitch.sr_whitelist.iter().any(|u| u == &login) {
+                        st.config.twitch.sr_whitelist.push(login);
+                    }
+                }
+                let _ = st.config.save(&config_path);
+                let items: Vec<SharedString> = st
+                    .config
+                    .twitch
+                    .sr_whitelist
+                    .iter()
+                    .map(|u| SharedString::from(u.as_str()))
+                    .collect();
+                let upd = ControlCommand::UpdateChatRules {
+                    enable_chat_commands: st.config.twitch.enable_chat_commands,
+                    sr_command: st.config.twitch.sr_command.clone(),
+                    sr_whitelist_only: st.config.twitch.sr_whitelist_only,
+                    sr_whitelist: st.config.twitch.sr_whitelist.clone(),
+                };
+                (items, upd)
+            };
+
+            ui.set_sr_whitelist_items(ModelRc::from(Rc::new(VecModel::from(items))));
+            let _ = tx.send(cmd_update);
+        });
+    }
+
+    {
+        let shared = Arc::clone(&shared);
+        let config_path = config_path.clone();
+        let tx = web_cmd_tx.clone();
+        let ui_weak = ui.as_weak();
+        ui.on_remove_whitelist_user(move |idx| {
+            if idx < 0 {
+                return;
+            }
+            let (items, cmd_update) = {
+                let mut st = shared.lock().unwrap();
+                let i = idx as usize;
+                if i < st.config.twitch.sr_whitelist.len() {
+                    st.config.twitch.sr_whitelist.remove(i);
+                    let _ = st.config.save(&config_path);
+                }
+                let items: Vec<SharedString> = st
+                    .config
+                    .twitch
+                    .sr_whitelist
+                    .iter()
+                    .map(|u| SharedString::from(u.as_str()))
+                    .collect();
+                let upd = ControlCommand::UpdateChatRules {
+                    enable_chat_commands: st.config.twitch.enable_chat_commands,
+                    sr_command: st.config.twitch.sr_command.clone(),
+                    sr_whitelist_only: st.config.twitch.sr_whitelist_only,
+                    sr_whitelist: st.config.twitch.sr_whitelist.clone(),
+                };
+                (items, upd)
+            };
+
+            if let Some(ui) = ui_weak.upgrade() {
+                ui.set_sr_whitelist_items(ModelRc::from(Rc::new(VecModel::from(items))));
+            }
+            let _ = tx.send(cmd_update);
+        });
+    }
+
     {
         let tx = web_cmd_tx.clone();
         let shared = Arc::clone(&shared);
@@ -1222,13 +1319,15 @@ fn main() -> Result<(), slint::PlatformError> {
             let enable_cp = ui.get_enable_channel_points();
             let auto_pause_reward = ui.get_auto_pause_reward();
             let enable_chat = ui.get_enable_chat_commands();
+            let sr_command = normalize_command(&ui.get_sr_command());
+            let sr_whitelist_only = ui.get_sr_whitelist_only();
             let allow_search = ui.get_allow_text_search();
             let auto_refund = ui.get_auto_refund_on_error();
             let volume = ui.get_player_volume().clamp(5.0, 100.0) as u8;
 
             let _ = tx.send(ControlCommand::SetVolume(volume));
 
-            let kopuz_path = {
+            let (kopuz_path, chat_rules_cmd) = {
                 let mut st = shared.lock().unwrap();
                 st.config.minimize_to_tray = minimize;
                 st.config.obs.auto_connect = auto_connect;
@@ -1255,17 +1354,30 @@ fn main() -> Result<(), slint::PlatformError> {
                 st.config.twitch.enable_channel_points = enable_cp;
                 st.config.twitch.auto_pause_reward = auto_pause_reward;
                 st.config.twitch.enable_chat_commands = enable_chat;
+                st.config.twitch.sr_command = sr_command.clone();
+                st.config.twitch.sr_whitelist_only = sr_whitelist_only;
                 st.config.twitch.allow_text_search = allow_search;
                 st.config.twitch.auto_refund_on_error = auto_refund;
                 st.config.twitch.player_volume = volume;
                 st.guard
                     .update_thresholds(trigger_db, release_db, Duration::from_secs_f32(delay_sec));
                 let _ = st.config.save(&config_path);
+                let chat_cmd = ControlCommand::UpdateChatRules {
+                    enable_chat_commands: enable_chat,
+                    sr_command,
+                    sr_whitelist_only,
+                    sr_whitelist: st.config.twitch.sr_whitelist.clone(),
+                };
                 (
-                    st.config.media.kopuzctl_path.clone(),
-                    st.config.media.fade_duration_ms,
+                    (
+                        st.config.media.kopuzctl_path.clone(),
+                        st.config.media.fade_duration_ms,
+                    ),
+                    chat_cmd,
                 )
             };
+
+            let _ = tx.send(chat_rules_cmd);
 
             let media = Arc::clone(&media);
             rt.spawn(async move {

@@ -52,6 +52,12 @@ pub enum ControlCommand {
         cost: u32,
         manageable: bool,
     },
+    UpdateChatRules {
+        enable_chat_commands: bool,
+        sr_command: String,
+        sr_whitelist_only: bool,
+        sr_whitelist: Vec<String>,
+    },
 }
 
 #[derive(Debug, Clone)]

@@ -119,6 +119,12 @@ pub struct TwitchConfig {
     pub enable_channel_points: bool,
     pub auto_pause_reward: bool,
     pub enable_chat_commands: bool,
+    /// Chat command for free song requests bypassing Channel Points (default: `"!sr"`).
+    pub sr_command: String,
+    /// When true, only whitelisted chatters (and the broadcaster) can use `sr_command`.
+    pub sr_whitelist_only: bool,
+    /// Lowercase Twitch logins allowed to request tracks via `sr_command` without spending points.
+    pub sr_whitelist: Vec<String>,
     pub allow_text_search: bool,
     pub announce_in_chat: bool,
     pub auto_refund_on_error: bool,
@@ -140,6 +146,9 @@ impl Default for TwitchConfig {
             enable_channel_points: true,
             auto_pause_reward: true,
             enable_chat_commands: true,
+            sr_command: "!sr".to_string(),
+            sr_whitelist_only: true,
+            sr_whitelist: Vec::new(),
             allow_text_search: true,
             announce_in_chat: true,
             auto_refund_on_error: true,
@@ -232,11 +241,17 @@ mod tests {
         let mut custom = def;
         custom.obs.watched_source = "DonatePay".into();
         custom.network.proxy_url = "socks5://127.0.0.1:10808".into();
+        custom.twitch.sr_command = "!free".into();
+        custom.twitch.sr_whitelist_only = true;
+        custom.twitch.sr_whitelist = vec!["friend_one".into(), "vip_two".into()];
         custom.save(&path).expect("save config");
 
         let loaded = AppConfig::load_or_default(&path);
         assert_eq!(loaded.obs.watched_source, "DonatePay");
         assert_eq!(loaded.network.proxy_url, "socks5://127.0.0.1:10808");
+        assert_eq!(loaded.twitch.sr_command, "!free");
+        assert!(loaded.twitch.sr_whitelist_only);
+        assert_eq!(loaded.twitch.sr_whitelist, vec!["friend_one", "vip_two"]);
 
         let _ = fs::remove_dir_all(&dir);
     }

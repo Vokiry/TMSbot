@@ -17,7 +17,9 @@ use crate::triggers::twitch::auth::TwitchAuth;
 use crate::triggers::twitch::eventsub::{
     run_eventsub_loop, TwitchEvent, SUB_CHAT_MESSAGE, SUB_REDEMPTION,
 };
-use crate::triggers::twitch::{parse_chat_command, ChatCommand};
+use crate::triggers::twitch::{
+    can_use_free_sr, is_builtin_tester, normalize_command, parse_chat_command, ChatCommand,
+};
 use crate::web::{ControlCommand, LiveSnapshot, TrackSummary};
 
 use serde_json::json;
@@ -268,6 +270,7 @@ pub async fn run_twitch_bot(
                         red.id,
                         red.reward_id,
                         false,
+                        false,
                     )
                     .await;
                 });
@@ -491,6 +494,10 @@ pub async fn run_twitch_bot(
 
     let mut current_session_id: Option<String> = None;
     let mut redemptions_subscribed = false;
+    let mut enable_chat_commands = config.twitch.enable_chat_commands;
+    let mut sr_command = normalize_command(&config.twitch.sr_command);
+    let mut sr_whitelist_only = config.twitch.sr_whitelist_only;
+    let mut sr_whitelist = config.twitch.sr_whitelist.clone();
 
     let mut hourly_validate = tokio::time::interval(Duration::from_secs(3600));
     hourly_validate.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -602,6 +609,7 @@ pub async fn run_twitch_bot(
                                 query,
                                 String::new(),
                                 String::new(),
+                                true,
                                 true,
                             )
                             .await;
@@ -794,6 +802,24 @@ pub async fn run_twitch_bot(
                         };
                         let _ = ui_tx.send(BotUiUpdate::Status(status));
                     }
+                    ControlCommand::UpdateChatRules {
+                        enable_chat_commands: en,
+                        sr_command: cmd,
+                        sr_whitelist_only: wl_only,
+                        sr_whitelist: wl,
+                    } => {
+                        enable_chat_commands = en;
+                        sr_command = normalize_command(&cmd);
+                        sr_whitelist_only = wl_only;
+                        sr_whitelist = wl;
+                        info!(
+                            "Правила чат-команд обновлены: enabled={}, cmd={}, whitelist_only={}, users={}",
+                            enable_chat_commands,
+                            sr_command,
+                            sr_whitelist_only,
+                            sr_whitelist.len()
+                        );
+                    }
                 }
             }
             Some(ev) = ev_rx.recv() => {
@@ -824,16 +850,15 @@ pub async fn run_twitch_bot(
                                     }
                                 }
                             }
-                            if config.twitch.enable_chat_commands
-                                && let Err(err) = api
-                                    .create_eventsub_subscription(
-                                        &auth,
-                                        SUB_CHAT_MESSAGE,
-                                        "1",
-                                        json!({ "broadcaster_user_id": broadcaster_id, "user_id": broadcaster_id }),
-                                        &session_id,
-                                    )
-                                    .await
+                            if let Err(err) = api
+                                .create_eventsub_subscription(
+                                    &auth,
+                                    SUB_CHAT_MESSAGE,
+                                    "1",
+                                    json!({ "broadcaster_user_id": broadcaster_id, "user_id": broadcaster_id }),
+                                    &session_id,
+                                )
+                                .await
                             {
                                 warn!("Ошибка подписки EventSub на чат: {err}");
                             }
@@ -858,17 +883,29 @@ pub async fn run_twitch_bot(
                                 red.redemption_id,
                                 red.reward_id,
                                 false,
+                                false,
                             )
                             .await;
                         });
                     }
                     TwitchEvent::ChatMessage(msg) => {
-                        if !config.twitch.enable_chat_commands {
+                        let tester = is_builtin_tester(&msg.user_login);
+                        let Some(cmd) = parse_chat_command(&msg.text, &sr_command) else {
                             continue;
-                        }
-                        let Some(cmd) = parse_chat_command(&msg.text) else { continue };
+                        };
                         match cmd {
                             ChatCommand::SongRequest(query) => {
+                                let allowed = tester
+                                    || (enable_chat_commands
+                                        && can_use_free_sr(
+                                            &msg.user_login,
+                                            &broadcaster_login,
+                                            sr_whitelist_only,
+                                            &sr_whitelist,
+                                        ));
+                                if !allowed {
+                                    continue;
+                                }
                                 let ctx = req_ctx.clone();
                                 tokio::spawn(async move {
                                     handle_song_request(
@@ -879,16 +916,17 @@ pub async fn run_twitch_bot(
                                         String::new(),
                                         String::new(),
                                         false,
+                                        tester,
                                     )
                                     .await;
                                 });
                             }
-                            ChatCommand::Skip if msg.is_mod_or_broadcaster => {
+                            ChatCommand::Skip if enable_chat_commands && msg.is_mod_or_broadcaster => {
                                 if let Some(ref tx) = *mpv_ctrl_slot.lock().unwrap() {
                                     let _ = tx.send(MpvControl::Skip);
                                 }
                             }
-                            ChatCommand::NowPlaying => {
+                            ChatCommand::NowPlaying if enable_chat_commands => {
                                 let reply = match overlay_state.lock().unwrap().now_playing.clone() {
                                     Some(t) => format!("🎵 Сейчас играет: {} (заказал {})", t.title, t.requester),
                                     None => "Сейчас играет фоновая музыка.".to_string(),
@@ -900,7 +938,7 @@ pub async fn run_twitch_bot(
                                     api_c.send_chat_message(&auth_c, &bid, &bid, &reply).await;
                                 });
                             }
-                            ChatCommand::Queue => {
+                            ChatCommand::Queue if enable_chat_commands => {
                                 let list: Vec<String> = queue
                                     .lock()
                                     .unwrap()
@@ -922,7 +960,9 @@ pub async fn run_twitch_bot(
                                     api_c.send_chat_message(&auth_c, &bid, &bid, &reply).await;
                                 });
                             }
-                            ChatCommand::Skip => {}
+                            ChatCommand::Skip
+                            | ChatCommand::NowPlaying
+                            | ChatCommand::Queue => {}
                         }
                     }
                     TwitchEvent::Revoked { sub_type, status } => {
@@ -1024,6 +1064,7 @@ fn sync_ui_and_overlay(
     });
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_song_request(
     ctx: RequestContext,
     user_id: String,
@@ -1032,6 +1073,7 @@ async fn handle_song_request(
     redemption_id: String,
     reward_id: String,
     is_manual_streamer: bool,
+    bypass_limits: bool,
 ) {
     let _permit = match ctx.resolve_sem.acquire().await {
         Ok(p) => p,
@@ -1080,7 +1122,7 @@ async fn handle_song_request(
         }
     };
 
-    let parsed = match parse_request_input(&input, ctx.config.twitch.allow_text_search || is_manual_streamer) {
+    let parsed = match parse_request_input(&input, ctx.config.twitch.allow_text_search || is_manual_streamer || bypass_limits) {
         Ok(p) => p,
         Err(reason) => {
             refund_or_reply(reason).await;
@@ -1088,7 +1130,7 @@ async fn handle_song_request(
         }
     };
 
-    if !is_manual_streamer {
+    if !is_manual_streamer && !bypass_limits {
         let check = ctx.queue.lock().unwrap().can_add(&user_id, &parsed.target);
         if let Err(reason) = check {
             refund_or_reply(reason).await;
@@ -1115,7 +1157,7 @@ async fn handle_song_request(
     };
 
     // Post-resolve ban + dedup check on canonical resolved URL (catches duplicate text searches too!)
-    if !is_manual_streamer {
+    if !is_manual_streamer && !bypass_limits {
         let post_check = ctx.queue.lock().unwrap().check_resolved_url(&resolved.url);
         if let Err(reason) = post_check {
             refund_or_reply(reason).await;

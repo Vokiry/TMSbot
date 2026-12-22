@@ -639,6 +639,10 @@ export component AppWindow inherits Window {
     in-out property <bool> enable-channel-points: true;
     in-out property <bool> auto-pause-reward: true;
     in-out property <bool> enable-chat-commands: true;
+    in-out property <string> sr-command: "!sr";
+    in-out property <bool> sr-whitelist-only: true;
+    in-out property <string> whitelist-input: "";
+    in property <[string]> sr-whitelist-items: [];
     in-out property <bool> allow-text-search: true;
     in-out property <bool> auto-refund-on-error: true;
 
@@ -685,6 +689,8 @@ export component AppWindow inherits Window {
     callback select-reward(int);
     callback toggle-reward-enabled(int);
     callback delete-reward(int);
+    callback add-whitelist-user();
+    callback remove-whitelist-user(int);
     callback toggle-pause();
     callback skip-track();
     callback ban-current();
@@ -1813,7 +1819,7 @@ export component AppWindow inherits Window {
                                     HorizontalLayout {
                                         spacing: 16px;
                                         SwissCheckBox {
-                                            text: "Чат-команды (!sr / !skip / !song)";
+                                            text: "Чат-команды (" + sr-command + " / !skip / !song)";
                                             checked <=> enable-chat-commands;
                                             toggled => { settings-changed(); }
                                         }
@@ -1850,6 +1856,203 @@ export component AppWindow inherits Window {
                                                 font-size: 11px;
                                                 color: Palette.subtext1;
                                                 wrap: word-wrap;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            // Cell 02.3: Whitelist Free-Request Command (bypass Channel Points)
+                            Rectangle {
+                                background: Palette.mantle;
+
+                                Rectangle {
+                                    x: 0px;
+                                    y: 0px;
+                                    width: parent.width;
+                                    height: 1px;
+                                    background: Palette.specular-top;
+                                }
+
+                                VerticalLayout {
+                                    padding: 14px;
+                                    spacing: 10px;
+
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        alignment: space-between;
+
+                                        HorizontalLayout {
+                                            spacing: 8px;
+                                            Text {
+                                                text: "[ 03 ]";
+                                                font-family: Palette.font-mono;
+                                                font-size: 11px;
+                                                font-weight: 600;
+                                                color: Palette.sky;
+                                                vertical-alignment: center;
+                                            }
+                                            Text {
+                                                text: "Избранные чаттеры — заказ в обход баллов";
+                                                font-family: Palette.font-sans;
+                                                font-size: 14px;
+                                                font-weight: 700;
+                                                color: Palette.text;
+                                                vertical-alignment: center;
+                                            }
+                                        }
+
+                                        StatusTag {
+                                            text: sr-whitelist-only ? "ТОЛЬКО ВАЙТЛИСТ" : "ДОСТУПНО ВСЕМ";
+                                            accent: sr-whitelist-only ? Palette.sky : Palette.yellow;
+                                            bg: sr-whitelist-only ? Palette.sky-tint : Palette.yellow-tint;
+                                            border-col: sr-whitelist-only ? Palette.sky-border : Palette.yellow-border;
+                                        }
+                                    }
+
+                                    // Command name + Whitelist-only toggle
+                                    HorizontalLayout {
+                                        spacing: 12px;
+                                        alignment: stretch;
+
+                                        VerticalLayout {
+                                            width: 140px;
+                                            spacing: 4px;
+                                            Text {
+                                                text: "КОМАНДА В ЧАТЕ";
+                                                font-family: Palette.font-mono;
+                                                font-size: 9px;
+                                                font-weight: 600;
+                                                color: Palette.overlay1;
+                                            }
+                                            SwissInput {
+                                                mono: true;
+                                                text <=> sr-command;
+                                                placeholder-text: "!sr";
+                                                edited => { settings-changed(); }
+                                            }
+                                        }
+
+                                        VerticalLayout {
+                                            horizontal-stretch: 1;
+                                            spacing: 4px;
+                                            Text {
+                                                text: "РЕЖИМ ДОСТУПА";
+                                                font-family: Palette.font-mono;
+                                                font-size: 9px;
+                                                font-weight: 600;
+                                                color: Palette.overlay1;
+                                            }
+                                            Rectangle {
+                                                height: 30px;
+                                                HorizontalLayout {
+                                                    SwissCheckBox {
+                                                        text: "Только для вайтлиста (и стримера) · остальные за баллы";
+                                                        checked <=> sr-whitelist-only;
+                                                        toggled => { settings-changed(); }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    // Add chatter input row
+                                    HorizontalLayout {
+                                        spacing: 8px;
+
+                                        SwissInput {
+                                            horizontal-stretch: 1;
+                                            mono: true;
+                                            text <=> whitelist-input;
+                                            placeholder-text: "Ник чаттера на Twitch (можно несколько через запятую)...";
+                                            accepted => { add-whitelist-user(); }
+                                        }
+
+                                        SwissButton {
+                                            text: "+ ДОБАВИТЬ";
+                                            variant: "signal";
+                                            clicked => { add-whitelist-user(); }
+                                        }
+                                    }
+
+                                    // Recessed OLED Whitelist Well
+                                    Rectangle {
+                                        background: Palette.oled;
+                                        border-width: 1px;
+                                        border-color: Palette.seam-strong;
+
+                                        VerticalLayout {
+                                            padding: 8px;
+                                            spacing: 6px;
+
+                                            HorizontalLayout {
+                                                spacing: 10px;
+                                                Text {
+                                                    text: "[ ВАЙТЛИСТ КОМАНДЫ " + sr-command + " ]";
+                                                    font-family: Palette.font-mono;
+                                                    font-size: 9px;
+                                                    font-weight: 600;
+                                                    letter-spacing: 0.6px;
+                                                    color: Palette.teal;
+                                                    vertical-alignment: center;
+                                                }
+                                                Text {
+                                                    text: "ЧАТТЕРОВ: " + sr-whitelist-items.length;
+                                                    font-family: Palette.font-mono;
+                                                    font-size: 9px;
+                                                    font-weight: 600;
+                                                    color: Palette.overlay1;
+                                                    vertical-alignment: center;
+                                                }
+                                            }
+
+                                            if sr-whitelist-items.length == 0 : Rectangle {
+                                                min-height: 28px;
+                                                Text {
+                                                    text: sr-whitelist-only
+                                                        ? "Список пуст — команду " + sr-command + " сейчас может использовать только стример."
+                                                        : "Режим вайтлиста выключен — команду " + sr-command + " могут использовать все зрители.";
+                                                    font-family: Palette.font-mono;
+                                                    font-size: 10px;
+                                                    color: Palette.overlay0;
+                                                    wrap: word-wrap;
+                                                    vertical-alignment: center;
+                                                }
+                                            }
+
+                                            if sr-whitelist-items.length > 0 : VerticalLayout {
+                                                spacing: 2px;
+
+                                                for user[idx] in sr-whitelist-items : Rectangle {
+                                                    height: 28px;
+                                                    background: Palette.crust;
+                                                    border-width: 1px;
+                                                    border-color: Palette.seam;
+
+                                                    HorizontalLayout {
+                                                        padding-left: 8px;
+                                                        padding-right: 6px;
+                                                        spacing: 8px;
+
+                                                        Text {
+                                                            horizontal-stretch: 1;
+                                                            text: "@" + user;
+                                                            font-family: Palette.font-mono;
+                                                            font-size: 11px;
+                                                            font-weight: 600;
+                                                            color: Palette.text;
+                                                            vertical-alignment: center;
+                                                            overflow: elide;
+                                                        }
+
+                                                        SwissButton {
+                                                            text: "×";
+                                                            variant: "danger";
+                                                            compact: true;
+                                                            clicked => { remove-whitelist-user(idx); }
+                                                        }
+                                                    }
+                                                }
                                             }
                                         }
                                     }
