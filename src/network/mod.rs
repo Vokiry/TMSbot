@@ -10,6 +10,7 @@ pub mod tls_split;
 use std::net::SocketAddr;
 use std::time::Duration;
 use tokio::net::TcpStream;
+use url::Url;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DetectedProxy {
@@ -58,6 +59,31 @@ pub async fn detect_local_proxies() -> Vec<DetectedProxy> {
     found
 }
 
+/// Check whether a configured proxy URL (`http://...`, `socks5h://...`, etc.) is actually
+/// accepting TCP connections right now (tight 300ms timeout).
+pub async fn is_proxy_reachable(proxy_url: &str) -> bool {
+    let trimmed = proxy_url.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let parsed = Url::parse(trimmed)
+        .or_else(|_| Url::parse(&format!("http://{trimmed}")))
+        .ok();
+    let Some(url) = parsed else {
+        return false;
+    };
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    let Some(port) = url.port_or_known_default() else {
+        return false;
+    };
+
+    tokio::time::timeout(Duration::from_millis(300), TcpStream::connect((host, port)))
+        .await
+        .is_ok_and(|r| r.is_ok())
+}
+
 /// Determine whether a target host should use split-routing proxy in Russia.
 #[allow(dead_code)]
 pub fn requires_split_proxy(host: &str) -> bool {
@@ -92,5 +118,17 @@ mod tests {
         assert!(!requires_split_proxy("rutube.ru"));
         assert!(!requires_split_proxy("api.twitch.tv"));
         assert!(!requires_split_proxy("eventsub.wss.twitch.tv"));
+    }
+
+    #[tokio::test]
+    async fn proxy_reachability_detects_live_and_closed_ports() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        assert!(is_proxy_reachable(&format!("socks5h://{addr}")).await);
+        drop(listener);
+
+        assert!(!is_proxy_reachable(&format!("socks5h://{addr}")).await);
+        assert!(!is_proxy_reachable("").await);
+        assert!(!is_proxy_reachable("not a valid url").await);
     }
 }

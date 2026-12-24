@@ -200,6 +200,9 @@ pub async fn resolve_track(
         && !proxy.trim().is_empty()
     {
         cmd.args(["--proxy", proxy.trim()]);
+    } else {
+        // Explicitly disable proxy so stale OS ALL_PROXY / HTTPS_PROXY env vars never cause Connection refused
+        cmd.args(["--proxy", ""]);
     }
     if let Some(browser) = opts.cookies_browser
         && !browser.trim().is_empty()
@@ -209,6 +212,12 @@ pub async fn resolve_track(
 
     cmd.args(["--", &req.target])
         .env("PATH", prepend_bin_to_path(opts.bin_dir))
+        .env_remove("ALL_PROXY")
+        .env_remove("all_proxy")
+        .env_remove("HTTPS_PROXY")
+        .env_remove("https_proxy")
+        .env_remove("HTTP_PROXY")
+        .env_remove("http_proxy")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -313,6 +322,8 @@ pub async fn resolve_clip_stream(
         && !proxy.trim().is_empty()
     {
         cmd.args(["--proxy", proxy.trim()]);
+    } else {
+        cmd.args(["--proxy", ""]);
     }
     if let Some(browser) = opts.cookies_browser
         && !browser.trim().is_empty()
@@ -322,6 +333,12 @@ pub async fn resolve_clip_stream(
 
     cmd.args(["--", url])
         .env("PATH", prepend_bin_to_path(opts.bin_dir))
+        .env_remove("ALL_PROXY")
+        .env_remove("all_proxy")
+        .env_remove("HTTPS_PROXY")
+        .env_remove("https_proxy")
+        .env_remove("HTTP_PROXY")
+        .env_remove("http_proxy")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());

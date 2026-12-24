@@ -7,6 +7,7 @@
 
 use crate::config::{AppConfig, YoutubeTransportMode};
 use crate::media::MediaController;
+use crate::network::is_proxy_reachable;
 use crate::network::tls_split::TlsSplitProxy;
 use crate::player::bins::{bin_dir, check_engine_status};
 use crate::player::mpv::{play_track, MpvControl, PlayOptions, PlayOutcome, PlaybackProgress};
@@ -132,11 +133,36 @@ pub async fn run_twitch_bot(
         return;
     };
 
-    // 3. Start built-in Userspace TLS-Split proxy if configured for Auto / UserspaceTlsSplit
+    // 3. Resolve effective YouTube/SoundCloud transport:
+    //    In `Auto` mode, verify any saved `proxy_url` is actually accepting connections right now;
+    //    if it is dead/closed (e.g. Hiddify/v2rayN was closed), fall back cleanly to built-in TLS-Split.
+    let saved_proxy = config.network.proxy_url.trim();
+    let auto_use_saved_proxy = if config.network.youtube_transport == YoutubeTransportMode::Auto
+        && !saved_proxy.is_empty()
+    {
+        if is_proxy_reachable(saved_proxy).await {
+            true
+        } else {
+            warn!(
+                "Сохранённый прокси ({saved_proxy}) недоступен — в режиме Auto переключаюсь на встроенный Userspace TLS-Split"
+            );
+            false
+        }
+    } else {
+        false
+    };
+
     let split_proxy = match config.network.youtube_transport {
-        YoutubeTransportMode::UserspaceTlsSplit | YoutubeTransportMode::Auto
-            if config.network.proxy_url.trim().is_empty() =>
-        {
+        YoutubeTransportMode::UserspaceTlsSplit => {
+            match TlsSplitProxy::start(0, config.network.force_ipv4).await {
+                Ok(p) => Some(p),
+                Err(e) => {
+                    warn!("Не удалось запустить встроенный TLS-Split прокси: {e}");
+                    None
+                }
+            }
+        }
+        YoutubeTransportMode::Auto if !auto_use_saved_proxy => {
             match TlsSplitProxy::start(0, config.network.force_ipv4).await {
                 Ok(p) => Some(p),
                 Err(e) => {
@@ -151,14 +177,12 @@ pub async fn run_twitch_bot(
     let effective_proxy: Option<String> = match config.network.youtube_transport {
         YoutubeTransportMode::DirectOnly => None,
         YoutubeTransportMode::LocalProxy => {
-            let p = config.network.proxy_url.trim();
-            (!p.is_empty()).then(|| p.to_string())
+            (!saved_proxy.is_empty()).then(|| saved_proxy.to_string())
         }
         YoutubeTransportMode::UserspaceTlsSplit => split_proxy.as_ref().map(|p| p.http_proxy_url()),
         YoutubeTransportMode::Auto => {
-            let p = config.network.proxy_url.trim();
-            if !p.is_empty() {
-                Some(p.to_string())
+            if auto_use_saved_proxy {
+                Some(saved_proxy.to_string())
             } else {
                 split_proxy.as_ref().map(|s| s.http_proxy_url())
             }

@@ -180,6 +180,8 @@ async fn play_via_mpv_direct(
     }
     if let Some(proxy) = active_proxy {
         ytdl_opts.push(format!("proxy={proxy}"));
+    } else {
+        ytdl_opts.push("proxy=".to_string());
     }
     if let Some(browser) = opts.cookies_browser
         && !browser.trim().is_empty()
@@ -215,6 +217,12 @@ async fn play_via_mpv_direct(
     cmd.arg("--")
         .arg(opts.url)
         .env("PATH", prepend_bin_to_path(opts.bin_dir))
+        .env_remove("ALL_PROXY")
+        .env_remove("all_proxy")
+        .env_remove("HTTPS_PROXY")
+        .env_remove("https_proxy")
+        .env_remove("HTTP_PROXY")
+        .env_remove("http_proxy")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
@@ -318,6 +326,8 @@ async fn play_via_ytdlp_pipe(
     }
     if let Some(proxy) = active_proxy {
         ytdlp_cmd.args(["--proxy", proxy]);
+    } else {
+        ytdlp_cmd.args(["--proxy", ""]);
     }
     if let Some(browser) = opts.cookies_browser
         && !browser.trim().is_empty()
@@ -327,6 +337,12 @@ async fn play_via_ytdlp_pipe(
     ytdlp_cmd
         .args(["--", opts.url])
         .env("PATH", &path_env)
+        .env_remove("ALL_PROXY")
+        .env_remove("all_proxy")
+        .env_remove("HTTPS_PROXY")
+        .env_remove("https_proxy")
+        .env_remove("HTTP_PROXY")
+        .env_remove("http_proxy")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());

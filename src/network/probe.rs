@@ -138,7 +138,7 @@ pub async fn run_youtube_diagnostic(configured_proxy: &str, force_ipv4: bool) ->
 
     let (recommended_mode, verdict) = if direct_ok {
         (
-            YoutubeTransportMode::Auto,
+            YoutubeTransportMode::DirectOnly,
             "YouTube доступен напрямую! Прокси не требуется.",
         )
     } else if split_ok {
