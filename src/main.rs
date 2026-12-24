@@ -1542,7 +1542,7 @@ fn main() -> Result<(), slint::PlatformError> {
     }
 
     // Toggle built-in standalone Twitch Song Request player
-    {
+    let trigger_toggle_bot = {
         let rt = Arc::clone(&rt);
         let shared = Arc::clone(&shared);
         let media = Arc::clone(&media);
@@ -1553,7 +1553,7 @@ fn main() -> Result<(), slint::PlatformError> {
         let tray_weak = tray.as_weak();
         let trigger_refresh_rewards = trigger_refresh_rewards.clone();
 
-        ui.on_toggle_bot(move || {
+        move || {
             {
                 let mut st = shared.lock().unwrap();
                 if let Some(stop_tx) = st.bot_stop_tx.take() {
@@ -1712,8 +1712,9 @@ fn main() -> Result<(), slint::PlatformError> {
                     }
                 }
             });
-        });
-    }
+        }
+    };
+    ui.on_toggle_bot(trigger_toggle_bot.clone());
 
     // Detect local proxies
     {
@@ -1893,6 +1894,10 @@ fn main() -> Result<(), slint::PlatformError> {
 
     if cfg.obs.auto_connect {
         trigger_obs_toggle();
+    }
+
+    if initial_logged_in {
+        trigger_toggle_bot();
     }
 
     tray.show()?;
