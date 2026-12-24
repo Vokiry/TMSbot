@@ -20,7 +20,9 @@ use crate::triggers::obs_ws::{run_obs_session, ObsEvent};
 use crate::triggers::twitch::api::{CustomReward, TwitchApi, DEFAULT_REWARD_PROMPT};
 use crate::triggers::twitch::auth::{effective_client_id, PkceAuthSession, TwitchAuth};
 use crate::triggers::twitch::{normalize_command, normalize_login};
-use crate::web::{start_web_server, ControlCommand, LiveSnapshot, PendingOAuthSlot, WebState};
+use crate::web::{
+    start_web_server, ClipHub, ControlCommand, LiveSnapshot, PendingOAuthSlot, WebState,
+};
 
 use slint::{
     CloseRequestResponse, ComponentHandle, Image, ModelRc, Rgba8Pixel, SharedPixelBuffer,
@@ -201,8 +203,12 @@ fn main() -> Result<(), slint::PlatformError> {
         last_meter_ui_update: Instant::now() - Duration::from_secs(1),
     }));
 
-    // Local HTTP server: OAuth PKCE callback + OBS Custom Dock + Now Playing Overlay
+    // Local HTTP server: OAuth PKCE callback + OBS Custom Dock + Now Playing Overlay + Clip Player
     let overlay_state = Arc::new(Mutex::new(LiveSnapshot::default()));
+    let clip_hub = Arc::new(Mutex::new(ClipHub::new(
+        cfg.twitch.clip_enabled,
+        cfg.twitch.player_volume,
+    )));
     let oauth_slot: PendingOAuthSlot = Arc::new(Mutex::new(None));
     let (web_cmd_tx, mut web_cmd_rx) = mpsc::unbounded_channel();
     {
@@ -219,6 +225,7 @@ fn main() -> Result<(), slint::PlatformError> {
         let port = cfg.http_port;
         let state = WebState {
             snapshot: Arc::clone(&overlay_state),
+            clip_hub: Arc::clone(&clip_hub),
             cmd_tx: web_cmd_tx.clone(),
             oauth_slot: Arc::clone(&oauth_slot),
         };
@@ -263,8 +270,33 @@ fn main() -> Result<(), slint::PlatformError> {
     ui.set_allow_text_search(cfg.twitch.allow_text_search);
     ui.set_auto_refund_on_error(cfg.twitch.auto_refund_on_error);
     ui.set_player_volume(cfg.twitch.player_volume as f32);
+    ui.set_clip_enabled(cfg.twitch.clip_enabled);
     ui.set_dock_url_text(format!("http://localhost:{}/dock", cfg.http_port).into());
     ui.set_overlay_url_text(format!("http://localhost:{}/overlay", cfg.http_port).into());
+    ui.set_clip_url_text(format!("http://localhost:{}/clip", cfg.http_port).into());
+
+    // Lightweight heartbeat observer for OBS Browser Source `/clip` connection badge
+    {
+        let clip_hub_obs = Arc::clone(&clip_hub);
+        let ui_weak = ui.as_weak();
+        rt.spawn(async move {
+            let mut last_connected = false;
+            let mut tick = tokio::time::interval(Duration::from_secs(2));
+            loop {
+                tick.tick().await;
+                let connected = clip_hub_obs.lock().unwrap().is_client_connected();
+                if connected != last_connected {
+                    last_connected = connected;
+                    let ui_w = ui_weak.clone();
+                    let _ = slint::invoke_from_event_loop(move || {
+                        if let Some(ui) = ui_w.upgrade() {
+                            ui.set_clip_client_connected(connected);
+                        }
+                    });
+                }
+            }
+        });
+    }
 
     // Check existing stored Twitch token
     let initial_logged_in = {
@@ -1277,6 +1309,7 @@ fn main() -> Result<(), slint::PlatformError> {
         let media = Arc::clone(&media);
         let rt = Arc::clone(&rt);
         let config_path = config_path.clone();
+        let clip_hub_settings = Arc::clone(&clip_hub);
         let tx = web_cmd_tx.clone();
         let ui_weak = ui.as_weak();
         ui.on_settings_changed(move || {
@@ -1323,9 +1356,19 @@ fn main() -> Result<(), slint::PlatformError> {
             let sr_whitelist_only = ui.get_sr_whitelist_only();
             let allow_search = ui.get_allow_text_search();
             let auto_refund = ui.get_auto_refund_on_error();
+            let clip_enabled = ui.get_clip_enabled();
             let volume = ui.get_player_volume().clamp(5.0, 100.0) as u8;
 
+            {
+                let mut hub = clip_hub_settings.lock().unwrap();
+                hub.clip_enabled = clip_enabled;
+                hub.desired_volume = volume;
+                if !clip_enabled {
+                    hub.clear_any();
+                }
+            }
             let _ = tx.send(ControlCommand::SetVolume(volume));
+            let _ = tx.send(ControlCommand::SetClipEnabled(clip_enabled));
 
             let (kopuz_path, chat_rules_cmd) = {
                 let mut st = shared.lock().unwrap();
@@ -1358,6 +1401,7 @@ fn main() -> Result<(), slint::PlatformError> {
                 st.config.twitch.sr_whitelist_only = sr_whitelist_only;
                 st.config.twitch.allow_text_search = allow_search;
                 st.config.twitch.auto_refund_on_error = auto_refund;
+                st.config.twitch.clip_enabled = clip_enabled;
                 st.config.twitch.player_volume = volume;
                 st.guard
                     .update_thresholds(trigger_db, release_db, Duration::from_secs_f32(delay_sec));
@@ -1547,6 +1591,7 @@ fn main() -> Result<(), slint::PlatformError> {
         let shared = Arc::clone(&shared);
         let media = Arc::clone(&media);
         let overlay_state = Arc::clone(&overlay_state);
+        let clip_hub = Arc::clone(&clip_hub);
         let config_dir = config_dir.clone();
         let config_path = config_path.clone();
         let ui_weak = ui.as_weak();
@@ -1573,6 +1618,7 @@ fn main() -> Result<(), slint::PlatformError> {
                 config_dir.clone(),
                 Arc::clone(&media),
                 Arc::clone(&overlay_state),
+                Arc::clone(&clip_hub),
                 cmd_rx,
                 ui_tx,
                 stop_rx,
@@ -1849,6 +1895,27 @@ fn main() -> Result<(), slint::PlatformError> {
                 let _ = slint::invoke_from_event_loop(move || {
                     if let Some(ui) = ui_w.upgrade() {
                         ui.set_overlay_copy_label("КОПИРОВАТЬ".into());
+                    }
+                });
+            });
+        });
+    }
+    {
+        let rt = Arc::clone(&rt);
+        let ui_weak = ui.as_weak();
+        ui.on_copy_clip_url(move || {
+            let Some(ui) = ui_weak.upgrade() else { return };
+            let url = ui.get_clip_url_text().to_string();
+            let ok = arboard::Clipboard::new()
+                .and_then(|mut cb| cb.set_text(url))
+                .is_ok();
+            ui.set_clip_copy_label(if ok { "СКОПИРОВАНО" } else { "ОШИБКА" }.into());
+            let ui_w = ui_weak.clone();
+            rt.spawn(async move {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(ui) = ui_w.upgrade() {
+                        ui.set_clip_copy_label("КОПИРОВАТЬ".into());
                     }
                 });
             });

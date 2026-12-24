@@ -9,6 +9,7 @@
 
 use crate::player::bins::prepend_bin_to_path;
 use serde_json::Value;
+use std::collections::HashMap;
 use std::path::Path;
 use std::process::Stdio;
 use std::time::Duration;
@@ -263,6 +264,109 @@ pub async fn resolve_track(
         url,
         duration_seconds,
         provider: req.provider,
+    })
+}
+
+#[derive(Debug, Clone)]
+pub struct ResolvedClipStream {
+    pub stream_url: String,
+    pub headers: HashMap<String, String>,
+    pub content_type: String,
+}
+
+const CLIP_FORMAT_SELECTOR: &str = "best[height<=720][vcodec!=none][acodec!=none][ext=mp4][protocol^=http][protocol!=http_dash_segments]/best[height<=720][vcodec!=none][acodec!=none][protocol^=http][protocol!=http_dash_segments]/best[vcodec!=none][acodec!=none][protocol^=http][protocol!=http_dash_segments]/best[acodec!=none][protocol^=http][protocol!=http_dash_segments]";
+
+pub fn mime_for_ext(ext: &str) -> &'static str {
+    match ext.trim().to_ascii_lowercase().as_str() {
+        "mp4" | "m4v" => "video/mp4",
+        "webm" => "video/webm",
+        "ogv" => "video/ogg",
+        "mp3" => "audio/mpeg",
+        "m4a" => "audio/mp4",
+        "ogg" | "opus" => "audio/ogg",
+        _ => "video/mp4",
+    }
+}
+
+/// Resolve a direct progressive HTTP(S) media stream URL + required HTTP headers for OBS CEF `<video>`.
+/// Returns `Err` if only non-progressive (e.g. HLS-only) formats exist, so callers can seamlessly
+/// fall back to `mpv`.
+pub async fn resolve_clip_stream(
+    url: &str,
+    requires_proxy: bool,
+    opts: &ResolveOptions<'_>,
+) -> Result<ResolvedClipStream, String> {
+    let mut cmd = Command::new(opts.yt_dlp_path);
+    cmd.args([
+        "--no-warnings",
+        "--no-playlist",
+        "-j",
+        "-f",
+        CLIP_FORMAT_SELECTOR,
+    ]);
+
+    if opts.force_ipv4 {
+        cmd.arg("-4");
+    }
+    if requires_proxy
+        && let Some(proxy) = opts.proxy_url
+        && !proxy.trim().is_empty()
+    {
+        cmd.args(["--proxy", proxy.trim()]);
+    }
+    if let Some(browser) = opts.cookies_browser
+        && !browser.trim().is_empty()
+    {
+        cmd.args(["--cookies-from-browser", browser.trim()]);
+    }
+
+    cmd.args(["--", url])
+        .env("PATH", prepend_bin_to_path(opts.bin_dir))
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    #[cfg(windows)]
+    {
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    let output = tokio::time::timeout(Duration::from_secs(opts.timeout_secs.max(10)), cmd.output())
+        .await
+        .map_err(|_| "Таймаут получения видеопотока клипа".to_string())?
+        .map_err(|e| format!("Не удалось запустить yt-dlp для клипа: {e}"))?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let short = stderr.lines().last().unwrap_or("нет прогрессивного потока");
+        return Err(format!("Видеопоток недоступен: {short}"));
+    }
+
+    let info: Value = serde_json::from_slice(&output.stdout)
+        .map_err(|_| "yt-dlp вернул некорректный JSON видеопотока".to_string())?;
+
+    let stream_url = info
+        .get("url")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|u| u.starts_with("http://") || u.starts_with("https://"))
+        .ok_or_else(|| "Не найден прямой HTTP-поток для клипа".to_string())?
+        .to_string();
+
+    let mut headers = HashMap::new();
+    if let Some(obj) = info.get("http_headers").and_then(Value::as_object) {
+        for (k, v) in obj {
+            if let Some(val) = v.as_str() {
+                headers.insert(k.clone(), val.to_string());
+            }
+        }
+    }
+
+    let ext = info.get("ext").and_then(Value::as_str).unwrap_or("mp4");
+    Ok(ResolvedClipStream {
+        stream_url,
+        headers,
+        content_type: mime_for_ext(ext).to_string(),
     })
 }
 

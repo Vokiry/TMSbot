@@ -128,6 +128,8 @@ pub struct TwitchConfig {
     pub allow_text_search: bool,
     pub announce_in_chat: bool,
     pub auto_refund_on_error: bool,
+    /// When true, play ordered tracks (video + audio) via OBS Browser Source `/clip` instead of `mpv`.
+    pub clip_enabled: bool,
     pub reward_title: String,
     pub reward_cost: u32,
     pub max_track_seconds: u64,
@@ -152,6 +154,7 @@ impl Default for TwitchConfig {
             allow_text_search: true,
             announce_in_chat: true,
             auto_refund_on_error: true,
+            clip_enabled: false,
             reward_title: "Заказ музыки".to_string(),
             reward_cost: 500,
             max_track_seconds: 360,
@@ -244,6 +247,7 @@ mod tests {
         custom.twitch.sr_command = "!free".into();
         custom.twitch.sr_whitelist_only = true;
         custom.twitch.sr_whitelist = vec!["friend_one".into(), "vip_two".into()];
+        custom.twitch.clip_enabled = true;
         custom.save(&path).expect("save config");
 
         let loaded = AppConfig::load_or_default(&path);
@@ -252,6 +256,7 @@ mod tests {
         assert_eq!(loaded.twitch.sr_command, "!free");
         assert!(loaded.twitch.sr_whitelist_only);
         assert_eq!(loaded.twitch.sr_whitelist, vec!["friend_one", "vip_two"]);
+        assert!(loaded.twitch.clip_enabled);
 
         let _ = fs::remove_dir_all(&dir);
     }

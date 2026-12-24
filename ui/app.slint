@@ -656,8 +656,12 @@ export component AppWindow inherits Window {
     in property <[string]> queue-items: [];
     in property <string> dock-url-text: "http://localhost:17455/dock";
     in property <string> overlay-url-text: "http://localhost:17455/overlay";
+    in property <string> clip-url-text: "http://localhost:17455/clip";
     in property <string> dock-copy-label: "КОПИРОВАТЬ";
     in property <string> overlay-copy-label: "КОПИРОВАТЬ";
+    in property <string> clip-copy-label: "КОПИРОВАТЬ";
+    in-out property <bool> clip-enabled: false;
+    in property <bool> clip-client-connected: false;
 
     // YouTube / RU Network & Engine state
     in-out property <int> youtube-transport-index: 0;
@@ -699,6 +703,7 @@ export component AppWindow inherits Window {
     callback add-manual-track();
     callback copy-dock-url();
     callback copy-overlay-url();
+    callback copy-clip-url();
     callback update-engine();
 
     // Outer Chassis Padding (4px spatial grid)
@@ -1341,6 +1346,61 @@ export component AppWindow inherits Window {
                                             variant: "ghost";
                                             compact: true;
                                             clicked => { copy-overlay-url(); }
+                                        }
+                                    }
+                                }
+
+                                // OBS Browser Source Clip Player Toggle & Conditional Copyable URL
+                                Rectangle {
+                                    background: Palette.oled;
+                                    border-width: 1px;
+                                    border-color: clip-enabled ? Palette.teal-border : Palette.seam;
+
+                                    VerticalLayout {
+                                        padding-left: 10px;
+                                        padding-right: 8px;
+                                        padding-top: 6px;
+                                        padding-bottom: 6px;
+                                        spacing: 6px;
+
+                                        HorizontalLayout {
+                                            alignment: space-between;
+                                            spacing: 8px;
+
+                                            SwissCheckBox {
+                                                text: "Вывод клипа трека в OBS (Browser Source)";
+                                                checked <=> clip-enabled;
+                                                toggled => { settings-changed(); }
+                                            }
+
+                                            if clip-enabled : StatusTag {
+                                                text: clip-client-connected ? "OBS CLIP ПОДКЛЮЧЁН" : "ОЖИДАНИЕ OBS CLIP";
+                                                accent: clip-client-connected ? Palette.green : Palette.yellow;
+                                                bg: clip-client-connected ? Palette.green-tint : Palette.yellow-tint;
+                                                border-col: clip-client-connected ? Palette.green-border : Palette.yellow-border;
+                                            }
+                                        }
+
+                                        if clip-enabled : HorizontalLayout {
+                                            spacing: 8px;
+
+                                            Text {
+                                                horizontal-stretch: 1;
+                                                text: "CLIP: " + clip-url-text;
+                                                font-family: Palette.font-mono;
+                                                font-size: 10px;
+                                                font-weight: 600;
+                                                color: Palette.teal;
+                                                vertical-alignment: center;
+                                                overflow: elide;
+                                            }
+
+                                            SwissButton {
+                                                text: clip-copy-label;
+                                                variant: "signal";
+                                                compact: true;
+                                                clicked => { copy-clip-url(); }
+                                            }
                                         }
                                     }
                                 }

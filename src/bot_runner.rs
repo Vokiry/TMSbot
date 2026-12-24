@@ -11,7 +11,9 @@ use crate::network::tls_split::TlsSplitProxy;
 use crate::player::bins::{bin_dir, check_engine_status};
 use crate::player::mpv::{play_track, MpvControl, PlayOptions, PlayOutcome, PlaybackProgress};
 use crate::player::queue::{QueueLimits, QueuedTrack, RequestQueue};
-use crate::player::resolver::{parse_request_input, resolve_track, ResolveOptions};
+use crate::player::resolver::{
+    parse_request_input, resolve_clip_stream, resolve_track, ResolveOptions, ResolvedClipStream,
+};
 use crate::triggers::twitch::api::{TwitchApi, DEFAULT_REWARD_PROMPT};
 use crate::triggers::twitch::auth::TwitchAuth;
 use crate::triggers::twitch::eventsub::{
@@ -20,7 +22,7 @@ use crate::triggers::twitch::eventsub::{
 use crate::triggers::twitch::{
     can_use_free_sr, is_builtin_tester, normalize_command, parse_chat_command, ChatCommand,
 };
-use crate::web::{ControlCommand, LiveSnapshot, TrackSummary};
+use crate::web::{ClipEvent, ClipHub, ControlCommand, LiveSnapshot, TrackSummary};
 
 use serde_json::json;
 use std::path::PathBuf;
@@ -83,6 +85,7 @@ pub async fn run_twitch_bot(
     config_dir: PathBuf,
     media: Arc<tokio::sync::Mutex<MediaController>>,
     overlay_state: Arc<Mutex<LiveSnapshot>>,
+    clip_hub: Arc<Mutex<ClipHub>>,
     mut control_rx: mpsc::UnboundedReceiver<ControlCommand>,
     ui_tx: mpsc::UnboundedSender<BotUiUpdate>,
     mut stop_rx: oneshot::Receiver<()>,
@@ -225,6 +228,12 @@ pub async fn run_twitch_bot(
 
     let wake_player = Arc::new(Notify::new());
     let live_volume = Arc::new(AtomicU8::new(config.twitch.player_volume.clamp(10, 100)));
+    let clip_enabled = Arc::new(AtomicBool::new(config.twitch.clip_enabled));
+    {
+        let mut hub = clip_hub.lock().unwrap();
+        hub.clip_enabled = config.twitch.clip_enabled;
+        hub.desired_volume = config.twitch.player_volume.clamp(10, 100);
+    }
     let mpv_ctrl_slot: Arc<Mutex<Option<mpsc::UnboundedSender<MpvControl>>>> =
         Arc::new(Mutex::new(None));
     let (play_stop_tx, mut play_stop_rx) = oneshot::channel::<()>();
@@ -285,6 +294,8 @@ pub async fn run_twitch_bot(
         let wake_player = Arc::clone(&wake_player);
         let mpv_ctrl_slot = Arc::clone(&mpv_ctrl_slot);
         let live_volume = Arc::clone(&live_volume);
+        let clip_enabled = Arc::clone(&clip_enabled);
+        let clip_hub = Arc::clone(&clip_hub);
         let media = Arc::clone(&media);
         let api = Arc::clone(&api);
         let auth = Arc::clone(&auth);
@@ -413,13 +424,20 @@ pub async fn run_twitch_bot(
                 let result = tokio::select! {
                     _ = &mut play_stop_rx => {
                         let _ = mpv_tx.send(MpvControl::Skip);
+                        clip_hub.lock().unwrap().clear_any();
                         if let Some(pid) = paused_player_id.take() {
                             media.lock().await.resume(&pid).await;
                         }
                         prog_task.abort();
                         break;
                     }
-                    res = play_track(&play_opts, mpv_rx, prog_tx) => res,
+                    res = play_track_with_optional_clip(
+                        &play_opts,
+                        &clip_enabled,
+                        &clip_hub,
+                        mpv_rx,
+                        prog_tx,
+                    ) => res,
                 };
 
                 *mpv_ctrl_slot.lock().unwrap() = None;
@@ -820,6 +838,17 @@ pub async fn run_twitch_bot(
                             sr_whitelist.len()
                         );
                     }
+                    ControlCommand::SetClipEnabled(enabled) => {
+                        clip_enabled.store(enabled, Ordering::Relaxed);
+                        {
+                            let mut hub = clip_hub.lock().unwrap();
+                            hub.clip_enabled = enabled;
+                            if !enabled {
+                                hub.clear_any();
+                            }
+                        }
+                        info!("Режим вывода клипа в OBS: {}", if enabled { "ВКЛ" } else { "ВЫКЛ" });
+                    }
                 }
             }
             Some(ev) = ev_rx.recv() => {
@@ -1002,6 +1031,7 @@ pub async fn run_twitch_bot(
 
     let _ = es_stop_tx.send(());
     let _ = play_stop_tx.send(());
+    clip_hub.lock().unwrap().clear_any();
     let _ = playback_task.await;
     if let Some(p) = split_proxy {
         p.stop();
@@ -1016,6 +1046,187 @@ pub async fn run_twitch_bot(
     }
     let _ = ui_tx.send(BotUiUpdate::Running(false));
     let _ = ui_tx.send(BotUiUpdate::Status("Бот остановлен (награда на паузе)".into()));
+}
+
+/// Route playback to either OBS Browser Source `/clip` (video + audio via `<video>`) when
+/// `clip_enabled` is ON and OBS `/clip` has an active heartbeat, or headless `mpv` (audio-only).
+/// Automatically falls back to `mpv` if no progressive stream is available or if CEF fails to start.
+async fn play_track_with_optional_clip(
+    opts: &PlayOptions<'_>,
+    clip_enabled: &AtomicBool,
+    clip_hub: &Mutex<ClipHub>,
+    mut ctrl_rx: mpsc::UnboundedReceiver<MpvControl>,
+    progress_tx: mpsc::UnboundedSender<PlaybackProgress>,
+) -> Result<PlayOutcome, String> {
+    let want_clip = clip_enabled.load(Ordering::Relaxed);
+    let obs_ready = want_clip && clip_hub.lock().unwrap().is_client_connected();
+
+    if obs_ready {
+        let resolve_opts = ResolveOptions {
+            yt_dlp_path: opts.yt_dlp_path,
+            bin_dir: opts.bin_dir,
+            proxy_url: opts.proxy_url,
+            force_ipv4: opts.force_ipv4,
+            cookies_browser: opts.cookies_browser,
+            timeout_secs: 20,
+        };
+
+        match resolve_clip_stream(opts.url, opts.requires_proxy, &resolve_opts).await {
+            Ok(stream) => {
+                match play_via_cef_clip(
+                    opts,
+                    stream,
+                    clip_enabled,
+                    clip_hub,
+                    &mut ctrl_rx,
+                    &progress_tx,
+                )
+                .await
+                {
+                    Ok(outcome) => return Ok(outcome),
+                    Err((cef_err, started_playing)) => {
+                        if started_playing {
+                            return Err(cef_err);
+                        }
+                        warn!(
+                            "OBS /clip не смог запустить '{}' ({cef_err}) — проигрываю через mpv",
+                            opts.title
+                        );
+                    }
+                }
+            }
+            Err(err) => {
+                warn!(
+                    "Видеопоток для '{}' недоступен ({err}) — проигрываю через mpv",
+                    opts.title
+                );
+            }
+        }
+    } else if want_clip {
+        info!(
+            "Режим клипа включён, но /clip в OBS не открыт — проигрываю '{}' через mpv",
+            opts.title
+        );
+    }
+
+    play_track(opts, ctrl_rx, progress_tx).await
+}
+
+/// Drive playback of a single track inside OBS Browser Source `/clip` (video + audio, no `mpv`).
+/// Returns `Err((reason, started_playing))` so startup failures can seamlessly fall back to `mpv`.
+async fn play_via_cef_clip(
+    opts: &PlayOptions<'_>,
+    stream: ResolvedClipStream,
+    clip_enabled: &AtomicBool,
+    clip_hub: &Mutex<ClipHub>,
+    ctrl_rx: &mut mpsc::UnboundedReceiver<MpvControl>,
+    progress_tx: &mpsc::UnboundedSender<PlaybackProgress>,
+) -> Result<PlayOutcome, (String, bool)> {
+    let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
+    let proxy_for_stream = opts
+        .requires_proxy
+        .then_some(opts.proxy_url)
+        .flatten()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+
+    let seq = clip_hub.lock().unwrap().start_clip(
+        stream.stream_url,
+        stream.headers,
+        stream.content_type,
+        proxy_for_stream,
+        opts.volume,
+        ev_tx,
+    );
+
+    info!("OBS /clip старт (#{seq}): '{}' ({})", opts.title, opts.url);
+
+    let mut started_playing = false;
+    let mut disconnected_ticks = 0u32;
+    let mut start_wait_ticks = 0u32;
+    let mut watchdog = tokio::time::interval(Duration::from_secs(1));
+
+    let outcome = loop {
+        tokio::select! {
+            maybe_ctrl = ctrl_rx.recv() => {
+                match maybe_ctrl {
+                    Some(MpvControl::Skip) | None => {
+                        info!("OBS /clip пропущен (#{seq}): '{}'", opts.title);
+                        break Ok(PlayOutcome::Skipped);
+                    }
+                    Some(MpvControl::TogglePause) => {
+                        let mut hub = clip_hub.lock().unwrap();
+                        hub.desired_paused = !hub.desired_paused;
+                    }
+                    Some(MpvControl::SetVolume(v)) => {
+                        let mut hub = clip_hub.lock().unwrap();
+                        hub.desired_volume = v.clamp(5, 100);
+                    }
+                }
+            }
+            maybe_ev = ev_rx.recv() => {
+                let Some(ev) = maybe_ev else {
+                    break Ok(PlayOutcome::Skipped);
+                };
+                match ev {
+                    ClipEvent::Progress {
+                        seq: ev_seq,
+                        elapsed_seconds,
+                        duration_seconds,
+                        paused,
+                    } if ev_seq == seq => {
+                        if elapsed_seconds > 0 || duration_seconds.is_some() {
+                            started_playing = true;
+                        }
+                        let _ = progress_tx.send(PlaybackProgress {
+                            elapsed_seconds,
+                            duration_seconds,
+                            paused,
+                        });
+                    }
+                    ClipEvent::Ended { seq: ev_seq } if ev_seq == seq => {
+                        info!("OBS /clip завершил трек (#{seq}): '{}'", opts.title);
+                        break Ok(PlayOutcome::Finished);
+                    }
+                    ClipEvent::Error {
+                        seq: ev_seq,
+                        message,
+                    } if ev_seq == seq => {
+                        warn!("OBS /clip ошибка (#{seq}) для '{}': {message}", opts.title);
+                        break Err((message, started_playing));
+                    }
+                    _ => {}
+                }
+            }
+            _ = watchdog.tick() => {
+                if !clip_enabled.load(Ordering::Relaxed) {
+                    info!("Режим клипа выключен во время трека (#{seq}) — останавливаю клип");
+                    break Ok(PlayOutcome::Skipped);
+                }
+                let connected = clip_hub.lock().unwrap().is_client_connected();
+                if !connected {
+                    disconnected_ticks += 1;
+                    if disconnected_ticks >= 8 {
+                        warn!("OBS /clip отключился во время воспроизведения (#{seq})");
+                        break Err(("OBS Browser Source /clip был закрыт".to_string(), started_playing));
+                    }
+                } else {
+                    disconnected_ticks = 0;
+                }
+                if !started_playing {
+                    start_wait_ticks += 1;
+                    if start_wait_ticks >= 18 {
+                        warn!("OBS /clip не начал воспроизведение за 18с (#{seq})");
+                        break Err(("Таймаут старта видео в OBS /clip".to_string(), false));
+                    }
+                }
+            }
+        }
+    };
+
+    clip_hub.lock().unwrap().clear_clip(seq);
+    outcome
 }
 
 fn sync_ui_and_overlay(
