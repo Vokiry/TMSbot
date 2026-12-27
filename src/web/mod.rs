@@ -27,6 +27,7 @@ pub struct TrackSummary {
     pub requester: String,
     pub provider: String,
     pub duration_seconds: Option<u64>,
+    pub with_clip: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Default)]
@@ -49,16 +50,22 @@ pub enum ControlCommand {
     ClearQueue,
     AddManual(String),
     BanCurrent,
-    SyncReward { title: String, cost: u32 },
+    SyncReward {
+        title: String,
+        cost: u32,
+        for_clip: bool,
+    },
     SelectReward {
         reward_id: String,
         title: String,
         cost: u32,
         manageable: bool,
+        for_clip: bool,
     },
     UpdateChatRules {
         enable_chat_commands: bool,
         sr_command: String,
+        sr_clip_command: String,
         sr_whitelist_only: bool,
         sr_whitelist: Vec<String>,
     },
@@ -169,6 +176,7 @@ pub struct WebState {
     pub snapshot: Arc<Mutex<LiveSnapshot>>,
     pub clip_hub: Arc<Mutex<ClipHub>>,
     pub cmd_tx: mpsc::UnboundedSender<ControlCommand>,
+    pub focus_tx: mpsc::UnboundedSender<()>,
     pub oauth_slot: PendingOAuthSlot,
 }
 
@@ -225,6 +233,8 @@ pub fn build_router(state: WebState) -> Router {
         .route("/clip", get(clip_page))
         .route("/fonts/fonts.css", get(fonts_css))
         .route("/fonts/{name}", get(font_file))
+        .route("/api/ping", get(api_ping))
+        .route("/api/focus", post(api_focus))
         .route("/api/state", get(api_state))
         .route("/api/clip/state", get(api_clip_state))
         .route("/api/clip/stream", get(api_clip_stream))
@@ -277,20 +287,30 @@ async fn oauth_callback(State(st): State<WebState>, Query(q): Query<OAuthQuery>)
         .or_else(|| q.error.clone());
     let ok = q.code.is_some() && err_msg.is_none();
 
-    if let Some(tx) = st.oauth_slot.lock().unwrap().take() {
-        let _ = tx.send(OAuthCallbackResult {
+    let delivered = if let Some(tx) = st.oauth_slot.lock().unwrap().take() {
+        tx.send(OAuthCallbackResult {
             code: q.code,
             state: q.state,
             error: err_msg.clone(),
-        });
-    }
+        })
+        .is_ok()
+    } else {
+        false
+    };
 
-    let (badge, accent, title, desc) = if ok {
+    let (badge, accent, title, desc) = if ok && delivered {
         (
             "AUTH OK",
             "#a6e3a1",
             "Авторизация Twitch завершена",
-            "Токен получен и сохранён. Эту вкладку можно закрыть и вернуться в Twitch Music Stack.",
+            "Токен получен и сохранён. Эту вкладку можно закрыть и вернуться в TMSbot.",
+        )
+    } else if ok {
+        (
+            "AUTH WARNING",
+            "#f9e2af",
+            "Коллбэк не доставлен в активное окно",
+            "Окно входа TMSbot не ожидало этот ответ (возможно, была открыта старая копия в трее или сессия устарела). Закройте лишние копии TMSbot и нажмите «Войти через Twitch» ещё раз.",
         )
     } else {
         (
@@ -306,7 +326,7 @@ async fn oauth_callback(State(st): State<WebState>, Query(q): Query<OAuthQuery>)
 <html lang="ru">
 <head>
 <meta charset="utf-8">
-<title>Twitch Music Stack — OAuth</title>
+<title>TMSbot — OAuth</title>
 <link rel="stylesheet" href="/fonts/fonts.css">
 <style>
   * {{ box-sizing:border-box; margin:0; padding:0; border-radius:0; }}
@@ -327,6 +347,18 @@ async fn oauth_callback(State(st): State<WebState>, Query(q): Query<OAuthQuery>)
 </body>
 </html>"#
     ))
+}
+
+async fn api_ping() -> Json<serde_json::Value> {
+    Json(serde_json::json!({
+        "app": "tmsbot",
+        "version": env!("CARGO_PKG_VERSION"),
+    }))
+}
+
+async fn api_focus(State(st): State<WebState>) -> Json<serde_json::Value> {
+    let _ = st.focus_tx.send(());
+    Json(serde_json::json!({ "ok": true }))
 }
 
 async fn api_state(State(st): State<WebState>) -> Json<LiveSnapshot> {
@@ -643,7 +675,7 @@ const DOCK_HTML: &str = r#"<!doctype html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Twitch Music Stack — OBS Dock</title>
+<title>TMSbot — OBS Dock</title>
 <link rel="stylesheet" href="/fonts/fonts.css">
 <style>
   :root {
@@ -702,11 +734,6 @@ const DOCK_HTML: &str = r#"<!doctype html>
   .cell { position: relative; background: linear-gradient(180deg, #1b1b2a 0%, #151521 100%); box-shadow: inset 0 1px 0 var(--specular); padding: 12px; }
   .cell--header { background: var(--panel); padding: 10px 12px; display: flex; align-items: center; justify-content: space-between; gap: 8px; }
   .brand { display: inline-flex; align-items: center; gap: 8px; min-width: 0; }
-  .brand-emblem { width: 22px; height: 22px; background: var(--oled); border: 1px solid var(--seam-strong); display: inline-flex; align-items: flex-end; justify-content: center; gap: 2px; padding: 4px; flex-shrink: 0; }
-  .brand-emblem i { display: block; width: 3px; }
-  .brand-emblem i:nth-child(1) { height: 7px; background: var(--sky); }
-  .brand-emblem i:nth-child(2) { height: 12px; background: var(--teal); }
-  .brand-emblem i:nth-child(3) { height: 9px; background: var(--mauve); }
   .brand-title { font-family: var(--font-mono); font-size: 11px; font-weight: 700; letter-spacing: 0.07em; color: var(--text); white-space: nowrap; }
   .status-group { display: inline-flex; align-items: center; gap: 6px; flex-shrink: 0; }
 
@@ -799,8 +826,7 @@ const DOCK_HTML: &str = r#"<!doctype html>
 
     <header class="cell cell--header">
       <div class="brand">
-        <span class="brand-emblem" aria-hidden="true"><i></i><i></i><i></i></span>
-        <span class="brand-title">MUSIC STACK</span>
+        <span class="brand-title">TMSBOT</span>
       </div>
       <div class="status-group">
         <span id="obs-badge" class="tag"><span class="lamp"></span>OBS</span>
@@ -905,7 +931,7 @@ async function refresh() {
       const timeStr = dur ? `${fmtDur(s.elapsed_seconds)} / ${fmtDur(dur)}` : fmtDur(s.elapsed_seconds);
       subEl.innerHTML = `<span>ЗАКАЗ:</span><span class="req">@${esc(s.now_playing.requester)}</span>` +
         (timeStr ? `<span class="sep">/</span><span class="dur">${timeStr}</span>` : '');
-      provEl.textContent = (s.now_playing.provider || 'MEDIA').toUpperCase();
+      provEl.textContent = (s.now_playing.with_clip ? 'CLIP · ' : '') + (s.now_playing.provider || 'MEDIA').toUpperCase();
       provEl.className = 'tag tag--teal';
       eqEl.classList.toggle('is-playing', !s.player_paused);
       const pct = dur > 0 ? Math.min(100, (s.elapsed_seconds / dur) * 100) : 0;
@@ -930,7 +956,7 @@ async function refresh() {
           const idx = String(i + 1).padStart(2, '0');
           return `<li class="queue-item">` +
             `<span class="queue-idx">#${idx}</span>` +
-            `<span class="queue-track" title="${esc(t.title)}">${esc(t.title)}</span>` +
+            `<span class="queue-track" title="${esc(t.title)}">${t.with_clip ? '[CLIP] ' : ''}${esc(t.title)}</span>` +
             `<span class="queue-meta">@${esc(t.requester)}</span>` +
             `<button class="queue-rm" title="Удалить и вернуть баллы" onclick="post('/api/remove/${i}')">&times;</button>` +
             `</li>`;
@@ -949,7 +975,7 @@ const OVERLAY_HTML: &str = r#"<!doctype html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Twitch Music Stack — Broadcast Overlay</title>
+<title>TMSbot — Broadcast Overlay</title>
 <link rel="stylesheet" href="/fonts/fonts.css">
 <style>
   :root {
@@ -1074,7 +1100,7 @@ async function refresh() {
         ? '[ <b>PAUSED</b> ]'
         : '[ <b>NOW PLAYING</b> ]';
       document.getElementById('title').textContent = s.now_playing.title;
-      document.getElementById('provider').textContent = (s.now_playing.provider || 'MEDIA').toUpperCase();
+      document.getElementById('provider').textContent = (s.now_playing.with_clip ? 'CLIP · ' : '') + (s.now_playing.provider || 'MEDIA').toUpperCase();
       document.getElementById('q-chip').textContent = s.queue.length ? `+${s.queue.length} ОЧЕРЕДЬ` : '';
 
       const dur = s.now_playing.duration_seconds;
@@ -1110,7 +1136,7 @@ const CLIP_HTML: &str = r#"<!doctype html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Twitch Music Stack — Clip Player</title>
+<title>TMSbot — Clip Player</title>
 <style>
   * { box-sizing: border-box; margin: 0; padding: 0; }
   html, body {

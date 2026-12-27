@@ -47,6 +47,9 @@ pub struct QueuedTrack {
     pub redemption_id: String,
     pub reward_id: String,
     pub redeemed_at: u64,
+    /// When true, play video + audio in OBS Browser Source `/clip`; otherwise audio-only via `mpv`.
+    #[serde(default)]
+    pub with_clip: bool,
 }
 
 #[derive(Debug, Default)]
@@ -232,6 +235,7 @@ mod tests {
             redemption_id: "red-1".into(),
             reward_id: "rew-1".into(),
             redeemed_at: now_unix(),
+            with_clip: false,
         }
     }
 

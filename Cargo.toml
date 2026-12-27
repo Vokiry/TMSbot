@@ -1,8 +1,8 @@
 [package]
-name = "twitch-musicbot"
-version = "0.2.0"
+name = "tmsbot"
+version = "0.3.0"
 edition = "2024"
-description = "Lightweight native streamer companion for auto-pausing background music and RU-resilient Twitch song requests"
+description = "TMSbot — native streamer companion for auto-pausing background music and RU-resilient Twitch song requests"
 license = "MIT"
 rust-version = "1.95"
 
@@ -37,6 +37,7 @@ windows = { version = "0.101", features = [
     "Win32_System_Com_StructuredStorage",
     "Win32_System_Threading",
     "Win32_System_Variant",
+    "Win32_UI_WindowsAndMessaging",
 ] }
 
 [target.'cfg(target_os = "linux")'.dependencies]

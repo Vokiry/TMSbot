@@ -1,4 +1,4 @@
-//! Native Rust + Slint entry point for Twitch Music Stack.
+//! Native Rust + Slint entry point for TMSbot.
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
@@ -19,7 +19,7 @@ use crate::state::{PauseAction, PauseGuard};
 use crate::triggers::obs_ws::{run_obs_session, ObsEvent};
 use crate::triggers::twitch::api::{CustomReward, TwitchApi, DEFAULT_REWARD_PROMPT};
 use crate::triggers::twitch::auth::{effective_client_id, PkceAuthSession, TwitchAuth};
-use crate::triggers::twitch::{normalize_command, normalize_login};
+use crate::triggers::twitch::{normalize_clip_command, normalize_command, normalize_login};
 use crate::web::{
     start_web_server, ClipHub, ControlCommand, LiveSnapshot, PendingOAuthSlot, WebState,
 };
@@ -51,7 +51,11 @@ struct SharedRuntime {
     last_meter_ui_update: Instant,
 }
 
-fn build_reward_rows(rewards: &[CustomReward], selected_id: &str) -> Vec<RewardRow> {
+fn build_reward_rows(
+    rewards: &[CustomReward],
+    selected_audio_id: &str,
+    selected_clip_id: &str,
+) -> Vec<RewardRow> {
     rewards
         .iter()
         .map(|r| RewardRow {
@@ -61,7 +65,8 @@ fn build_reward_rows(rewards: &[CustomReward], selected_id: &str) -> Vec<RewardR
             manageable: r.is_manageable,
             enabled: r.is_enabled,
             paused: r.is_paused,
-            selected: !selected_id.is_empty() && r.id == selected_id,
+            selected: !selected_audio_id.is_empty() && r.id == selected_audio_id,
+            selected_clip: !selected_clip_id.is_empty() && r.id == selected_clip_id,
             needs_input: r.is_user_input_required,
         })
         .collect()
@@ -146,11 +151,75 @@ fn graceful_shutdown(rt: &tokio::runtime::Runtime, shared: &Arc<Mutex<SharedRunt
     }
 }
 
+/// Check whether another TMSbot instance is already listening on `127.0.0.1:port`.
+/// If found, sends `POST /api/focus` so the existing window pops back from the tray/taskbar.
+fn focus_existing_instance(rt: &tokio::runtime::Runtime, port: u16) -> bool {
+    rt.block_on(async move {
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_millis(450))
+            .build()
+            .ok()?;
+        let resp = client
+            .get(format!("http://127.0.0.1:{port}/api/ping"))
+            .send()
+            .await
+            .ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        let body: serde_json::Value = resp.json().await.ok()?;
+        if body.get("app").and_then(|v| v.as_str()) == Some("tmsbot") {
+            let _ = client
+                .post(format!("http://127.0.0.1:{port}/api/focus"))
+                .send()
+                .await;
+            Some(())
+        } else {
+            None
+        }
+    })
+    .is_some()
+}
+
+/// Notify the user that TMSbot is already open (hidden in tray or minimized) before exiting.
+fn notify_already_running() {
+    #[cfg(windows)]
+    {
+        use windows::core::PCWSTR;
+        use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONINFORMATION, MB_OK};
+
+        let title: Vec<u16> = "TMSbot\0".encode_utf16().collect();
+        let body: Vec<u16> = "TMSbot уже запущен.\n\nОкно программы восстановлено (проверьте системный трей или панель задач).\0"
+            .encode_utf16()
+            .collect();
+        unsafe {
+            MessageBoxW(
+                None,
+                PCWSTR(body.as_ptr()),
+                PCWSTR(title.as_ptr()),
+                MB_OK | MB_ICONINFORMATION,
+            );
+        }
+    }
+
+    #[cfg(not(windows))]
+    {
+        warn!("TMSbot уже запущен — отправлен сигнал восстановления окна в открытую копию.");
+        let _ = std::process::Command::new("notify-send")
+            .args([
+                "TMSbot",
+                "TMSbot уже запущен — окно восстановлено из трея/свёрнутого состояния.",
+            ])
+            .status();
+    }
+}
+
 fn main() -> Result<(), slint::PlatformError> {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "twitch_musicbot=info".into()),
+                .unwrap_or_else(|_| "tmsbot=info".into()),
         )
         .init();
 
@@ -166,6 +235,12 @@ fn main() -> Result<(), slint::PlatformError> {
     let state_file = config_dir.join("paused_by_us.json");
     let token_path = config_dir.join("tokens.json");
     let cfg = AppConfig::load_or_default(&config_path);
+
+    // Single-instance guard: restore existing window & alert user instead of colliding on port 17455
+    if focus_existing_instance(&rt, cfg.http_port) {
+        notify_already_running();
+        return Ok(());
+    }
 
     let media = Arc::new(tokio::sync::Mutex::new(MediaController::new(
         cfg.media.kopuzctl_path.clone(),
@@ -211,6 +286,7 @@ fn main() -> Result<(), slint::PlatformError> {
     )));
     let oauth_slot: PendingOAuthSlot = Arc::new(Mutex::new(None));
     let (web_cmd_tx, mut web_cmd_rx) = mpsc::unbounded_channel();
+    let (focus_tx, mut focus_rx) = mpsc::unbounded_channel::<()>();
     {
         let shared_bridge = Arc::clone(&shared);
         rt.spawn(async move {
@@ -227,6 +303,7 @@ fn main() -> Result<(), slint::PlatformError> {
             snapshot: Arc::clone(&overlay_state),
             clip_hub: Arc::clone(&clip_hub),
             cmd_tx: web_cmd_tx.clone(),
+            focus_tx,
             oauth_slot: Arc::clone(&oauth_slot),
         };
         rt.spawn(start_web_server(port, state));
@@ -234,7 +311,24 @@ fn main() -> Result<(), slint::PlatformError> {
 
     let ui = AppWindow::new()?;
     let tray = AppTray::new()?;
-    tray.set_tray_icon_image(build_tray_icon_image());
+    let app_icon = build_tray_icon_image();
+    tray.set_tray_icon_image(app_icon.clone());
+    ui.set_window_icon(app_icon);
+
+    // Restore window when a second launch signals `/api/focus`
+    {
+        let ui_weak = ui.as_weak();
+        rt.spawn(async move {
+            while focus_rx.recv().await.is_some() {
+                let ui_w = ui_weak.clone();
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(ui) = ui_w.upgrade() {
+                        let _ = ui.show();
+                    }
+                });
+            }
+        });
+    }
 
     // Hydrate UI from saved config
     ui.set_smooth_fade_enabled(cfg.media.smooth_fade);
@@ -253,12 +347,15 @@ fn main() -> Result<(), slint::PlatformError> {
     ui.set_twitch_client_id(cfg.twitch.client_id.clone().into());
     ui.set_reward_title(cfg.twitch.reward_title.clone().into());
     ui.set_reward_cost(cfg.twitch.reward_cost.to_string().into());
+    ui.set_clip_reward_title(cfg.twitch.clip_reward_title.clone().into());
+    ui.set_clip_reward_cost(cfg.twitch.clip_reward_cost.to_string().into());
     ui.set_max_track_min(((cfg.twitch.max_track_seconds / 60).max(1)).to_string().into());
     ui.set_user_cooldown_sec(cfg.twitch.user_cooldown_seconds.to_string().into());
     ui.set_enable_channel_points(cfg.twitch.enable_channel_points);
     ui.set_auto_pause_reward(cfg.twitch.auto_pause_reward);
     ui.set_enable_chat_commands(cfg.twitch.enable_chat_commands);
     ui.set_sr_command(normalize_command(&cfg.twitch.sr_command).into());
+    ui.set_sr_clip_command(normalize_clip_command(&cfg.twitch.sr_clip_command).into());
     ui.set_sr_whitelist_only(cfg.twitch.sr_whitelist_only);
     ui.set_sr_whitelist_items(ModelRc::from(Rc::new(VecModel::from(
         cfg.twitch
@@ -378,12 +475,13 @@ fn main() -> Result<(), slint::PlatformError> {
                         let rows = {
                             let mut st = shared.lock().unwrap();
                             st.channel_rewards = rewards.clone();
-                            let active_id = if !st.config.twitch.managed_reward_id.is_empty() {
+                            let active_audio = if !st.config.twitch.managed_reward_id.is_empty() {
                                 st.config.twitch.managed_reward_id.clone()
                             } else {
                                 selected_id
                             };
-                            build_reward_rows(&rewards, &active_id)
+                            let active_clip = st.config.twitch.clip_reward_id.clone();
+                            build_reward_rows(&rewards, &active_audio, &active_clip)
                         };
                         let _ = slint::invoke_from_event_loop(move || {
                             if let Some(ui) = ui_weak.upgrade() {
@@ -612,7 +710,7 @@ fn main() -> Result<(), slint::PlatformError> {
                                     }
                                 }
                                 if let Some(tr) = tray_w.upgrade() {
-                                    tr.set_tray_status("Twitch Music Stack — OBS подключён".into());
+                                    tr.set_tray_status("TMSbot — OBS подключён".into());
                                 }
                             });
                         }
@@ -630,7 +728,7 @@ fn main() -> Result<(), slint::PlatformError> {
                                     ui.set_meter_progress(0.0);
                                 }
                                 if let Some(tr) = tray_w.upgrade() {
-                                    tr.set_tray_status("Twitch Music Stack — OBS отключён".into());
+                                    tr.set_tray_status("TMSbot — OBS отключён".into());
                                 }
                             });
                         }
@@ -688,7 +786,7 @@ fn main() -> Result<(), slint::PlatformError> {
                                             }
                                             if let Some(tr) = tray_w.upgrade() {
                                                 tr.set_tray_status(
-                                                    "Twitch Music Stack — фон на паузе".into(),
+                                                    "TMSbot — фон на паузе".into(),
                                                 );
                                             }
                                         });
@@ -715,7 +813,7 @@ fn main() -> Result<(), slint::PlatformError> {
                                         }
                                         if let Some(tr) = tray_w.upgrade() {
                                             tr.set_tray_status(
-                                                "Twitch Music Stack — OBS подключён".into(),
+                                                "TMSbot — OBS подключён".into(),
                                             );
                                         }
                                     });
@@ -846,10 +944,10 @@ fn main() -> Result<(), slint::PlatformError> {
             let _ = tx.send(ControlCommand::SetVolume(vol));
         });
     }
-    // Channel Rewards list management (Package 2)
+    // Channel Rewards list management (audio + clip dual rewards)
     ui.on_refresh_rewards(trigger_refresh_rewards.clone());
 
-    {
+    let make_create_reward_handler = |for_clip: bool| {
         let rt = Arc::clone(&rt);
         let shared = Arc::clone(&shared);
         let token_path = token_path.clone();
@@ -857,25 +955,39 @@ fn main() -> Result<(), slint::PlatformError> {
         let tx = web_cmd_tx.clone();
         let ui_weak = ui.as_weak();
         let refresh_cb = trigger_refresh_rewards.clone();
-        ui.on_create_reward(move || {
+        move || {
             let Some(ui) = ui_weak.upgrade() else { return };
-            let title = ui.get_reward_title().trim().to_string();
-            let title = if title.is_empty() {
-                "Заказ музыки".to_string()
+            let (raw_title, raw_cost, default_title, default_cost) = if for_clip {
+                (
+                    ui.get_clip_reward_title().trim().to_string(),
+                    ui.get_clip_reward_cost().trim().to_string(),
+                    "Заказ музыки с клипом",
+                    1000u32,
+                )
             } else {
-                title
+                (
+                    ui.get_reward_title().trim().to_string(),
+                    ui.get_reward_cost().trim().to_string(),
+                    "Заказ музыки",
+                    500u32,
+                )
             };
-            let cost = ui
-                .get_reward_cost()
-                .trim()
-                .parse::<u32>()
-                .unwrap_or(500)
-                .max(1);
+            let title = if raw_title.is_empty() {
+                default_title.to_string()
+            } else {
+                raw_title
+            };
+            let cost = raw_cost.parse::<u32>().unwrap_or(default_cost).max(1);
 
             let (client_id, client_secret) = {
                 let mut st = shared.lock().unwrap();
-                st.config.twitch.reward_title = title.clone();
-                st.config.twitch.reward_cost = cost;
+                if for_clip {
+                    st.config.twitch.clip_reward_title = title.clone();
+                    st.config.twitch.clip_reward_cost = cost;
+                } else {
+                    st.config.twitch.reward_title = title.clone();
+                    st.config.twitch.reward_cost = cost;
+                }
                 let _ = st.config.save(&config_path);
                 (
                     st.config.twitch.client_id.clone(),
@@ -883,8 +995,9 @@ fn main() -> Result<(), slint::PlatformError> {
                 )
             };
 
+            let kind = if for_clip { "клип-награду" } else { "аудио-награду" };
             ui.set_rewards_loading(true);
-            ui.set_reward_status_text(format!("Создаю награду «{title}» ({cost} баллов)...").into());
+            ui.set_reward_status_text(format!("Создаю {kind} «{title}» ({cost} баллов)...").into());
 
             let shared = Arc::clone(&shared);
             let token_path = token_path.clone();
@@ -917,9 +1030,15 @@ fn main() -> Result<(), slint::PlatformError> {
                     Ok(created) => {
                         {
                             let mut st = shared.lock().unwrap();
-                            st.config.twitch.managed_reward_id = created.id.clone();
-                            st.config.twitch.reward_title = created.title.clone();
-                            st.config.twitch.reward_cost = created.cost;
+                            if for_clip {
+                                st.config.twitch.clip_reward_id = created.id.clone();
+                                st.config.twitch.clip_reward_title = created.title.clone();
+                                st.config.twitch.clip_reward_cost = created.cost;
+                            } else {
+                                st.config.twitch.managed_reward_id = created.id.clone();
+                                st.config.twitch.reward_title = created.title.clone();
+                                st.config.twitch.reward_cost = created.cost;
+                            }
                             let _ = st.config.save(&config_path);
                         }
                         let _ = tx.send(ControlCommand::SelectReward {
@@ -927,9 +1046,11 @@ fn main() -> Result<(), slint::PlatformError> {
                             title: created.title.clone(),
                             cost: created.cost,
                             manageable: true,
+                            for_clip,
                         });
+                        let label = if for_clip { "клип-награда" } else { "аудио-награда" };
                         let msg = format!(
-                            "Создана и выбрана управляемая награда «{}» ({} баллов) — авто-возврат и авто-пауза доступны.",
+                            "Создана и выбрана управляемая {label} «{}» ({} баллов) — авто-возврат и авто-пауза доступны.",
                             created.title, created.cost
                         );
                         let _ = slint::invoke_from_event_loop(move || {
@@ -949,15 +1070,17 @@ fn main() -> Result<(), slint::PlatformError> {
                     }
                 }
             });
-        });
-    }
+        }
+    };
+    ui.on_create_reward(make_create_reward_handler(false));
+    ui.on_create_clip_reward(make_create_reward_handler(true));
 
-    {
+    let make_select_reward_handler = |for_clip: bool| {
         let shared = Arc::clone(&shared);
         let config_path = config_path.clone();
         let tx = web_cmd_tx.clone();
         let ui_weak = ui.as_weak();
-        ui.on_select_reward(move |idx| {
+        move |idx: i32| {
             if idx < 0 {
                 return;
             }
@@ -966,21 +1089,43 @@ fn main() -> Result<(), slint::PlatformError> {
                 let Some(rew) = st.channel_rewards.get(idx as usize).cloned() else {
                     return;
                 };
-                st.config.twitch.managed_reward_id = rew.id.clone();
-                st.config.twitch.reward_title = rew.title.clone();
-                st.config.twitch.reward_cost = rew.cost;
+                if for_clip {
+                    st.config.twitch.clip_reward_id = rew.id.clone();
+                    st.config.twitch.clip_reward_title = rew.title.clone();
+                    st.config.twitch.clip_reward_cost = rew.cost;
+                    if st.config.twitch.managed_reward_id == rew.id {
+                        st.config.twitch.managed_reward_id.clear();
+                    }
+                } else {
+                    st.config.twitch.managed_reward_id = rew.id.clone();
+                    st.config.twitch.reward_title = rew.title.clone();
+                    st.config.twitch.reward_cost = rew.cost;
+                    if st.config.twitch.clip_reward_id == rew.id {
+                        st.config.twitch.clip_reward_id.clear();
+                    }
+                }
                 let _ = st.config.save(&config_path);
-                let rows = build_reward_rows(&st.channel_rewards, &rew.id);
+                let rows = build_reward_rows(
+                    &st.channel_rewards,
+                    &st.config.twitch.managed_reward_id,
+                    &st.config.twitch.clip_reward_id,
+                );
                 (rew, rows)
             };
 
             if let Some(ui) = ui_weak.upgrade() {
-                ui.set_reward_title(chosen.title.clone().into());
-                ui.set_reward_cost(chosen.cost.to_string().into());
+                if for_clip {
+                    ui.set_clip_reward_title(chosen.title.clone().into());
+                    ui.set_clip_reward_cost(chosen.cost.to_string().into());
+                } else {
+                    ui.set_reward_title(chosen.title.clone().into());
+                    ui.set_reward_cost(chosen.cost.to_string().into());
+                }
                 ui.set_channel_rewards(ModelRc::from(Rc::new(VecModel::from(rows))));
+                let role = if for_clip { "для КЛИПОВ (OBS /clip)" } else { "для АУДИО (mpv)" };
                 let note = if chosen.is_manageable {
                     format!(
-                        "Выбрана управляемая награда «{}» ({} баллов) — авто-возврат и авто-пауза включены.",
+                        "Выбрана {role}: управляемая «{}» ({} баллов) — авто-возврат и авто-пауза включены.",
                         chosen.title, chosen.cost
                     )
                 } else {
@@ -990,7 +1135,7 @@ fn main() -> Result<(), slint::PlatformError> {
                         " Внимание: у награды выключен ввод текста — зрители не смогут ввести ссылку!"
                     };
                     format!(
-                        "Выбрана ручная награда «{}» ({} баллов) — режим чтения (авто-возврат недоступен).{input_hint}",
+                        "Выбрана {role}: ручная «{}» ({} баллов) — режим чтения (авто-возврат недоступен).{input_hint}",
                         chosen.title, chosen.cost
                     )
                 };
@@ -1002,9 +1147,12 @@ fn main() -> Result<(), slint::PlatformError> {
                 title: chosen.title,
                 cost: chosen.cost,
                 manageable: chosen.is_manageable,
+                for_clip,
             });
-        });
-    }
+        }
+    };
+    ui.on_select_reward(make_select_reward_handler(false));
+    ui.on_select_clip_reward(make_select_reward_handler(true));
 
     {
         let rt = Arc::clone(&rt);
@@ -1130,22 +1278,39 @@ fn main() -> Result<(), slint::PlatformError> {
                 let api = TwitchApi::new(client_id);
                 let res = api.delete_reward(&auth, &bid, &rew.id).await;
                 if res.is_ok() {
-                    let was_active = {
+                    let (was_audio, was_clip) = {
                         let mut st = shared.lock().unwrap();
+                        let mut wa = false;
+                        let mut wc = false;
                         if st.config.twitch.managed_reward_id == rew.id {
                             st.config.twitch.managed_reward_id.clear();
-                            let _ = st.config.save(&config_path);
-                            true
-                        } else {
-                            false
+                            wa = true;
                         }
+                        if st.config.twitch.clip_reward_id == rew.id {
+                            st.config.twitch.clip_reward_id.clear();
+                            wc = true;
+                        }
+                        if wa || wc {
+                            let _ = st.config.save(&config_path);
+                        }
+                        (wa, wc)
                     };
-                    if was_active {
+                    if was_audio {
                         let _ = tx.send(ControlCommand::SelectReward {
                             reward_id: String::new(),
                             title: String::new(),
                             cost: 0,
                             manageable: false,
+                            for_clip: false,
+                        });
+                    }
+                    if was_clip {
+                        let _ = tx.send(ControlCommand::SelectReward {
+                            reward_id: String::new(),
+                            title: String::new(),
+                            cost: 0,
+                            manageable: false,
+                            for_clip: true,
                         });
                     }
                 }
@@ -1207,6 +1372,7 @@ fn main() -> Result<(), slint::PlatformError> {
                 let upd = ControlCommand::UpdateChatRules {
                     enable_chat_commands: st.config.twitch.enable_chat_commands,
                     sr_command: st.config.twitch.sr_command.clone(),
+                    sr_clip_command: st.config.twitch.sr_clip_command.clone(),
                     sr_whitelist_only: st.config.twitch.sr_whitelist_only,
                     sr_whitelist: st.config.twitch.sr_whitelist.clone(),
                 };
@@ -1244,6 +1410,7 @@ fn main() -> Result<(), slint::PlatformError> {
                 let upd = ControlCommand::UpdateChatRules {
                     enable_chat_commands: st.config.twitch.enable_chat_commands,
                     sr_command: st.config.twitch.sr_command.clone(),
+                    sr_clip_command: st.config.twitch.sr_clip_command.clone(),
                     sr_whitelist_only: st.config.twitch.sr_whitelist_only,
                     sr_whitelist: st.config.twitch.sr_whitelist.clone(),
                 };
@@ -1257,34 +1424,54 @@ fn main() -> Result<(), slint::PlatformError> {
         });
     }
 
-    {
+    let make_sync_reward_handler = |for_clip: bool| {
         let tx = web_cmd_tx.clone();
         let shared = Arc::clone(&shared);
         let config_path = config_path.clone();
         let ui_weak = ui.as_weak();
-        ui.on_sync_reward(move || {
+        move || {
             let Some(ui) = ui_weak.upgrade() else { return };
-            let title = ui.get_reward_title().trim().to_string();
-            let title = if title.is_empty() {
-                "Заказ музыки".to_string()
+            let (raw_title, raw_cost, default_title, default_cost) = if for_clip {
+                (
+                    ui.get_clip_reward_title().trim().to_string(),
+                    ui.get_clip_reward_cost().trim().to_string(),
+                    "Заказ музыки с клипом",
+                    1000u32,
+                )
             } else {
-                title
+                (
+                    ui.get_reward_title().trim().to_string(),
+                    ui.get_reward_cost().trim().to_string(),
+                    "Заказ музыки",
+                    500u32,
+                )
             };
-            let cost = ui
-                .get_reward_cost()
-                .trim()
-                .parse::<u32>()
-                .unwrap_or(500)
-                .max(1);
+            let title = if raw_title.is_empty() {
+                default_title.to_string()
+            } else {
+                raw_title
+            };
+            let cost = raw_cost.parse::<u32>().unwrap_or(default_cost).max(1);
             {
                 let mut st = shared.lock().unwrap();
-                st.config.twitch.reward_title = title.clone();
-                st.config.twitch.reward_cost = cost;
+                if for_clip {
+                    st.config.twitch.clip_reward_title = title.clone();
+                    st.config.twitch.clip_reward_cost = cost;
+                } else {
+                    st.config.twitch.reward_title = title.clone();
+                    st.config.twitch.reward_cost = cost;
+                }
                 let _ = st.config.save(&config_path);
             }
-            let _ = tx.send(ControlCommand::SyncReward { title, cost });
-        });
-    }
+            let _ = tx.send(ControlCommand::SyncReward {
+                title,
+                cost,
+                for_clip,
+            });
+        }
+    };
+    ui.on_sync_reward(make_sync_reward_handler(false));
+    ui.on_sync_clip_reward(make_sync_reward_handler(true));
 
     {
         let shared = Arc::clone(&shared);
@@ -1337,6 +1524,13 @@ fn main() -> Result<(), slint::PlatformError> {
                 .parse::<u32>()
                 .ok()
                 .filter(|&c| c > 0);
+            let clip_reward_title = ui.get_clip_reward_title().trim().to_string();
+            let clip_reward_cost = ui
+                .get_clip_reward_cost()
+                .trim()
+                .parse::<u32>()
+                .ok()
+                .filter(|&c| c > 0);
             let max_track_seconds = ui
                 .get_max_track_min()
                 .trim()
@@ -1353,6 +1547,7 @@ fn main() -> Result<(), slint::PlatformError> {
             let auto_pause_reward = ui.get_auto_pause_reward();
             let enable_chat = ui.get_enable_chat_commands();
             let sr_command = normalize_command(&ui.get_sr_command());
+            let sr_clip_command = normalize_clip_command(&ui.get_sr_clip_command());
             let sr_whitelist_only = ui.get_sr_whitelist_only();
             let allow_search = ui.get_allow_text_search();
             let auto_refund = ui.get_auto_refund_on_error();
@@ -1388,6 +1583,12 @@ fn main() -> Result<(), slint::PlatformError> {
                 if let Some(cost) = reward_cost {
                     st.config.twitch.reward_cost = cost;
                 }
+                if !clip_reward_title.is_empty() {
+                    st.config.twitch.clip_reward_title = clip_reward_title;
+                }
+                if let Some(cost) = clip_reward_cost {
+                    st.config.twitch.clip_reward_cost = cost;
+                }
                 if let Some(secs) = max_track_seconds {
                     st.config.twitch.max_track_seconds = secs;
                 }
@@ -1398,6 +1599,7 @@ fn main() -> Result<(), slint::PlatformError> {
                 st.config.twitch.auto_pause_reward = auto_pause_reward;
                 st.config.twitch.enable_chat_commands = enable_chat;
                 st.config.twitch.sr_command = sr_command.clone();
+                st.config.twitch.sr_clip_command = sr_clip_command.clone();
                 st.config.twitch.sr_whitelist_only = sr_whitelist_only;
                 st.config.twitch.allow_text_search = allow_search;
                 st.config.twitch.auto_refund_on_error = auto_refund;
@@ -1409,6 +1611,7 @@ fn main() -> Result<(), slint::PlatformError> {
                 let chat_cmd = ControlCommand::UpdateChatRules {
                     enable_chat_commands: enable_chat,
                     sr_command,
+                    sr_clip_command,
                     sr_whitelist_only,
                     sr_whitelist: st.config.twitch.sr_whitelist.clone(),
                 };
@@ -1651,14 +1854,20 @@ fn main() -> Result<(), slint::PlatformError> {
                             });
                         }
                         BotUiUpdate::RewardInfo {
+                            for_clip,
                             reward_id,
                             status_note,
                         } => {
                             let mut need_refresh = false;
                             if let Some(id) = reward_id {
                                 let mut st = shared_ev.lock().unwrap();
-                                if st.config.twitch.managed_reward_id != id {
-                                    st.config.twitch.managed_reward_id = id;
+                                let slot = if for_clip {
+                                    &mut st.config.twitch.clip_reward_id
+                                } else {
+                                    &mut st.config.twitch.managed_reward_id
+                                };
+                                if *slot != id {
+                                    *slot = id;
                                     let _ = st.config.save(&config_path_ev);
                                     need_refresh = true;
                                 }
@@ -1690,9 +1899,9 @@ fn main() -> Result<(), slint::PlatformError> {
                                 }
                                 if let Some(tr) = tray_w.upgrade() {
                                     tr.set_tray_status(if running {
-                                        "Twitch Music Stack — плеер активен".into()
+                                        "TMSbot — плеер активен".into()
                                     } else {
-                                        "Twitch Music Stack — остановлен".into()
+                                        "TMSbot — остановлен".into()
                                     });
                                 }
                             });

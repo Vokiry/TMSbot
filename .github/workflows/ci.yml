@@ -31,8 +31,8 @@ jobs:
       - name: Upload Windows artifact
         uses: actions/upload-artifact@v4
         with:
-          name: twitch-musicbot-windows-x64
-          path: target/release/twitch-musicbot.exe
+          name: TMSbot-windows-x64
+          path: target/release/tmsbot.exe
 
   build-linux:
     name: Linux x64
@@ -59,8 +59,8 @@ jobs:
       - name: Upload Linux artifact
         uses: actions/upload-artifact@v4
         with:
-          name: twitch-musicbot-linux-x64
-          path: target/release/twitch-musicbot
+          name: TMSbot-linux-x64
+          path: target/release/tmsbot
 
   release:
     name: Publish GitHub Release
@@ -75,21 +75,21 @@ jobs:
       - name: Download Windows artifact
         uses: actions/download-artifact@v4
         with:
-          name: twitch-musicbot-windows-x64
+          name: TMSbot-windows-x64
           path: release-assets
 
       - name: Download Linux artifact
         uses: actions/download-artifact@v4
         with:
-          name: twitch-musicbot-linux-x64
+          name: TMSbot-linux-x64
           path: release-assets
 
       - name: Prepare release binaries and checksums
         run: |
-          mv release-assets/twitch-musicbot.exe release-assets/twitch-musicbot-windows-x64.exe
-          mv release-assets/twitch-musicbot release-assets/twitch-musicbot-linux-x64
-          chmod +x release-assets/twitch-musicbot-linux-x64
-          (cd release-assets && sha256sum twitch-musicbot-windows-x64.exe twitch-musicbot-linux-x64 > SHA256SUMS.txt)
+          mv release-assets/tmsbot.exe release-assets/TMSbot-windows-x64.exe
+          mv release-assets/tmsbot release-assets/TMSbot-linux-x64
+          chmod +x release-assets/TMSbot-linux-x64
+          (cd release-assets && sha256sum TMSbot-windows-x64.exe TMSbot-linux-x64 > SHA256SUMS.txt)
           ls -lh release-assets
 
       - name: Move rolling 'latest' tag on main push
@@ -105,18 +105,18 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: latest
-          name: "Twitch Music Stack (Latest Build)"
+          name: "TMSbot (Latest Build)"
           body: |
-            Автоматическая сборка из ветки `main` (`${{ github.sha }}`).
+            Автоматическая сборка **TMSbot** из ветки `main` (`${{ github.sha }}`).
 
             ### Файлы
-            - **Windows x64:** `twitch-musicbot-windows-x64.exe`
-            - **Linux x64:** `twitch-musicbot-linux-x64`
+            - **Windows x64:** `TMSbot-windows-x64.exe`
+            - **Linux x64:** `TMSbot-linux-x64`
             - **Контрольные суммы:** `SHA256SUMS.txt`
           make_latest: true
           files: |
-            release-assets/twitch-musicbot-windows-x64.exe
-            release-assets/twitch-musicbot-linux-x64
+            release-assets/TMSbot-windows-x64.exe
+            release-assets/TMSbot-linux-x64
             release-assets/SHA256SUMS.txt
 
       - name: Publish Versioned Release (v* tag)
@@ -126,6 +126,6 @@ jobs:
           generate_release_notes: true
           make_latest: true
           files: |
-            release-assets/twitch-musicbot-windows-x64.exe
-            release-assets/twitch-musicbot-linux-x64
+            release-assets/TMSbot-windows-x64.exe
+            release-assets/TMSbot-linux-x64
             release-assets/SHA256SUMS.txt

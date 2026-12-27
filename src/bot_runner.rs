@@ -21,11 +21,13 @@ use crate::triggers::twitch::eventsub::{
     run_eventsub_loop, TwitchEvent, SUB_CHAT_MESSAGE, SUB_REDEMPTION,
 };
 use crate::triggers::twitch::{
-    can_use_free_sr, is_builtin_tester, normalize_command, parse_chat_command, ChatCommand,
+    can_use_free_sr, is_builtin_tester, normalize_clip_command, normalize_command,
+    parse_chat_command, ChatCommand,
 };
 use crate::web::{ClipEvent, ClipHub, ControlCommand, LiveSnapshot, TrackSummary};
 
 use serde_json::json;
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
@@ -37,6 +39,7 @@ use tracing::{info, warn};
 pub enum BotUiUpdate {
     Status(String),
     RewardInfo {
+        for_clip: bool,
         reward_id: Option<String>,
         status_note: String,
     },
@@ -70,7 +73,7 @@ struct RequestContext {
     api: Arc<TwitchApi>,
     auth: Arc<tokio::sync::Mutex<TwitchAuth>>,
     broadcaster_id: Arc<String>,
-    reward_manageable: Arc<AtomicBool>,
+    manageable_rewards: Arc<Mutex<HashSet<String>>>,
     queue: Arc<Mutex<RequestQueue>>,
     queue_path: Arc<PathBuf>,
     wake_player: Arc<Notify>,
@@ -110,6 +113,7 @@ pub async fn run_twitch_bot(
         {
             let _ = ui_tx.send(BotUiUpdate::Status(format!("Ошибка авторизации: {err}")));
             let _ = ui_tx.send(BotUiUpdate::RewardInfo {
+                for_clip: false,
                 reward_id: None,
                 status_note: err,
             });
@@ -191,9 +195,12 @@ pub async fn run_twitch_bot(
 
     let api = Arc::new(TwitchApi::new(config.twitch.client_id.clone()));
 
-    // 4. Smart Channel Points reward lifecycle (find/create/sync + auto-unpause on start)
+    // 4. Smart dual Channel Points rewards lifecycle:
+    //    - Reward #1: audio-only (`mpv`)
+    //    - Reward #2: with video clip (OBS Browser Source `/clip`) when `clip_enabled == true`
     let mut reward_id: Option<String> = None;
-    let reward_manageable = Arc::new(AtomicBool::new(false));
+    let mut clip_reward_id: Option<String> = None;
+    let manageable_rewards: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
     let mut reward_warning: Option<String> = None;
 
     if config.twitch.enable_channel_points {
@@ -210,30 +217,80 @@ pub async fn run_twitch_bot(
             .await
         {
             Ok(res) => {
-                reward_manageable.store(res.manageable, Ordering::Relaxed);
+                if res.manageable {
+                    manageable_rewards.lock().unwrap().insert(res.reward_id.clone());
+                }
                 let note = res.note.unwrap_or_else(|| {
                     format!(
-                        "Награда «{}» ({} баллов) активна",
+                        "Аудио-награда «{}» ({} баллов) активна",
                         config.twitch.reward_title, config.twitch.reward_cost
                     )
                 });
                 if !res.manageable {
-                    reward_warning = Some("награда в режиме чтения (см. вкладку 02)".to_string());
+                    reward_warning = Some("аудио-награда в режиме чтения (см. вкладку 02)".to_string());
                 }
                 let _ = ui_tx.send(BotUiUpdate::RewardInfo {
-                    reward_id: res.manageable.then(|| res.reward_id.clone()),
+                    for_clip: false,
+                    reward_id: Some(res.reward_id.clone()),
                     status_note: note,
                 });
                 reward_id = Some(res.reward_id);
             }
             Err(err) => {
-                warn!("Награда за баллы недоступна ({err}); чат-команды !sr продолжат работать.");
+                warn!("Аудио-награда за баллы недоступна ({err}); чат-команды продолжат работать.");
                 reward_warning = Some(err.clone());
                 let _ = ui_tx.send(BotUiUpdate::RewardInfo {
+                    for_clip: false,
                     reward_id: None,
                     status_note: format!("Баллы недоступны: {err}"),
                 });
             }
+        }
+
+        if config.twitch.clip_enabled {
+            match api
+                .ensure_reward(
+                    &auth,
+                    &broadcaster_id,
+                    &config.twitch.clip_reward_id,
+                    &config.twitch.clip_reward_title,
+                    config.twitch.clip_reward_cost,
+                    DEFAULT_REWARD_PROMPT,
+                    true,
+                )
+                .await
+            {
+                Ok(res) => {
+                    if res.manageable {
+                        manageable_rewards.lock().unwrap().insert(res.reward_id.clone());
+                    }
+                    let note = res.note.unwrap_or_else(|| {
+                        format!(
+                            "Клип-награда «{}» ({} баллов) активна",
+                            config.twitch.clip_reward_title, config.twitch.clip_reward_cost
+                        )
+                    });
+                    let _ = ui_tx.send(BotUiUpdate::RewardInfo {
+                        for_clip: true,
+                        reward_id: Some(res.reward_id.clone()),
+                        status_note: note,
+                    });
+                    clip_reward_id = Some(res.reward_id);
+                }
+                Err(err) => {
+                    warn!("Клип-награда за баллы недоступна ({err}).");
+                    let _ = ui_tx.send(BotUiUpdate::RewardInfo {
+                        for_clip: true,
+                        reward_id: None,
+                        status_note: format!("Клип-награда недоступна: {err}"),
+                    });
+                }
+            }
+        } else if !config.twitch.clip_reward_id.is_empty() && config.twitch.auto_pause_reward {
+            // Keep clip reward paused while clip mode is disabled
+            let _ = api
+                .set_reward_paused(&auth, &broadcaster_id, &config.twitch.clip_reward_id, true)
+                .await;
         }
     }
 
@@ -275,7 +332,7 @@ pub async fn run_twitch_bot(
         api: Arc::clone(&api),
         auth: Arc::clone(&auth),
         broadcaster_id: Arc::new(broadcaster_id.clone()),
-        reward_manageable: Arc::clone(&reward_manageable),
+        manageable_rewards: Arc::clone(&manageable_rewards),
         queue: Arc::clone(&queue),
         queue_path: Arc::new(queue_path.clone()),
         wake_player: Arc::clone(&wake_player),
@@ -286,27 +343,32 @@ pub async fn run_twitch_bot(
 
     sync_ui_and_overlay(&queue, &overlay_state, &ui_tx, None);
 
-    // Recover pending UNFULFILLED redemptions created right before bot start
-    if reward_manageable.load(Ordering::Relaxed) && let Some(ref rid) = reward_id {
-        let pending = api
-            .get_unfulfilled_redemptions(&auth, &broadcaster_id, rid)
-            .await;
-        for red in pending {
-            if !queue.lock().unwrap().has_redemption(&red.id) {
-                let ctx = req_ctx.clone();
-                tokio::spawn(async move {
-                    handle_song_request(
-                        ctx,
-                        red.user_id,
-                        red.user_name,
-                        red.user_input,
-                        red.id,
-                        red.reward_id,
-                        false,
-                        false,
-                    )
-                    .await;
-                });
+    // Recover pending UNFULFILLED redemptions created right before bot start (both audio & clip rewards)
+    for (rid_opt, with_clip) in [(reward_id.as_deref(), false), (clip_reward_id.as_deref(), true)] {
+        if let Some(rid) = rid_opt
+            && manageable_rewards.lock().unwrap().contains(rid)
+        {
+            let pending = api
+                .get_unfulfilled_redemptions(&auth, &broadcaster_id, rid)
+                .await;
+            for red in pending {
+                if !queue.lock().unwrap().has_redemption(&red.id) {
+                    let ctx = req_ctx.clone();
+                    tokio::spawn(async move {
+                        handle_song_request(
+                            ctx,
+                            red.user_id,
+                            red.user_name,
+                            red.user_input,
+                            red.id,
+                            red.reward_id,
+                            with_clip,
+                            false,
+                            false,
+                        )
+                        .await;
+                    });
+                }
             }
         }
     }
@@ -323,7 +385,7 @@ pub async fn run_twitch_bot(
         let media = Arc::clone(&media);
         let api = Arc::clone(&api);
         let auth = Arc::clone(&auth);
-        let reward_manageable = Arc::clone(&reward_manageable);
+        let manageable_rewards = Arc::clone(&manageable_rewards);
         let overlay_state = Arc::clone(&overlay_state);
         let ui_tx = ui_tx.clone();
         let bdir = bin_dir(&config_dir);
@@ -388,6 +450,7 @@ pub async fn run_twitch_bot(
                         requester: track.requester_name.clone(),
                         provider: track.provider.clone(),
                         duration_seconds: track.duration_seconds,
+                        with_clip: track.with_clip,
                     }),
                 );
 
@@ -457,6 +520,7 @@ pub async fn run_twitch_bot(
                     }
                     res = play_track_with_optional_clip(
                         &play_opts,
+                        track.with_clip,
                         &clip_enabled,
                         &clip_hub,
                         mpv_rx,
@@ -473,11 +537,12 @@ pub async fn run_twitch_bot(
                     paused: false,
                 });
 
+                let can_manage = !track.reward_id.is_empty()
+                    && manageable_rewards.lock().unwrap().contains(&track.reward_id);
+
                 match result {
                     Ok(PlayOutcome::Finished | PlayOutcome::Skipped) => {
-                        if reward_manageable.load(Ordering::Relaxed)
-                            && !track.redemption_id.is_empty()
-                        {
+                        if can_manage && !track.redemption_id.is_empty() {
                             let _ = api
                                 .update_redemption(
                                     &auth,
@@ -491,10 +556,7 @@ pub async fn run_twitch_bot(
                     }
                     Err(err) => {
                         warn!("Ошибка воспроизведения '{}': {err}", track.title);
-                        if reward_manageable.load(Ordering::Relaxed)
-                            && auto_refund
-                            && !track.redemption_id.is_empty()
-                        {
+                        if can_manage && auto_refund && !track.redemption_id.is_empty() {
                             let _ = api
                                 .update_redemption(
                                     &auth,
@@ -538,6 +600,7 @@ pub async fn run_twitch_bot(
     let mut redemptions_subscribed = false;
     let mut enable_chat_commands = config.twitch.enable_chat_commands;
     let mut sr_command = normalize_command(&config.twitch.sr_command);
+    let mut sr_clip_command = normalize_clip_command(&config.twitch.sr_clip_command);
     let mut sr_whitelist_only = config.twitch.sr_whitelist_only;
     let mut sr_whitelist = config.twitch.sr_whitelist.clone();
 
@@ -600,9 +663,9 @@ pub async fn run_twitch_bot(
                             r
                         };
                         if let Some(track) = removed {
-                            if reward_manageable.load(Ordering::Relaxed)
-                                && !track.redemption_id.is_empty()
-                            {
+                            let can_manage = !track.reward_id.is_empty()
+                                && manageable_rewards.lock().unwrap().contains(&track.reward_id);
+                            if can_manage && !track.redemption_id.is_empty() {
                                 let api_c = Arc::clone(&api);
                                 let auth_c = Arc::clone(&auth);
                                 let bid = broadcaster_id.clone();
@@ -623,13 +686,16 @@ pub async fn run_twitch_bot(
                             q.save(&queue_path);
                             d
                         };
-                        if reward_manageable.load(Ordering::Relaxed) && !drained.is_empty() {
+                        if !drained.is_empty() {
                             let api_c = Arc::clone(&api);
                             let auth_c = Arc::clone(&auth);
                             let bid = broadcaster_id.clone();
+                            let manageable_snap = manageable_rewards.lock().unwrap().clone();
                             tokio::spawn(async move {
                                 for t in drained {
-                                    if !t.redemption_id.is_empty() {
+                                    if !t.redemption_id.is_empty()
+                                        && manageable_snap.contains(&t.reward_id)
+                                    {
                                         let _ = api_c
                                             .update_redemption(&auth_c, &bid, &t.reward_id, &t.redemption_id, "CANCELED")
                                             .await;
@@ -651,6 +717,7 @@ pub async fn run_twitch_bot(
                                 query,
                                 String::new(),
                                 String::new(),
+                                false,
                                 true,
                                 true,
                             )
@@ -673,10 +740,17 @@ pub async fn run_twitch_bot(
                             let _ = tx.send(MpvControl::Skip);
                         }
                     }
-                    ControlCommand::SyncReward { title, cost } => {
+                    ControlCommand::SyncReward {
+                        title,
+                        cost,
+                        for_clip,
+                    } => {
+                        let target_slot = if for_clip { &mut clip_reward_id } else { &mut reward_id };
+                        let label = if for_clip { "Клип-награда" } else { "Аудио-награда" };
                         let mut updated_existing = false;
-                        if reward_manageable.load(Ordering::Relaxed)
-                            && let Some(ref rid) = reward_id
+
+                        if let Some(ref rid) = *target_slot
+                            && manageable_rewards.lock().unwrap().contains(rid)
                         {
                             match api
                                 .update_reward(
@@ -693,11 +767,14 @@ pub async fn run_twitch_bot(
                             {
                                 Ok(()) => {
                                     updated_existing = true;
-                                    reward_warning = None;
+                                    if !for_clip {
+                                        reward_warning = None;
+                                    }
                                     let _ = ui_tx.send(BotUiUpdate::RewardInfo {
+                                        for_clip,
                                         reward_id: Some(rid.clone()),
                                         status_note: format!(
-                                            "Синхронизировано: «{title}» ({cost} баллов)"
+                                            "{label} синхронизирована: «{title}» ({cost} баллов)"
                                         ),
                                     });
                                     let _ = ui_tx.send(BotUiUpdate::Status(format!(
@@ -725,8 +802,10 @@ pub async fn run_twitch_bot(
                             {
                                 Ok(res) => {
                                     let new_id = res.reward_id.clone();
-                                    reward_manageable.store(res.manageable, Ordering::Relaxed);
-                                    reward_id = Some(new_id);
+                                    if res.manageable {
+                                        manageable_rewards.lock().unwrap().insert(new_id.clone());
+                                    }
+                                    *target_slot = Some(new_id);
                                     if !redemptions_subscribed
                                         && let Some(ref sid) = current_session_id
                                     {
@@ -748,15 +827,18 @@ pub async fn run_twitch_bot(
                                         }
                                     }
                                     let note = res.note.unwrap_or_else(|| {
-                                        format!("Награда «{title}» ({cost} баллов) создана и активна")
+                                        format!("{label} «{title}» ({cost} баллов) создана и активна")
                                     });
-                                    if reward_warning.is_none() && !res.manageable {
-                                        reward_warning = Some("награда в режиме чтения (см. вкладку 02)".to_string());
-                                    } else if res.manageable && redemptions_subscribed {
-                                        reward_warning = None;
+                                    if !for_clip {
+                                        if reward_warning.is_none() && !res.manageable {
+                                            reward_warning = Some("награда в режиме чтения (см. вкладку 02)".to_string());
+                                        } else if res.manageable && redemptions_subscribed {
+                                            reward_warning = None;
+                                        }
                                     }
                                     let _ = ui_tx.send(BotUiUpdate::RewardInfo {
-                                        reward_id: res.manageable.then_some(res.reward_id),
+                                        for_clip,
+                                        reward_id: Some(res.reward_id),
                                         status_note: note,
                                     });
                                     let status = match reward_warning {
@@ -766,10 +848,13 @@ pub async fn run_twitch_bot(
                                     let _ = ui_tx.send(BotUiUpdate::Status(status));
                                 }
                                 Err(err) => {
-                                    reward_warning = Some(err.clone());
+                                    if !for_clip {
+                                        reward_warning = Some(err.clone());
+                                    }
                                     let _ = ui_tx.send(BotUiUpdate::RewardInfo {
+                                        for_clip,
                                         reward_id: None,
-                                        status_note: format!("Ошибка награды: {err}"),
+                                        status_note: format!("Ошибка ({label}): {err}"),
                                     });
                                 }
                             }
@@ -780,29 +865,37 @@ pub async fn run_twitch_bot(
                         title,
                         cost,
                         manageable,
+                        for_clip,
                     } => {
+                        let target_slot = if for_clip { &mut clip_reward_id } else { &mut reward_id };
+                        let label = if for_clip { "Клип-награда" } else { "Аудио-награда" };
+
                         if new_rid.is_empty() {
-                            reward_id = None;
-                            reward_manageable.store(false, Ordering::Relaxed);
-                            reward_warning = Some("награда не выбрана (см. вкладку 02)".to_string());
+                            *target_slot = None;
+                            if !for_clip {
+                                reward_warning = Some("аудио-награда не выбрана (см. вкладку 02)".to_string());
+                            }
                             let _ = ui_tx.send(BotUiUpdate::RewardInfo {
+                                for_clip,
                                 reward_id: None,
-                                status_note: "Активная награда удалена. Выберите или создайте новую награду.".into(),
+                                status_note: format!("{label} снята/удалена. Выберите или создайте новую."),
                             });
-                            let _ = ui_tx.send(BotUiUpdate::Status(format!(
-                                "Подключено (@{broadcaster_login}) · ⚠ награда не выбрана"
-                            )));
                             continue;
                         }
 
                         if manageable {
-                            let _ = api
-                                .set_reward_paused(&auth, &broadcaster_id, &new_rid, false)
-                                .await;
+                            manageable_rewards.lock().unwrap().insert(new_rid.clone());
+                            let should_unpause = !for_clip || clip_enabled.load(Ordering::Relaxed);
+                            if should_unpause {
+                                let _ = api
+                                    .set_reward_paused(&auth, &broadcaster_id, &new_rid, false)
+                                    .await;
+                            }
+                        } else {
+                            manageable_rewards.lock().unwrap().remove(&new_rid);
                         }
 
-                        reward_manageable.store(manageable, Ordering::Relaxed);
-                        reward_id = Some(new_rid.clone());
+                        *target_slot = Some(new_rid.clone());
 
                         // Ensure channel-level redemption subscription is active if enabled later
                         if !redemptions_subscribed
@@ -821,20 +914,21 @@ pub async fn run_twitch_bot(
                             redemptions_subscribed = true;
                         }
 
-                        let (note, warn_opt) = if manageable {
-                            (
-                                format!("Активна управляемая награда «{title}» ({cost} баллов) — авто-возврат и авто-пауза включены."),
-                                None,
-                            )
+                        let note = if manageable {
+                            format!("{label} «{title}» ({cost} баллов) активна — авто-возврат и авто-пауза включены.")
                         } else {
-                            (
-                                format!("Выбрана ручная награда «{title}» ({cost} баллов) — режим чтения (авто-возврат и авто-пауза недоступны)."),
-                                Some("награда в режиме чтения (см. вкладку 02)".to_string()),
-                            )
+                            format!("{label} «{title}» ({cost} баллов) — режим чтения (авто-возврат недоступен).")
                         };
-                        reward_warning = warn_opt;
+                        if !for_clip {
+                            reward_warning = if manageable {
+                                None
+                            } else {
+                                Some("награда в режиме чтения (см. вкладку 02)".to_string())
+                            };
+                        }
 
                         let _ = ui_tx.send(BotUiUpdate::RewardInfo {
+                            for_clip,
                             reward_id: Some(new_rid),
                             status_note: note,
                         });
@@ -847,17 +941,20 @@ pub async fn run_twitch_bot(
                     ControlCommand::UpdateChatRules {
                         enable_chat_commands: en,
                         sr_command: cmd,
+                        sr_clip_command: clip_cmd,
                         sr_whitelist_only: wl_only,
                         sr_whitelist: wl,
                     } => {
                         enable_chat_commands = en;
                         sr_command = normalize_command(&cmd);
+                        sr_clip_command = normalize_clip_command(&clip_cmd);
                         sr_whitelist_only = wl_only;
                         sr_whitelist = wl;
                         info!(
-                            "Правила чат-команд обновлены: enabled={}, cmd={}, whitelist_only={}, users={}",
+                            "Правила чат-команд обновлены: enabled={}, cmd={}, clip_cmd={}, whitelist_only={}, users={}",
                             enable_chat_commands,
                             sr_command,
+                            sr_clip_command,
                             sr_whitelist_only,
                             sr_whitelist.len()
                         );
@@ -870,6 +967,51 @@ pub async fn run_twitch_bot(
                             if !enabled {
                                 hub.clear_any();
                             }
+                        }
+                        if enabled && config.twitch.enable_channel_points {
+                            if let Some(ref crid) = clip_reward_id {
+                                if manageable_rewards.lock().unwrap().contains(crid) {
+                                    let _ = api
+                                        .set_reward_paused(&auth, &broadcaster_id, crid, false)
+                                        .await;
+                                }
+                            } else if let Ok(res) = api
+                                .ensure_reward(
+                                    &auth,
+                                    &broadcaster_id,
+                                    &config.twitch.clip_reward_id,
+                                    &config.twitch.clip_reward_title,
+                                    config.twitch.clip_reward_cost,
+                                    DEFAULT_REWARD_PROMPT,
+                                    true,
+                                )
+                                .await
+                            {
+                                if res.manageable {
+                                    manageable_rewards.lock().unwrap().insert(res.reward_id.clone());
+                                }
+                                clip_reward_id = Some(res.reward_id.clone());
+                                let note = res.note.unwrap_or_else(|| {
+                                    format!(
+                                        "Клип-награда «{}» ({} баллов) активна",
+                                        config.twitch.clip_reward_title,
+                                        config.twitch.clip_reward_cost
+                                    )
+                                });
+                                let _ = ui_tx.send(BotUiUpdate::RewardInfo {
+                                    for_clip: true,
+                                    reward_id: Some(res.reward_id),
+                                    status_note: note,
+                                });
+                            }
+                        } else if !enabled
+                            && config.twitch.auto_pause_reward
+                            && let Some(ref crid) = clip_reward_id
+                            && manageable_rewards.lock().unwrap().contains(crid)
+                        {
+                            let _ = api
+                                .set_reward_paused(&auth, &broadcaster_id, crid, true)
+                                .await;
                         }
                         info!("Режим вывода клипа в OBS: {}", if enabled { "ВКЛ" } else { "ВЫКЛ" });
                     }
@@ -923,9 +1065,13 @@ pub async fn run_twitch_bot(
                         let _ = ui_tx.send(BotUiUpdate::Status(status));
                     }
                     TwitchEvent::Redemption(red) => {
-                        if let Some(ref expected_rid) = reward_id && &red.reward_id != expected_rid {
+                        let is_audio = reward_id.as_deref() == Some(red.reward_id.as_str());
+                        let is_clip = clip_enabled.load(Ordering::Relaxed)
+                            && clip_reward_id.as_deref() == Some(red.reward_id.as_str());
+                        if !is_audio && !is_clip {
                             continue;
                         }
+                        let with_clip = is_clip && !is_audio;
                         let ctx = req_ctx.clone();
                         tokio::spawn(async move {
                             handle_song_request(
@@ -935,6 +1081,7 @@ pub async fn run_twitch_bot(
                                 red.user_input,
                                 red.redemption_id,
                                 red.reward_id,
+                                with_clip,
                                 false,
                                 false,
                             )
@@ -943,11 +1090,13 @@ pub async fn run_twitch_bot(
                     }
                     TwitchEvent::ChatMessage(msg) => {
                         let tester = is_builtin_tester(&msg.user_login);
-                        let Some(cmd) = parse_chat_command(&msg.text, &sr_command) else {
+                        let Some(cmd) =
+                            parse_chat_command(&msg.text, &sr_command, &sr_clip_command)
+                        else {
                             continue;
                         };
                         match cmd {
-                            ChatCommand::SongRequest(query) => {
+                            ChatCommand::SongRequest { query, with_clip } => {
                                 let allowed = tester
                                     || (enable_chat_commands
                                         && can_use_free_sr(
@@ -968,6 +1117,7 @@ pub async fn run_twitch_bot(
                                         query,
                                         String::new(),
                                         String::new(),
+                                        with_clip,
                                         false,
                                         tester,
                                     )
@@ -1029,6 +1179,7 @@ pub async fn run_twitch_bot(
                         let _ = ui_tx.send(BotUiUpdate::Status(msg.clone()));
                         if sub_type == SUB_REDEMPTION {
                             let _ = ui_tx.send(BotUiUpdate::RewardInfo {
+                                for_clip: false,
                                 reward_id: None,
                                 status_note: msg,
                             });
@@ -1042,15 +1193,18 @@ pub async fn run_twitch_bot(
         }
     }
 
-    // Auto-pause Twitch Channel Points reward on bot stop so viewers never spend points into a stopped bot
-    if config.twitch.auto_pause_reward
-        && reward_manageable.load(Ordering::Relaxed)
-        && let Some(ref rid) = reward_id
-    {
-        info!("Ставлю награду Twitch {rid} на паузу (бот остановлен).");
-        let _ = api
-            .set_reward_paused(&auth, &broadcaster_id, rid, true)
-            .await;
+    // Auto-pause BOTH manageable Twitch Channel Points rewards on bot stop
+    if config.twitch.auto_pause_reward {
+        for rid_opt in [reward_id.as_deref(), clip_reward_id.as_deref()] {
+            if let Some(rid) = rid_opt
+                && manageable_rewards.lock().unwrap().contains(rid)
+            {
+                info!("Ставлю награду Twitch {rid} на паузу (бот остановлен).");
+                let _ = api
+                    .set_reward_paused(&auth, &broadcaster_id, rid, true)
+                    .await;
+            }
+        }
     }
 
     let _ = es_stop_tx.send(());
@@ -1073,16 +1227,18 @@ pub async fn run_twitch_bot(
 }
 
 /// Route playback to either OBS Browser Source `/clip` (video + audio via `<video>`) when
-/// `clip_enabled` is ON and OBS `/clip` has an active heartbeat, or headless `mpv` (audio-only).
+/// the track was ordered `with_clip`, `clip_enabled` is ON, and OBS `/clip` has an active
+/// heartbeat; otherwise play audio-only via headless `mpv`.
 /// Automatically falls back to `mpv` if no progressive stream is available or if CEF fails to start.
 async fn play_track_with_optional_clip(
     opts: &PlayOptions<'_>,
+    with_clip: bool,
     clip_enabled: &AtomicBool,
     clip_hub: &Mutex<ClipHub>,
     mut ctrl_rx: mpsc::UnboundedReceiver<MpvControl>,
     progress_tx: mpsc::UnboundedSender<PlaybackProgress>,
 ) -> Result<PlayOutcome, String> {
-    let want_clip = clip_enabled.load(Ordering::Relaxed);
+    let want_clip = with_clip && clip_enabled.load(Ordering::Relaxed);
     let obs_ready = want_clip && clip_hub.lock().unwrap().is_client_connected();
 
     if obs_ready {
@@ -1270,18 +1426,25 @@ fn sync_ui_and_overlay(
             requester: t.requester_name.clone(),
             provider: t.provider.clone(),
             duration_seconds: t.duration_seconds,
+            with_clip: t.with_clip,
         })
         .collect();
 
     let queue_lines: Vec<String> = items
         .iter()
         .enumerate()
-        .map(|(i, t)| format!("#{:02} {} — @{}", i + 1, t.title, t.requester))
+        .map(|(i, t)| {
+            let tag = if t.with_clip { "[CLIP] " } else { "" };
+            format!("#{:02} {}{} — @{}", i + 1, tag, t.title, t.requester)
+        })
         .collect();
 
     let np_text = now_playing
         .as_ref()
-        .map(|t| format!("{} — @{} [{}]", t.title, t.requester, t.provider))
+        .map(|t| {
+            let tag = if t.with_clip { "CLIP · " } else { "" };
+            format!("{} — @{} [{}{}]", t.title, t.requester, tag, t.provider)
+        })
         .unwrap_or_else(|| "Ничего не играет".to_string());
 
     {
@@ -1307,6 +1470,7 @@ async fn handle_song_request(
     input: String,
     redemption_id: String,
     reward_id: String,
+    with_clip: bool,
     is_manual_streamer: bool,
     bypass_limits: bool,
 ) {
@@ -1327,20 +1491,16 @@ async fn handle_song_request(
                     .send(BotUiUpdate::Status(format!("Не удалось добавить: {reason}")));
                 return;
             }
-            if ctx.reward_manageable.load(Ordering::Relaxed)
-                && ctx.config.twitch.auto_refund_on_error
-                && !red_id.is_empty()
-            {
+            let can_manage = !rew_id.is_empty()
+                && ctx.manageable_rewards.lock().unwrap().contains(&rew_id);
+            if can_manage && ctx.config.twitch.auto_refund_on_error && !red_id.is_empty() {
                 let _ = ctx
                     .api
                     .update_redemption(&ctx.auth, &ctx.broadcaster_id, &rew_id, &red_id, "CANCELED")
                     .await;
             }
             if ctx.config.twitch.announce_in_chat {
-                let prefix = if ctx.reward_manageable.load(Ordering::Relaxed)
-                    && !red_id.is_empty()
-                    && ctx.config.twitch.auto_refund_on_error
-                {
+                let prefix = if can_manage && !red_id.is_empty() && ctx.config.twitch.auto_refund_on_error {
                     "↩ Баллы возвращены: "
                 } else {
                     "✗ "
@@ -1427,6 +1587,7 @@ async fn handle_song_request(
             redemption_id,
             reward_id,
             redeemed_at: now_unix(),
+            with_clip,
         });
         q.save(&ctx.queue_path);
         pos
@@ -1437,13 +1598,14 @@ async fn handle_song_request(
     ctx.wake_player.notify_one();
 
     if !is_manual_streamer && ctx.config.twitch.announce_in_chat {
+        let kind_tag = if with_clip { " [клип]" } else { "" };
         ctx.api
             .send_chat_message(
                 &ctx.auth,
                 &ctx.broadcaster_id,
                 &ctx.broadcaster_id,
                 &format!(
-                    "✅ {user_name} заказал: {} ({}, позиция #{pos})",
+                    "✅ {user_name} заказал{kind_tag}: {} ({}, позиция #{pos})",
                     resolved.title,
                     resolved.provider.label()
                 ),

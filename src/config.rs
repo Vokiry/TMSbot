@@ -114,24 +114,30 @@ pub struct TwitchConfig {
     pub client_id: String,
     /// Optional client_secret (only for Confidential apps; leave empty for Public apps).
     pub client_secret: String,
-    /// Remembered manageable reward ID created by our app so renaming in UI updates it cleanly.
+    /// Remembered manageable reward ID created by our app for audio-only requests.
     pub managed_reward_id: String,
+    /// Remembered reward ID for video-clip requests (played in OBS Browser Source `/clip`).
+    pub clip_reward_id: String,
     pub enable_channel_points: bool,
     pub auto_pause_reward: bool,
     pub enable_chat_commands: bool,
-    /// Chat command for free song requests bypassing Channel Points (default: `"!sr"`).
+    /// Chat command for free audio-only song requests bypassing Channel Points (default: `"!sr"`).
     pub sr_command: String,
-    /// When true, only whitelisted chatters (and the broadcaster) can use `sr_command`.
+    /// Chat command for free video-clip song requests bypassing Channel Points (default: `"!src"`).
+    pub sr_clip_command: String,
+    /// When true, only whitelisted chatters (and the broadcaster) can use `sr_command` / `sr_clip_command`.
     pub sr_whitelist_only: bool,
-    /// Lowercase Twitch logins allowed to request tracks via `sr_command` without spending points.
+    /// Lowercase Twitch logins allowed to request tracks via chat commands without spending points.
     pub sr_whitelist: Vec<String>,
     pub allow_text_search: bool,
     pub announce_in_chat: bool,
     pub auto_refund_on_error: bool,
-    /// When true, play ordered tracks (video + audio) via OBS Browser Source `/clip` instead of `mpv`.
+    /// When true, enables the second Channel Points reward ("with clip") and OBS Browser Source `/clip`.
     pub clip_enabled: bool,
     pub reward_title: String,
     pub reward_cost: u32,
+    pub clip_reward_title: String,
+    pub clip_reward_cost: u32,
     pub max_track_seconds: u64,
     pub max_queue_size: usize,
     pub max_per_user: usize,
@@ -145,10 +151,12 @@ impl Default for TwitchConfig {
             client_id: String::new(),
             client_secret: String::new(),
             managed_reward_id: String::new(),
+            clip_reward_id: String::new(),
             enable_channel_points: true,
             auto_pause_reward: true,
             enable_chat_commands: true,
             sr_command: "!sr".to_string(),
+            sr_clip_command: "!src".to_string(),
             sr_whitelist_only: true,
             sr_whitelist: Vec::new(),
             allow_text_search: true,
@@ -157,6 +165,8 @@ impl Default for TwitchConfig {
             clip_enabled: false,
             reward_title: "Заказ музыки".to_string(),
             reward_cost: 500,
+            clip_reward_title: "Заказ музыки с клипом".to_string(),
+            clip_reward_cost: 1000,
             max_track_seconds: 360,
             max_queue_size: 20,
             max_per_user: 2,
@@ -192,8 +202,20 @@ impl Default for AppConfig {
 
 impl AppConfig {
     pub fn default_config_dir() -> PathBuf {
-        if let Some(proj) = ProjectDirs::from("io", "vokiry", "twitch-musicbot") {
-            proj.config_dir().to_path_buf()
+        if let Some(proj) = ProjectDirs::from("io", "vokiry", "tmsbot") {
+            let new_dir = proj.config_dir().to_path_buf();
+            // Seamless one-time migration from legacy `twitch-musicbot` config dir so users
+            // keep their Twitch login, settings, queue, bans, and downloaded yt-dlp/deno binaries.
+            if !new_dir.join("config.json").exists()
+                && !new_dir.join("tokens.json").exists()
+                && let Some(old_proj) = ProjectDirs::from("io", "vokiry", "twitch-musicbot")
+            {
+                let old_dir = old_proj.config_dir();
+                if old_dir.exists() {
+                    migrate_legacy_dir(old_dir, &new_dir);
+                }
+            }
+            new_dir
         } else {
             PathBuf::from("./state")
         }
@@ -226,6 +248,40 @@ impl AppConfig {
     }
 }
 
+fn migrate_legacy_dir(old_dir: &Path, new_dir: &Path) {
+    if fs::create_dir_all(new_dir).is_err() {
+        return;
+    }
+    for name in [
+        "config.json",
+        "tokens.json",
+        "queue.json",
+        "banned.json",
+        "paused_by_us.json",
+    ] {
+        let src = old_dir.join(name);
+        let dst = new_dir.join(name);
+        if src.exists() && !dst.exists() {
+            let _ = fs::copy(&src, &dst);
+        }
+    }
+    let old_bin = old_dir.join("bin");
+    let new_bin = new_dir.join("bin");
+    if old_bin.is_dir() && fs::create_dir_all(&new_bin).is_ok()
+        && let Ok(entries) = fs::read_dir(&old_bin)
+    {
+        for entry in entries.flatten() {
+            let src = entry.path();
+            if src.is_file() {
+                let dst = new_bin.join(entry.file_name());
+                if !dst.exists() {
+                    let _ = fs::copy(&src, &dst);
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -245,18 +301,24 @@ mod tests {
         custom.obs.watched_source = "DonatePay".into();
         custom.network.proxy_url = "socks5://127.0.0.1:10808".into();
         custom.twitch.sr_command = "!free".into();
+        custom.twitch.sr_clip_command = "!clip".into();
         custom.twitch.sr_whitelist_only = true;
         custom.twitch.sr_whitelist = vec!["friend_one".into(), "vip_two".into()];
         custom.twitch.clip_enabled = true;
+        custom.twitch.clip_reward_title = "Клип на экран".into();
+        custom.twitch.clip_reward_cost = 1500;
         custom.save(&path).expect("save config");
 
         let loaded = AppConfig::load_or_default(&path);
         assert_eq!(loaded.obs.watched_source, "DonatePay");
         assert_eq!(loaded.network.proxy_url, "socks5://127.0.0.1:10808");
         assert_eq!(loaded.twitch.sr_command, "!free");
+        assert_eq!(loaded.twitch.sr_clip_command, "!clip");
         assert!(loaded.twitch.sr_whitelist_only);
         assert_eq!(loaded.twitch.sr_whitelist, vec!["friend_one", "vip_two"]);
         assert!(loaded.twitch.clip_enabled);
+        assert_eq!(loaded.twitch.clip_reward_title, "Клип на экран");
+        assert_eq!(loaded.twitch.clip_reward_cost, 1500);
 
         let _ = fs::remove_dir_all(&dir);
     }

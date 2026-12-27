@@ -535,17 +535,18 @@ export struct RewardRow {
     enabled: bool,
     paused: bool,
     selected: bool,
+    selected-clip: bool,
     needs-input: bool,
 }
 
 export component AppTray inherits SystemTrayIcon {
-    in property <string> tray-status: "Twitch Music Stack";
+    in property <string> tray-status: "TMSbot";
     in property <image> tray-icon-image;
     in-out property <bool> tray-visible: true;
 
     icon: tray-icon-image;
     tooltip: tray-status;
-    title: "Twitch Music Stack";
+    title: "TMSbot";
     visible: tray-visible;
 
     callback open-window();
@@ -582,7 +583,9 @@ export component AppTray inherits SystemTrayIcon {
 }
 
 export component AppWindow inherits Window {
-    title: "Twitch Music Stack";
+    title: "TMSbot";
+    in property <image> window-icon;
+    icon: window-icon;
     default-font-family: Palette.font-sans;
     preferred-width: 740px;
     preferred-height: 670px;
@@ -631,6 +634,8 @@ export component AppWindow inherits Window {
     in property <string> bot-status-text: "Плеер остановлен";
     in-out property <string> reward-title: "Заказ музыки";
     in-out property <string> reward-cost: "500";
+    in-out property <string> clip-reward-title: "Заказ музыки с клипом";
+    in-out property <string> clip-reward-cost: "1000";
     in-out property <string> max-track-min: "6";
     in-out property <string> user-cooldown-sec: "60";
     in property <string> reward-status-text: "Награда создастся автоматически при запуске бота (с авто-паузой при остановке).";
@@ -640,6 +645,7 @@ export component AppWindow inherits Window {
     in-out property <bool> auto-pause-reward: true;
     in-out property <bool> enable-chat-commands: true;
     in-out property <string> sr-command: "!sr";
+    in-out property <string> sr-clip-command: "!src";
     in-out property <bool> sr-whitelist-only: true;
     in-out property <string> whitelist-input: "";
     in property <[string]> sr-whitelist-items: [];
@@ -688,9 +694,12 @@ export component AppWindow inherits Window {
     callback twitch-logout();
     callback toggle-bot();
     callback sync-reward();
+    callback sync-clip-reward();
     callback refresh-rewards();
     callback create-reward();
+    callback create-clip-reward();
     callback select-reward(int);
+    callback select-clip-reward(int);
     callback toggle-reward-enabled(int);
     callback delete-reward(int);
     callback add-whitelist-user();
@@ -772,40 +781,7 @@ export component AppWindow inherits Window {
                         spacing: 14px;
                         alignment: stretch;
 
-                        // Neutral Geometric Equalizer Emblem (strictly de-branded, 0px)
-                        Rectangle {
-                            width: 34px;
-                            height: 34px;
-                            y: (parent.height - self.height) / 2;
-                            border-radius: 0px;
-                            background: Palette.oled;
-                            border-width: 1px;
-                            border-color: is-paused-by-bot ? Palette.mauve-border : Palette.seam-strong;
-
-                            Rectangle {
-                                x: 7px;
-                                y: 15px;
-                                width: 4px;
-                                height: 12px;
-                                background: Palette.sky;
-                            }
-                            Rectangle {
-                                x: 15px;
-                                y: 7px;
-                                width: 4px;
-                                height: 20px;
-                                background: Palette.teal;
-                            }
-                            Rectangle {
-                                x: 23px;
-                                y: 12px;
-                                width: 4px;
-                                height: 15px;
-                                background: Palette.mauve;
-                            }
-                        }
-
-                        // App Title + Live Status Line
+                        // App Title + Live Status Line (logo excluded from app UI, icon-only)
                         VerticalLayout {
                             spacing: 4px;
                             alignment: center;
@@ -816,7 +792,7 @@ export component AppWindow inherits Window {
                                 alignment: start;
 
                                 Text {
-                                    text: "TWITCH MUSIC STACK";
+                                    text: "TMSBOT";
                                     font-family: Palette.font-display;
                                     font-size: 15px;
                                     font-weight: 700;
@@ -962,12 +938,15 @@ export component AppWindow inherits Window {
                 // ------------------------------------------------------------
                 // TAB 01: STANDALONE PLAYER & QUEUE MATRIX
                 // ------------------------------------------------------------
-                if active-tab == 0 : Rectangle {
+                if active-tab == 0 : ScrollView {
                     vertical-stretch: 1;
-                    background: Palette.seam;
+                    content-width: self.visible-width;
 
-                    VerticalLayout {
-                        spacing: 1px;
+                    Rectangle {
+                        background: Palette.seam;
+
+                        VerticalLayout {
+                            spacing: 1px;
 
                         // Cell 01.1: Live Now Playing Deck + Transport + Volume
                         Rectangle {
@@ -1198,6 +1177,7 @@ export component AppWindow inherits Window {
                                 // Recessed #0b0b13 OLED Queue Well
                                 Rectangle {
                                     vertical-stretch: 1;
+                                    min-height: 150px;
                                     background: Palette.oled;
                                     border-width: 1px;
                                     border-color: Palette.seam-strong;
@@ -1406,6 +1386,7 @@ export component AppWindow inherits Window {
                                 }
                             }
                         }
+                        }
                     }
                 }
 
@@ -1414,6 +1395,7 @@ export component AppWindow inherits Window {
                 // ------------------------------------------------------------
                 if active-tab == 1 : ScrollView {
                     vertical-stretch: 1;
+                    content-width: self.visible-width;
 
                     Rectangle {
                         background: Palette.seam;
@@ -1566,7 +1548,7 @@ export component AppWindow inherits Window {
                                         }
                                     }
 
-                                    // Reward Title + Cost + Create / Sync
+                                    // Reward #1 (Audio-only): Title + Cost + Create / Sync
                                     HorizontalLayout {
                                         spacing: 8px;
 
@@ -1574,11 +1556,11 @@ export component AppWindow inherits Window {
                                             horizontal-stretch: 1;
                                             spacing: 4px;
                                             Text {
-                                                text: "НАЗВАНИЕ НАГРАДЫ";
+                                                text: "НАГРАДА №1 · ОБЫЧНЫЙ ЗАКАЗ (ТОЛЬКО ЗВУК)";
                                                 font-family: Palette.font-mono;
                                                 font-size: 9px;
                                                 font-weight: 600;
-                                                color: Palette.overlay1;
+                                                color: Palette.sky;
                                             }
                                             SwissInput {
                                                 text <=> reward-title;
@@ -1588,7 +1570,7 @@ export component AppWindow inherits Window {
                                         }
 
                                         VerticalLayout {
-                                            width: 96px;
+                                            width: 90px;
                                             spacing: 4px;
                                             Text {
                                                 text: "ЦЕНА (БАЛЛЫ)";
@@ -1626,6 +1608,71 @@ export component AppWindow inherits Window {
                                                     variant: "signal";
                                                     enabled: bot-running;
                                                     clicked => { sync-reward(); }
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    // Reward #2 (With Video Clip in OBS /clip): shown when clip mode is enabled
+                                    if clip-enabled : HorizontalLayout {
+                                        spacing: 8px;
+
+                                        VerticalLayout {
+                                            horizontal-stretch: 1;
+                                            spacing: 4px;
+                                            Text {
+                                                text: "НАГРАДА №2 · ЗАКАЗ С КЛИПОМ (OBS /CLIP)";
+                                                font-family: Palette.font-mono;
+                                                font-size: 9px;
+                                                font-weight: 600;
+                                                color: Palette.mauve;
+                                            }
+                                            SwissInput {
+                                                text <=> clip-reward-title;
+                                                placeholder-text: "Заказ музыки с клипом";
+                                                edited => { settings-changed(); }
+                                            }
+                                        }
+
+                                        VerticalLayout {
+                                            width: 90px;
+                                            spacing: 4px;
+                                            Text {
+                                                text: "ЦЕНА (БАЛЛЫ)";
+                                                font-family: Palette.font-mono;
+                                                font-size: 9px;
+                                                font-weight: 600;
+                                                color: Palette.overlay1;
+                                            }
+                                            SwissInput {
+                                                mono: true;
+                                                text <=> clip-reward-cost;
+                                                placeholder-text: "1000";
+                                                edited => { settings-changed(); }
+                                            }
+                                        }
+
+                                        VerticalLayout {
+                                            spacing: 4px;
+                                            Text {
+                                                text: " ";
+                                                font-size: 9px;
+                                            }
+                                            HorizontalLayout {
+                                                spacing: 6px;
+
+                                                SwissButton {
+                                                    text: "+ СОЗДАТЬ";
+                                                    variant: "ink";
+                                                    enabled: twitch-logged-in && !rewards-loading;
+                                                    clicked => { create-clip-reward(); }
+                                                }
+
+                                                SwissButton {
+                                                    text: "ПРИМЕНИТЬ";
+                                                    variant: "signal";
+                                                    enabled: bot-running;
+                                                    clicked => { sync-clip-reward(); }
                                                 }
                                             }
                                         }
@@ -1696,22 +1743,26 @@ export component AppWindow inherits Window {
 
                                                 for rew[idx] in channel-rewards : Rectangle {
                                                     height: 32px;
-                                                    background: rew.selected ? #19222b : Palette.crust;
+                                                    background: (rew.selected || rew.selected-clip) ? #19222b : Palette.crust;
                                                     border-width: 1px;
-                                                    border-color: rew.selected ? Palette.sky-border : Palette.seam;
+                                                    border-color: rew.selected ? Palette.sky-border
+                                                        : rew.selected-clip ? Palette.mauve-border
+                                                        : Palette.seam;
 
                                                     HorizontalLayout {
                                                         padding-left: 8px;
                                                         padding-right: 6px;
-                                                        spacing: 6px;
+                                                        spacing: 5px;
                                                         alignment: stretch;
 
-                                                        // Active diode
+                                                        // Active diode (Sky = audio, Mauve = clip)
                                                         Rectangle {
                                                             width: 6px;
                                                             height: 6px;
                                                             y: (parent.height - self.height) / 2;
-                                                            background: rew.selected ? Palette.sky : (rew.enabled ? Palette.overlay0 : Palette.red);
+                                                            background: rew.selected ? Palette.sky
+                                                                : rew.selected-clip ? Palette.mauve
+                                                                : (rew.enabled ? Palette.overlay0 : Palette.red);
                                                         }
 
                                                         Text {
@@ -1719,7 +1770,7 @@ export component AppWindow inherits Window {
                                                             text: rew.title;
                                                             font-family: Palette.font-sans;
                                                             font-size: 12px;
-                                                            font-weight: rew.selected ? 700 : 500;
+                                                            font-weight: (rew.selected || rew.selected-clip) ? 700 : 500;
                                                             color: rew.enabled ? Palette.text : Palette.overlay1;
                                                             vertical-alignment: center;
                                                             overflow: elide;
@@ -1787,11 +1838,19 @@ export component AppWindow inherits Window {
                                                         }
 
                                                         SwissButton {
-                                                            text: rew.selected ? "ВЫБРАНА" : "ВЫБРАТЬ";
+                                                            text: rew.selected ? "✓ АУДИО" : "АУДИО";
                                                             variant: rew.selected ? "signal" : "default";
                                                             compact: true;
                                                             enabled: !rew.selected;
                                                             clicked => { select-reward(idx); }
+                                                        }
+
+                                                        if clip-enabled : SwissButton {
+                                                            text: rew.selected-clip ? "✓ КЛИП" : "КЛИП";
+                                                            variant: rew.selected-clip ? "signal" : "default";
+                                                            compact: true;
+                                                            enabled: !rew.selected-clip;
+                                                            clicked => { select-clip-reward(idx); }
                                                         }
 
                                                         if rew.manageable : SwissButton {
@@ -1970,25 +2029,43 @@ export component AppWindow inherits Window {
                                         }
                                     }
 
-                                    // Command name + Whitelist-only toggle
+                                    // Command names (Audio + Clip) + Whitelist-only toggle
                                     HorizontalLayout {
-                                        spacing: 12px;
+                                        spacing: 10px;
                                         alignment: stretch;
 
                                         VerticalLayout {
-                                            width: 140px;
+                                            width: 112px;
                                             spacing: 4px;
                                             Text {
-                                                text: "КОМАНДА В ЧАТЕ";
+                                                text: "КОМАНДА (ЗВУК)";
                                                 font-family: Palette.font-mono;
                                                 font-size: 9px;
                                                 font-weight: 600;
-                                                color: Palette.overlay1;
+                                                color: Palette.sky;
                                             }
                                             SwissInput {
                                                 mono: true;
                                                 text <=> sr-command;
                                                 placeholder-text: "!sr";
+                                                edited => { settings-changed(); }
+                                            }
+                                        }
+
+                                        VerticalLayout {
+                                            width: 112px;
+                                            spacing: 4px;
+                                            Text {
+                                                text: "КОМАНДА (КЛИП)";
+                                                font-family: Palette.font-mono;
+                                                font-size: 9px;
+                                                font-weight: 600;
+                                                color: Palette.mauve;
+                                            }
+                                            SwissInput {
+                                                mono: true;
+                                                text <=> sr-clip-command;
+                                                placeholder-text: "!src";
                                                 edited => { settings-changed(); }
                                             }
                                         }
@@ -2007,7 +2084,7 @@ export component AppWindow inherits Window {
                                                 height: 30px;
                                                 HorizontalLayout {
                                                     SwissCheckBox {
-                                                        text: "Только для вайтлиста (и стримера) · остальные за баллы";
+                                                        text: "Только для вайтлиста (и стримера)";
                                                         checked <=> sr-whitelist-only;
                                                         toggled => { settings-changed(); }
                                                     }
@@ -2048,7 +2125,7 @@ export component AppWindow inherits Window {
                                             HorizontalLayout {
                                                 spacing: 10px;
                                                 Text {
-                                                    text: "[ ВАЙТЛИСТ КОМАНДЫ " + sr-command + " ]";
+                                                    text: "[ ВАЙТЛИСТ: " + sr-command + " / " + sr-clip-command + " ]";
                                                     font-family: Palette.font-mono;
                                                     font-size: 9px;
                                                     font-weight: 600;
@@ -2127,6 +2204,7 @@ export component AppWindow inherits Window {
                 // ------------------------------------------------------------
                 if active-tab == 2 : ScrollView {
                     vertical-stretch: 1;
+                    content-width: self.visible-width;
 
                     Rectangle {
                         background: Palette.seam;
