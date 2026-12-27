@@ -941,11 +941,15 @@ export component AppWindow inherits Window {
                 if active-tab == 0 : ScrollView {
                     vertical-stretch: 1;
                     content-width: self.visible-width;
+                    content-height: max(self.visible-height, tab0-layout.preferred-height);
+                    horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
+                    vertical-scrollbar-policy: ScrollBarPolicy.always-on;
 
                     Rectangle {
+                        height: max(parent.visible-height, tab0-layout.preferred-height);
                         background: Palette.seam;
 
-                        VerticalLayout {
+                        tab0-layout := VerticalLayout {
                             spacing: 1px;
 
                         // Cell 01.1: Live Now Playing Deck + Transport + Volume
@@ -1396,11 +1400,15 @@ export component AppWindow inherits Window {
                 if active-tab == 1 : ScrollView {
                     vertical-stretch: 1;
                     content-width: self.visible-width;
+                    content-height: max(self.visible-height, tab1-layout.preferred-height);
+                    horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
+                    vertical-scrollbar-policy: ScrollBarPolicy.always-on;
 
                     Rectangle {
+                        height: max(parent.visible-height, tab1-layout.preferred-height);
                         background: Palette.seam;
 
-                        VerticalLayout {
+                        tab1-layout := VerticalLayout {
                             spacing: 1px;
 
                             // Cell 02.1: 1-Click Twitch OAuth PKCE Account
@@ -2205,11 +2213,15 @@ export component AppWindow inherits Window {
                 if active-tab == 2 : ScrollView {
                     vertical-stretch: 1;
                     content-width: self.visible-width;
+                    content-height: max(self.visible-height, tab2-layout.preferred-height);
+                    horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
+                    vertical-scrollbar-policy: ScrollBarPolicy.always-on;
 
                     Rectangle {
+                        height: max(parent.visible-height, tab2-layout.preferred-height);
                         background: Palette.seam;
 
-                        VerticalLayout {
+                        tab2-layout := VerticalLayout {
                             spacing: 1px;
 
                             // Cell 03.1: Background Player Auto-Pause
