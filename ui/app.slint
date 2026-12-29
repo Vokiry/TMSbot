@@ -637,6 +637,7 @@ export component AppWindow inherits Window {
     in property <[string]> sr-whitelist-items: [];
     in-out property <bool> allow-text-search: true;
     in-out property <bool> auto-refund-on-error: true;
+    in-out property <bool> non-verbose-mode: false;
 
     // Player & Queue live state
     in-out property <float> player-volume: 85.0;
@@ -1803,6 +1804,12 @@ export component AppWindow inherits Window {
                                     checked <=> allow-text-search;
                                     toggled => { settings-changed(); }
                                 }
+                            }
+
+                            StudioCheckBox {
+                                text: "Тихий режим (Non-Verbose — без сообщений в чат)";
+                                checked <=> non-verbose-mode;
+                                toggled => { settings-changed(); }
                             }
 
                             // Quiet status footer line

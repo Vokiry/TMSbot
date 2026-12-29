@@ -313,6 +313,7 @@ mod tests {
         custom.twitch.clip_enabled = true;
         custom.twitch.clip_reward_title = "Клип на экран".into();
         custom.twitch.clip_reward_cost = 1500;
+        custom.twitch.announce_in_chat = false;
         custom.save(&path).expect("save config");
 
         let loaded = AppConfig::load_or_default(&path);
@@ -325,6 +326,7 @@ mod tests {
         assert!(loaded.twitch.clip_enabled);
         assert_eq!(loaded.twitch.clip_reward_title, "Клип на экран");
         assert_eq!(loaded.twitch.clip_reward_cost, 1500);
+        assert!(!loaded.twitch.announce_in_chat);
 
         let _ = fs::remove_dir_all(&dir);
     }

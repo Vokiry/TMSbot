@@ -463,12 +463,9 @@ pub async fn run_twitch_bot(
                     }),
                 );
 
-                let (announce, auto_refund) = {
-                    let tc = live_twitch.lock().unwrap();
-                    (tc.announce_in_chat, tc.auto_refund_on_error)
-                };
+                let announce_start = live_twitch.lock().unwrap().announce_in_chat;
 
-                if announce {
+                if announce_start {
                     api.send_chat_message(
                         &auth,
                         &broadcaster_id,
@@ -571,6 +568,10 @@ pub async fn run_twitch_bot(
                     }
                     Err(err) => {
                         warn!("Ошибка воспроизведения '{}': {err}", track.title);
+                        let (announce_err, auto_refund) = {
+                            let tc = live_twitch.lock().unwrap();
+                            (tc.announce_in_chat, tc.auto_refund_on_error)
+                        };
                         if can_manage && auto_refund && !track.redemption_id.is_empty() {
                             let _ = api
                                 .update_redemption(
@@ -582,7 +583,7 @@ pub async fn run_twitch_bot(
                                 )
                                 .await;
                         }
-                        if announce {
+                        if announce_err {
                             api.send_chat_message(
                                 &auth,
                                 &broadcaster_id,
@@ -1179,6 +1180,9 @@ pub async fn run_twitch_bot(
                                 }
                             }
                             ChatCommand::NowPlaying if enable_chat_commands => {
+                                if !live_twitch.lock().unwrap().announce_in_chat {
+                                    continue;
+                                }
                                 let reply = match overlay_state.lock().unwrap().now_playing.clone() {
                                     Some(t) => format!("🎵 Сейчас играет: {} (заказал {})", t.title, t.requester),
                                     None => "Сейчас играет фоновая музыка.".to_string(),
@@ -1191,6 +1195,9 @@ pub async fn run_twitch_bot(
                                 });
                             }
                             ChatCommand::Queue if enable_chat_commands => {
+                                if !live_twitch.lock().unwrap().announce_in_chat {
+                                    continue;
+                                }
                                 let list: Vec<String> = queue
                                     .lock()
                                     .unwrap()
@@ -1570,9 +1577,9 @@ async fn handle_song_request(
         }
     };
 
-    let (allow_search, max_secs, announce) = {
+    let (allow_search, max_secs) = {
         let tc = ctx.live_twitch.lock().unwrap();
-        (tc.allow_text_search, tc.max_track_seconds, tc.announce_in_chat)
+        (tc.allow_text_search, tc.max_track_seconds)
     };
 
     let parsed = match parse_request_input(&input, allow_search || is_manual_streamer || bypass_limits) {
@@ -1654,7 +1661,7 @@ async fn handle_song_request(
     sync_ui_and_overlay(&ctx.queue, &ctx.overlay_state, &ctx.ui_tx, np);
     ctx.wake_player.notify_one();
 
-    if !is_manual_streamer && announce {
+    if !is_manual_streamer && ctx.live_twitch.lock().unwrap().announce_in_chat {
         let kind_tag = if with_clip { " [клип]" } else { "" };
         ctx.api
             .send_chat_message(

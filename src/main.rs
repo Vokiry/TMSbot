@@ -373,6 +373,7 @@ fn main() -> Result<(), slint::PlatformError> {
     ))));
     ui.set_allow_text_search(cfg.twitch.allow_text_search);
     ui.set_auto_refund_on_error(cfg.twitch.auto_refund_on_error);
+    ui.set_non_verbose_mode(!cfg.twitch.announce_in_chat);
     ui.set_player_volume(cfg.twitch.player_volume as f32);
     ui.set_clip_enabled(cfg.twitch.clip_enabled);
     ui.set_dock_url_text(format!("http://localhost:{}/dock", cfg.http_port).into());
@@ -1590,6 +1591,7 @@ fn main() -> Result<(), slint::PlatformError> {
             let sr_whitelist_only = ui.get_sr_whitelist_only();
             let allow_search = ui.get_allow_text_search();
             let auto_refund = ui.get_auto_refund_on_error();
+            let non_verbose = ui.get_non_verbose_mode();
             let clip_enabled = ui.get_clip_enabled();
             let volume = ui.get_player_volume().clamp(5.0, 100.0) as u8;
 
@@ -1641,6 +1643,7 @@ fn main() -> Result<(), slint::PlatformError> {
                 st.config.twitch.sr_clip_command = sr_clip_command;
                 st.config.twitch.sr_whitelist_only = sr_whitelist_only;
                 st.config.twitch.allow_text_search = allow_search;
+                st.config.twitch.announce_in_chat = !non_verbose;
                 st.config.twitch.auto_refund_on_error = auto_refund;
                 st.config.twitch.clip_enabled = clip_enabled;
                 st.config.twitch.player_volume = volume;
