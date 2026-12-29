@@ -72,6 +72,10 @@ impl RequestQueue {
         }
     }
 
+    pub fn update_limits(&mut self, limits: QueueLimits) {
+        self.limits = limits;
+    }
+
     pub fn load_bans(&mut self, path: &Path) {
         if let Ok(raw) = fs::read_to_string(path)
             && let Ok(list) = serde_json::from_str::<Vec<String>>(&raw)
@@ -87,7 +91,7 @@ impl RequestQueue {
         let mut list: Vec<&String> = self.banned_urls.iter().collect();
         list.sort();
         if let Ok(json) = serde_json::to_string_pretty(&list) {
-            let _ = fs::write(path, json);
+            write_atomic_json(path, &json);
         }
     }
 
@@ -202,7 +206,7 @@ impl RequestQueue {
             let _ = fs::create_dir_all(parent);
         }
         if let Ok(json) = serde_json::to_string_pretty(&self.items) {
-            let _ = fs::write(path, json);
+            write_atomic_json(path, &json);
         }
     }
 
@@ -216,6 +220,18 @@ impl RequestQueue {
             }
         }
         q
+    }
+}
+
+fn write_atomic_json(path: &Path, json: &str) {
+    let tmp = path.with_extension("json.tmp");
+    if fs::write(&tmp, json).is_ok() {
+        if fs::rename(&tmp, path).is_err() {
+            let _ = fs::write(path, json);
+            let _ = fs::remove_file(&tmp);
+        }
+    } else {
+        let _ = fs::write(path, json);
     }
 }
 
@@ -269,7 +285,7 @@ mod tests {
 
     #[test]
     fn remove_at_drain_and_ban_list_work() {
-        let ban_path = std::env::temp_dir().join("twitch_musicbot_ban_test.json");
+        let ban_path = std::env::temp_dir().join("tmsbot_ban_test.json");
         let mut q = RequestQueue::new(QueueLimits::default());
         q.push(sample_track("u1", "https://youtu.be/aaaaaaaaaaa"));
         q.push(sample_track("u2", "https://youtu.be/bbbbbbbbbbb"));
@@ -296,7 +312,7 @@ mod tests {
 
     #[test]
     fn persistence_roundtrip() {
-        let path = std::env::temp_dir().join("twitch_musicbot_queue_test.json");
+        let path = std::env::temp_dir().join("tmsbot_queue_test.json");
         let mut q = RequestQueue::new(QueueLimits::default());
         q.push(sample_track("u1", "https://vkvideo.ru/video-1_2"));
         q.save(&path);
@@ -306,5 +322,26 @@ mod tests {
         assert_eq!(loaded.pop_next().unwrap().url, "https://vkvideo.ru/video-1_2");
         assert!(loaded.is_empty());
         let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn update_limits_applies_live() {
+        let mut q = RequestQueue::new(QueueLimits {
+            max_queue_size: 1,
+            max_per_user: 1,
+            user_cooldown_seconds: 60,
+            max_track_seconds: 300,
+        });
+        q.push(sample_track("u1", "https://youtu.be/11111111111"));
+        assert!(q.can_add("u2", "https://youtu.be/22222222222").is_err());
+
+        q.update_limits(QueueLimits {
+            max_queue_size: 5,
+            max_per_user: 2,
+            user_cooldown_seconds: 0,
+            max_track_seconds: 600,
+        });
+        assert!(q.can_add("u2", "https://youtu.be/22222222222").is_ok());
+        assert!(q.can_add("u1", "https://youtu.be/33333333333").is_ok());
     }
 }

@@ -21,12 +21,12 @@ pub struct EngineStatus {
 
 impl EngineStatus {
     pub fn summary(&self) -> String {
-        let mark = |p: &Option<String>| if p.is_some() { "✓" } else { "✗" };
+        let state = |p: &Option<String>| if p.is_some() { "OK" } else { "нет" };
         format!(
-            "{} yt-dlp   {} deno (JS)   {} mpv",
-            mark(&self.yt_dlp_path),
-            mark(&self.deno_path),
-            mark(&self.mpv_path)
+            "yt-dlp: {} · deno: {} · mpv: {}",
+            state(&self.yt_dlp_path),
+            state(&self.deno_path),
+            state(&self.mpv_path)
         )
     }
 
@@ -159,12 +159,14 @@ pub async fn download_or_update_engine(
 
     let mut builder = reqwest::Client::builder()
         .timeout(Duration::from_secs(120))
-        .user_agent("twitch-musicbot/0.2");
+        .user_agent(concat!("tmsbot/", env!("CARGO_PKG_VERSION")));
     if let Some(p) = proxy_url
         && !p.trim().is_empty()
         && let Ok(proxy) = reqwest::Proxy::all(p.trim())
     {
         builder = builder.proxy(proxy);
+    } else {
+        builder = builder.no_proxy();
     }
     let client = builder
         .build()
@@ -188,8 +190,13 @@ pub async fn download_or_update_engine(
         .bytes()
         .await
         .map_err(|e| format!("Ошибка чтения yt-dlp: {e}"))?;
-    fs::write(&ytdlp_dest, &bytes).map_err(|e| format!("Ошибка записи yt-dlp: {e}"))?;
-    make_executable(&ytdlp_dest);
+    let ytdlp_tmp = dir.join(format!("{}.tmp", exe_name("yt-dlp")));
+    fs::write(&ytdlp_tmp, &bytes).map_err(|e| format!("Ошибка записи yt-dlp: {e}"))?;
+    make_executable(&ytdlp_tmp);
+    fs::rename(&ytdlp_tmp, &ytdlp_dest).map_err(|e| {
+        let _ = fs::remove_file(&ytdlp_tmp);
+        format!("Ошибка замены yt-dlp: {e}")
+    })?;
 
     // 2. Download latest deno
     let deno_url = if cfg!(windows) {
@@ -239,12 +246,12 @@ pub async fn download_or_update_engine(
 
     if status.mpv_path.is_none() {
         Ok(format!(
-            "yt-dlp и deno обновлены! Установите mpv (или положите {} в {}).",
+            "yt-dlp и deno обновлены. Установите mpv или положите {} в {}",
             exe_name("mpv"),
             dir.display()
         ))
     } else {
-        Ok("Готово! yt-dlp, deno и mpv готовы к работе.".to_string())
+        Ok("yt-dlp, deno и mpv готовы к работе".to_string())
     }
 }
 
@@ -256,19 +263,27 @@ fn extract_single_binary_from_zip(
     let reader = Cursor::new(zip_bytes);
     let mut archive =
         zip::ZipArchive::new(reader).map_err(|e| format!("Ошибка распаковки ZIP: {e}"))?;
+    let tmp = dest.with_extension("tmp");
     for i in 0..archive.len() {
         let mut file = archive
             .by_index(i)
             .map_err(|e| format!("Ошибка чтения архива: {e}"))?;
         if file.name().is_ok_and(|n| n.ends_with(target_filename)) {
-            let mut out =
-                fs::File::create(dest).map_err(|e| format!("Ошибка создания файла: {e}"))?;
-            std::io::copy(&mut file, &mut out)
-                .map_err(|e| format!("Ошибка распаковки бинарника: {e}"))?;
+            {
+                let mut out =
+                    fs::File::create(&tmp).map_err(|e| format!("Ошибка создания файла: {e}"))?;
+                std::io::copy(&mut file, &mut out)
+                    .map_err(|e| format!("Ошибка распаковки бинарника: {e}"))?;
+            }
+            make_executable(&tmp);
+            fs::rename(&tmp, dest).map_err(|e| {
+                let _ = fs::remove_file(&tmp);
+                format!("Ошибка замены файла: {e}")
+            })?;
             return Ok(());
         }
     }
-    Err(format!("Файл {target_filename} не найден внутри ZIP-архива."))
+    Err(format!("Файл {target_filename} не найден внутри ZIP-архива"))
 }
 
 #[cfg(unix)]

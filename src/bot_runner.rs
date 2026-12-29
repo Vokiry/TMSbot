@@ -5,7 +5,7 @@
 //! - Live `mpv` JSON IPC (real-time volume, Play/Pause, live elapsed/duration progress bar)
 //! - Full moderation: per-track remove with automatic refund, clear-with-refund, ban list, manual add
 
-use crate::config::{AppConfig, YoutubeTransportMode};
+use crate::config::{AppConfig, NetworkConfig, TwitchConfig, YoutubeTransportMode};
 use crate::media::MediaController;
 use crate::network::is_proxy_reachable;
 use crate::network::tls_split::TlsSplitProxy;
@@ -15,6 +15,7 @@ use crate::player::queue::{QueueLimits, QueuedTrack, RequestQueue};
 use crate::player::resolver::{
     parse_request_input, resolve_clip_stream, resolve_track, ResolveOptions, ResolvedClipStream,
 };
+use crate::state::{clear_paused_flag, persist_paused_flag};
 use crate::triggers::twitch::api::{TwitchApi, DEFAULT_REWARD_PROMPT};
 use crate::triggers::twitch::auth::TwitchAuth;
 use crate::triggers::twitch::eventsub::{
@@ -66,7 +67,8 @@ fn now_unix() -> u64 {
 /// Shared context passed to spawned async request-resolution tasks.
 #[derive(Clone)]
 struct RequestContext {
-    config: Arc<AppConfig>,
+    live_twitch: Arc<Mutex<TwitchConfig>>,
+    network: Arc<NetworkConfig>,
     yt_dlp_path: Arc<String>,
     bin_dir: Arc<PathBuf>,
     effective_proxy: Arc<Option<String>>,
@@ -130,7 +132,7 @@ pub async fn run_twitch_bot(
         (engine.yt_dlp_path.clone(), engine.mpv_path.clone())
     else {
         let _ = ui_tx.send(BotUiUpdate::Status(format!(
-            "Движок не готов ({}). Откройте вкладку 03 и нажмите «Установить / обновить».",
+            "Движок не готов ({}). Откройте вкладку «Настройки» и нажмите «Установить / обновить»",
             engine.summary()
         )));
         let _ = ui_tx.send(BotUiUpdate::Running(false));
@@ -227,7 +229,7 @@ pub async fn run_twitch_bot(
                     )
                 });
                 if !res.manageable {
-                    reward_warning = Some("аудио-награда в режиме чтения (см. вкладку 02)".to_string());
+                    reward_warning = Some("аудио-награда в режиме чтения (см. вкладку «Twitch»)".to_string());
                 }
                 let _ = ui_tx.send(BotUiUpdate::RewardInfo {
                     for_clip: false,
@@ -324,8 +326,12 @@ pub async fn run_twitch_bot(
         snap.bot_running = true;
     }
 
+    let live_twitch = Arc::new(Mutex::new(config.twitch.clone()));
+    let state_file = config_dir.join("paused_by_us.json");
+
     let req_ctx = RequestContext {
-        config: Arc::new(config.clone()),
+        live_twitch: Arc::clone(&live_twitch),
+        network: Arc::new(config.network.clone()),
         yt_dlp_path: Arc::new(yt_dlp_path.clone()),
         bin_dir: Arc::new(bin_dir(&config_dir)),
         effective_proxy: Arc::new(effective_proxy.clone()),
@@ -392,11 +398,11 @@ pub async fn run_twitch_bot(
         let yt_dlp_path = yt_dlp_path.clone();
         let effective_proxy = effective_proxy.clone();
         let broadcaster_id = broadcaster_id.clone();
+        let live_twitch = Arc::clone(&live_twitch);
+        let state_file = state_file.clone();
         let preferred_player = config.media.selected_player_id.clone();
         let cookies_browser = config.network.cookies_browser.clone();
         let force_ipv4 = config.network.force_ipv4;
-        let announce = config.twitch.announce_in_chat;
-        let auto_refund = config.twitch.auto_refund_on_error;
 
         tokio::spawn(async move {
             let mut paused_player_id: Option<String> = None;
@@ -408,6 +414,7 @@ pub async fn run_twitch_bot(
                         tokio::select! {
                             _ = &mut play_stop_rx => {
                                 media.lock().await.resume(&pid).await;
+                                clear_paused_flag(&state_file);
                                 break;
                             }
                             _ = tokio::time::sleep(Duration::from_secs(2)) => {}
@@ -417,6 +424,7 @@ pub async fn run_twitch_bot(
                             continue;
                         }
                         media.lock().await.resume(&pid).await;
+                        clear_paused_flag(&state_file);
                         overlay_state.lock().unwrap().paused_by_bot = false;
                         let _ = ui_tx.send(BotUiUpdate::BackgroundPaused(false));
                         sync_ui_and_overlay(&queue, &overlay_state, &ui_tx, None);
@@ -430,10 +438,11 @@ pub async fn run_twitch_bot(
 
                 queue.lock().unwrap().save(&queue_path);
 
-                // Deterministically pause background player if playing
+                // Deterministically pause background player if playing, persisting fail-open flag
                 if paused_player_id.is_none() {
                     let paused = media.lock().await.pause_if_playing(&preferred_player).await;
                     if let Some(pid) = paused {
+                        persist_paused_flag(&state_file, &pid);
                         paused_player_id = Some(pid);
                         overlay_state.lock().unwrap().paused_by_bot = true;
                         let _ = ui_tx.send(BotUiUpdate::BackgroundPaused(true));
@@ -453,6 +462,11 @@ pub async fn run_twitch_bot(
                         with_clip: track.with_clip,
                     }),
                 );
+
+                let (announce, auto_refund) = {
+                    let tc = live_twitch.lock().unwrap();
+                    (tc.announce_in_chat, tc.auto_refund_on_error)
+                };
 
                 if announce {
                     api.send_chat_message(
@@ -514,6 +528,7 @@ pub async fn run_twitch_bot(
                         clip_hub.lock().unwrap().clear_any();
                         if let Some(pid) = paused_player_id.take() {
                             media.lock().await.resume(&pid).await;
+                            clear_paused_flag(&state_file);
                         }
                         prog_task.abort();
                         break;
@@ -609,8 +624,8 @@ pub async fn run_twitch_bot(
     hourly_validate.tick().await; // skip immediate t=0 tick (already validated on startup)
 
     let initial_status = match reward_warning {
-        Some(ref w) => format!("Активен (@{broadcaster_login}) · ⚠ {w}"),
-        None => format!("Бот активен (@{broadcaster_login}) — ожидание заказов"),
+        Some(ref w) => format!("Активен (@{broadcaster_login}) · {w}"),
+        None => format!("Плеер активен (@{broadcaster_login}) — ожидание заказов"),
     };
     let _ = ui_tx.send(BotUiUpdate::Status(initial_status));
 
@@ -621,17 +636,18 @@ pub async fn run_twitch_bot(
                 break;
             }
             _ = hourly_validate.tick() => {
+                let enable_cp = live_twitch.lock().unwrap().enable_channel_points;
                 let res = auth
                     .lock()
                     .await
-                    .validate_session(config.twitch.enable_channel_points)
+                    .validate_session(enable_cp)
                     .await;
                 match res {
                     Ok(_) => info!("Ежечасная проверка токена Twitch (/oauth2/validate) пройдена."),
                     Err(err) => {
                         warn!("Ежечасная проверка токена Twitch не удалась: {err}");
                         let _ = ui_tx.send(BotUiUpdate::Status(format!(
-                            "⚠ Сессия Twitch требует повторного входа: {err}"
+                            "Сессия Twitch требует повторного входа: {err}"
                         )));
                     }
                 }
@@ -831,7 +847,7 @@ pub async fn run_twitch_bot(
                                     });
                                     if !for_clip {
                                         if reward_warning.is_none() && !res.manageable {
-                                            reward_warning = Some("награда в режиме чтения (см. вкладку 02)".to_string());
+                                            reward_warning = Some("награда в режиме чтения (см. вкладку «Twitch»)".to_string());
                                         } else if res.manageable && redemptions_subscribed {
                                             reward_warning = None;
                                         }
@@ -842,7 +858,7 @@ pub async fn run_twitch_bot(
                                         status_note: note,
                                     });
                                     let status = match reward_warning {
-                                        Some(ref w) => format!("Подключено (@{broadcaster_login}) · ⚠ {w}"),
+                                        Some(ref w) => format!("Подключено (@{broadcaster_login}) · {w}"),
                                         None => format!("Подключено к Twitch (@{broadcaster_login})"),
                                     };
                                     let _ = ui_tx.send(BotUiUpdate::Status(status));
@@ -873,12 +889,12 @@ pub async fn run_twitch_bot(
                         if new_rid.is_empty() {
                             *target_slot = None;
                             if !for_clip {
-                                reward_warning = Some("аудио-награда не выбрана (см. вкладку 02)".to_string());
+                                reward_warning = Some("аудио-награда не выбрана (см. вкладку «Twitch»)".to_string());
                             }
                             let _ = ui_tx.send(BotUiUpdate::RewardInfo {
                                 for_clip,
                                 reward_id: None,
-                                status_note: format!("{label} снята/удалена. Выберите или создайте новую."),
+                                status_note: format!("{label} снята. Выберите или создайте новую"),
                             });
                             continue;
                         }
@@ -915,15 +931,15 @@ pub async fn run_twitch_bot(
                         }
 
                         let note = if manageable {
-                            format!("{label} «{title}» ({cost} баллов) активна — авто-возврат и авто-пауза включены.")
+                            format!("{label} «{title}» ({cost} баллов) активна — авто-возврат и авто-пауза включены")
                         } else {
-                            format!("{label} «{title}» ({cost} баллов) — режим чтения (авто-возврат недоступен).")
+                            format!("{label} «{title}» ({cost} баллов) — режим чтения (авто-возврат недоступен)")
                         };
                         if !for_clip {
                             reward_warning = if manageable {
                                 None
                             } else {
-                                Some("награда в режиме чтения (см. вкладку 02)".to_string())
+                                Some("награда в режиме чтения (см. вкладку «Twitch»)".to_string())
                             };
                         }
 
@@ -933,7 +949,7 @@ pub async fn run_twitch_bot(
                             status_note: note,
                         });
                         let status = match reward_warning {
-                            Some(ref w) => format!("Подключено (@{broadcaster_login}) · ⚠ {w}"),
+                            Some(ref w) => format!("Подключено (@{broadcaster_login}) · {w}"),
                             None => format!("Подключено к Twitch (@{broadcaster_login})"),
                         };
                         let _ = ui_tx.send(BotUiUpdate::Status(status));
@@ -949,7 +965,15 @@ pub async fn run_twitch_bot(
                         sr_command = normalize_command(&cmd);
                         sr_clip_command = normalize_clip_command(&clip_cmd);
                         sr_whitelist_only = wl_only;
-                        sr_whitelist = wl;
+                        sr_whitelist = wl.clone();
+                        {
+                            let mut tc = live_twitch.lock().unwrap();
+                            tc.enable_chat_commands = en;
+                            tc.sr_command = sr_command.clone();
+                            tc.sr_clip_command = sr_clip_command.clone();
+                            tc.sr_whitelist_only = wl_only;
+                            tc.sr_whitelist = wl;
+                        }
                         info!(
                             "Правила чат-команд обновлены: enabled={}, cmd={}, clip_cmd={}, whitelist_only={}, users={}",
                             enable_chat_commands,
@@ -958,6 +982,21 @@ pub async fn run_twitch_bot(
                             sr_whitelist_only,
                             sr_whitelist.len()
                         );
+                    }
+                    ControlCommand::UpdateBotConfig(new_tc) => {
+                        enable_chat_commands = new_tc.enable_chat_commands;
+                        sr_command = normalize_command(&new_tc.sr_command);
+                        sr_clip_command = normalize_clip_command(&new_tc.sr_clip_command);
+                        sr_whitelist_only = new_tc.sr_whitelist_only;
+                        sr_whitelist = new_tc.sr_whitelist.clone();
+                        queue.lock().unwrap().update_limits(QueueLimits {
+                            max_queue_size: new_tc.max_queue_size,
+                            max_per_user: new_tc.max_per_user,
+                            user_cooldown_seconds: new_tc.user_cooldown_seconds,
+                            max_track_seconds: new_tc.max_track_seconds,
+                        });
+                        *live_twitch.lock().unwrap() = *new_tc;
+                        info!("Конфигурация бота обновлена без перезапуска");
                     }
                     ControlCommand::SetClipEnabled(enabled) => {
                         clip_enabled.store(enabled, Ordering::Relaxed);
@@ -968,7 +1007,17 @@ pub async fn run_twitch_bot(
                                 hub.clear_any();
                             }
                         }
-                        if enabled && config.twitch.enable_channel_points {
+                        let (cp_enabled, auto_pause, saved_clip_id, clip_title, clip_cost) = {
+                            let tc = live_twitch.lock().unwrap();
+                            (
+                                tc.enable_channel_points,
+                                tc.auto_pause_reward,
+                                tc.clip_reward_id.clone(),
+                                tc.clip_reward_title.clone(),
+                                tc.clip_reward_cost,
+                            )
+                        };
+                        if enabled && cp_enabled {
                             if let Some(ref crid) = clip_reward_id {
                                 if manageable_rewards.lock().unwrap().contains(crid) {
                                     let _ = api
@@ -979,9 +1028,9 @@ pub async fn run_twitch_bot(
                                 .ensure_reward(
                                     &auth,
                                     &broadcaster_id,
-                                    &config.twitch.clip_reward_id,
-                                    &config.twitch.clip_reward_title,
-                                    config.twitch.clip_reward_cost,
+                                    &saved_clip_id,
+                                    &clip_title,
+                                    clip_cost,
                                     DEFAULT_REWARD_PROMPT,
                                     true,
                                 )
@@ -994,8 +1043,8 @@ pub async fn run_twitch_bot(
                                 let note = res.note.unwrap_or_else(|| {
                                     format!(
                                         "Клип-награда «{}» ({} баллов) активна",
-                                        config.twitch.clip_reward_title,
-                                        config.twitch.clip_reward_cost
+                                        clip_title,
+                                        clip_cost
                                     )
                                 });
                                 let _ = ui_tx.send(BotUiUpdate::RewardInfo {
@@ -1005,7 +1054,7 @@ pub async fn run_twitch_bot(
                                 });
                             }
                         } else if !enabled
-                            && config.twitch.auto_pause_reward
+                            && auto_pause
                             && let Some(ref crid) = clip_reward_id
                             && manageable_rewards.lock().unwrap().contains(crid)
                         {
@@ -1023,7 +1072,7 @@ pub async fn run_twitch_bot(
                         current_session_id = Some(session_id.clone());
                         if !is_reconnect {
                             redemptions_subscribed = false;
-                            if config.twitch.enable_channel_points {
+                            if live_twitch.lock().unwrap().enable_channel_points {
                                 // Subscribe at channel level so changing/recreating rewards in UI
                                 // never drops or requires re-registering the EventSub subscription.
                                 match api
@@ -1059,7 +1108,7 @@ pub async fn run_twitch_bot(
                             }
                         }
                         let status = match reward_warning {
-                            Some(ref w) => format!("Подключено (@{broadcaster_login}) · ⚠ {w}"),
+                            Some(ref w) => format!("Подключено (@{broadcaster_login}) · {w}"),
                             None => format!("Подключено к Twitch (@{broadcaster_login})"),
                         };
                         let _ = ui_tx.send(BotUiUpdate::Status(status));
@@ -1174,7 +1223,7 @@ pub async fn run_twitch_bot(
                             redemptions_subscribed = false;
                         }
                         let msg = format!(
-                            "⚠ Подписка Twitch отозвана ({sub_type}: {status}) — выйдите и войдите заново"
+                            "Подписка Twitch отозвана ({sub_type}: {status}) — выйдите и войдите заново"
                         );
                         let _ = ui_tx.send(BotUiUpdate::Status(msg.clone()));
                         if sub_type == SUB_REDEMPTION {
@@ -1194,7 +1243,7 @@ pub async fn run_twitch_bot(
     }
 
     // Auto-pause BOTH manageable Twitch Channel Points rewards on bot stop
-    if config.twitch.auto_pause_reward {
+    if live_twitch.lock().unwrap().auto_pause_reward {
         for rid_opt in [reward_id.as_deref(), clip_reward_id.as_deref()] {
             if let Some(rid) = rid_opt
                 && manageable_rewards.lock().unwrap().contains(rid)
@@ -1434,16 +1483,16 @@ fn sync_ui_and_overlay(
         .iter()
         .enumerate()
         .map(|(i, t)| {
-            let tag = if t.with_clip { "[CLIP] " } else { "" };
-            format!("#{:02} {}{} — @{}", i + 1, tag, t.title, t.requester)
+            let tag = if t.with_clip { "Клип · " } else { "" };
+            format!("#{:02}  {}{} — @{}", i + 1, tag, t.title, t.requester)
         })
         .collect();
 
     let np_text = now_playing
         .as_ref()
         .map(|t| {
-            let tag = if t.with_clip { "CLIP · " } else { "" };
-            format!("{} — @{} [{}{}]", t.title, t.requester, tag, t.provider)
+            let tag = if t.with_clip { "Клип · " } else { "" };
+            format!("{} — @{} · {}{}", t.title, t.requester, tag, t.provider)
         })
         .unwrap_or_else(|| "Ничего не играет".to_string());
 
@@ -1491,16 +1540,20 @@ async fn handle_song_request(
                     .send(BotUiUpdate::Status(format!("Не удалось добавить: {reason}")));
                 return;
             }
+            let (auto_refund, announce) = {
+                let tc = ctx.live_twitch.lock().unwrap();
+                (tc.auto_refund_on_error, tc.announce_in_chat)
+            };
             let can_manage = !rew_id.is_empty()
                 && ctx.manageable_rewards.lock().unwrap().contains(&rew_id);
-            if can_manage && ctx.config.twitch.auto_refund_on_error && !red_id.is_empty() {
+            if can_manage && auto_refund && !red_id.is_empty() {
                 let _ = ctx
                     .api
                     .update_redemption(&ctx.auth, &ctx.broadcaster_id, &rew_id, &red_id, "CANCELED")
                     .await;
             }
-            if ctx.config.twitch.announce_in_chat {
-                let prefix = if can_manage && !red_id.is_empty() && ctx.config.twitch.auto_refund_on_error {
+            if announce {
+                let prefix = if can_manage && !red_id.is_empty() && auto_refund {
                     "↩ Баллы возвращены: "
                 } else {
                     "✗ "
@@ -1517,7 +1570,12 @@ async fn handle_song_request(
         }
     };
 
-    let parsed = match parse_request_input(&input, ctx.config.twitch.allow_text_search || is_manual_streamer || bypass_limits) {
+    let (allow_search, max_secs, announce) = {
+        let tc = ctx.live_twitch.lock().unwrap();
+        (tc.allow_text_search, tc.max_track_seconds, tc.announce_in_chat)
+    };
+
+    let parsed = match parse_request_input(&input, allow_search || is_manual_streamer || bypass_limits) {
         Ok(p) => p,
         Err(reason) => {
             refund_or_reply(reason).await;
@@ -1537,9 +1595,9 @@ async fn handle_song_request(
         yt_dlp_path: &ctx.yt_dlp_path,
         bin_dir: &ctx.bin_dir,
         proxy_url: ctx.effective_proxy.as_deref(),
-        force_ipv4: ctx.config.network.force_ipv4,
-        cookies_browser: (!ctx.config.network.cookies_browser.is_empty())
-            .then_some(ctx.config.network.cookies_browser.as_str()),
+        force_ipv4: ctx.network.force_ipv4,
+        cookies_browser: (!ctx.network.cookies_browser.is_empty())
+            .then_some(ctx.network.cookies_browser.as_str()),
         timeout_secs: 25,
     };
 
@@ -1559,7 +1617,6 @@ async fn handle_song_request(
             return;
         }
 
-        let max_secs = ctx.config.twitch.max_track_seconds;
         if max_secs > 0
             && let Some(dur) = resolved.duration_seconds
             && dur > max_secs
@@ -1597,7 +1654,7 @@ async fn handle_song_request(
     sync_ui_and_overlay(&ctx.queue, &ctx.overlay_state, &ctx.ui_tx, np);
     ctx.wake_player.notify_one();
 
-    if !is_manual_streamer && ctx.config.twitch.announce_in_chat {
+    if !is_manual_streamer && announce {
         let kind_tag = if with_clip { " [клип]" } else { "" };
         ctx.api
             .send_chat_message(

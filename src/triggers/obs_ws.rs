@@ -4,16 +4,19 @@ use base64::Engine;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio_tungstenite::{connect_async, tungstenite::Message};
 use tracing::{debug, info, warn};
 
 /// Bitmask: General (1<<0) | Inputs (1<<3) | InputVolumeMeters (1<<16).
 const EVENT_SUBSCRIPTIONS: u64 = (1 << 0) | (1 << 3) | (1 << 16);
+const OBS_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone)]
 pub enum ObsEvent {
     Connected { inputs: Vec<String> },
+    Reconnecting { reason: String },
     Disconnected { reason: String },
     /// Peak audio level (in dB, -60.0..=0.0) for a specific OBS input source.
     VolumeLevel { source_name: String, peak_db: f32 },
@@ -56,45 +59,96 @@ pub fn extract_peak_db(levels_mul: &Value) -> f32 {
     mul_to_db(max_mul)
 }
 
-/// Connect to OBS WebSocket v5 and stream `ObsEvent` updates until stopped or disconnected.
+enum SessionExit {
+    StoppedByUser,
+    AuthFailed(String),
+    Transient(String),
+}
+
+/// Connect to OBS WebSocket v5 and stream `ObsEvent` updates until stopped.
+/// When `auto_reconnect` is true, retries transient connection drops/unavailable OBS with backoff.
 pub async fn run_obs_session(
     host: String,
     port: u16,
     password: String,
+    auto_reconnect: bool,
     tx: mpsc::UnboundedSender<ObsEvent>,
     mut stop_rx: tokio::sync::oneshot::Receiver<()>,
 ) {
     let url = format!("ws://{host}:{port}");
+    let mut backoff_secs = 2u64;
+
+    loop {
+        match run_single_obs_attempt(&url, &password, &tx, &mut stop_rx).await {
+            SessionExit::StoppedByUser => {
+                let _ = tx.send(ObsEvent::Disconnected {
+                    reason: "Отключено".to_string(),
+                });
+                return;
+            }
+            SessionExit::AuthFailed(reason) => {
+                let _ = tx.send(ObsEvent::Disconnected { reason });
+                return;
+            }
+            SessionExit::Transient(reason) => {
+                if !auto_reconnect {
+                    let _ = tx.send(ObsEvent::Disconnected { reason });
+                    return;
+                }
+                let _ = tx.send(ObsEvent::Reconnecting {
+                    reason: format!("Ожидание OBS ({backoff_secs} с) · {reason}"),
+                });
+                tokio::select! {
+                    _ = &mut stop_rx => {
+                        let _ = tx.send(ObsEvent::Disconnected {
+                            reason: "Отключено".to_string(),
+                        });
+                        return;
+                    }
+                    _ = tokio::time::sleep(Duration::from_secs(backoff_secs)) => {}
+                }
+                backoff_secs = (backoff_secs * 2).min(15);
+            }
+        }
+    }
+}
+
+async fn run_single_obs_attempt(
+    url: &str,
+    password: &str,
+    tx: &mpsc::UnboundedSender<ObsEvent>,
+    stop_rx: &mut tokio::sync::oneshot::Receiver<()>,
+) -> SessionExit {
     info!("Подключение к OBS WebSocket: {url}");
 
-    let (mut ws, _) = match connect_async(&url).await {
-        Ok(pair) => pair,
-        Err(err) => {
-            let _ = tx.send(ObsEvent::Disconnected {
-                reason: format!("Не удалось подключиться ({err})"),
-            });
-            return;
-        }
+    let connect_res = tokio::select! {
+        _ = &mut *stop_rx => return SessionExit::StoppedByUser,
+        res = tokio::time::timeout(OBS_CONNECT_TIMEOUT, connect_async(url)) => res,
+    };
+
+    let (mut ws, _) = match connect_res {
+        Ok(Ok(pair)) => pair,
+        Ok(Err(err)) => return SessionExit::Transient(format!("Не удалось подключиться ({err})")),
+        Err(_) => return SessionExit::Transient("Таймаут подключения к OBS (5 с)".to_string()),
     };
 
     // 1. Expect Hello (op: 0)
-    let hello_msg = match ws.next().await {
-        Some(Ok(Message::Text(txt))) => txt,
-        other => {
-            let _ = tx.send(ObsEvent::Disconnected {
-                reason: format!("Неожиданный ответ OBS Hello: {other:?}"),
-            });
-            return;
+    let hello_msg = tokio::select! {
+        _ = &mut *stop_rx => {
+            let _ = ws.close(None).await;
+            return SessionExit::StoppedByUser;
+        }
+        res = tokio::time::timeout(OBS_CONNECT_TIMEOUT, ws.next()) => match res {
+            Ok(Some(Ok(Message::Text(txt)))) => txt,
+            Ok(other) => return SessionExit::Transient(format!("Неожиданный ответ OBS Hello: {other:?}")),
+            Err(_) => return SessionExit::Transient("Таймаут ожидания OBS Hello".to_string()),
         }
     };
 
     let hello: Value = match serde_json::from_str(&hello_msg) {
         Ok(v) => v,
         Err(err) => {
-            let _ = tx.send(ObsEvent::Disconnected {
-                reason: format!("Ошибка разбора Hello JSON: {err}"),
-            });
-            return;
+            return SessionExit::Transient(format!("Ошибка разбора Hello JSON: {err}"));
         }
     };
 
@@ -107,43 +161,46 @@ pub async fn run_obs_session(
         let salt = auth.get("salt").and_then(Value::as_str).unwrap_or("");
         let challenge = auth.get("challenge").and_then(Value::as_str).unwrap_or("");
         if !salt.is_empty() && !challenge.is_empty() {
-            let auth_str = compute_obs_auth(&password, salt, challenge);
+            let auth_str = compute_obs_auth(password, salt, challenge);
             identify_d["authentication"] = Value::String(auth_str);
         }
     }
 
     let identify = json!({ "op": 1, "d": identify_d });
     if let Err(err) = ws.send(Message::Text(identify.to_string().into())).await {
-        let _ = tx.send(ObsEvent::Disconnected {
-            reason: format!("Ошибка отправки Identify: {err}"),
-        });
-        return;
+        return SessionExit::Transient(format!("Ошибка отправки Identify: {err}"));
     }
 
     // 2. Expect Identified (op: 2)
-    match ws.next().await {
-        Some(Ok(Message::Text(txt))) => {
+    let ident_res = tokio::select! {
+        _ = &mut *stop_rx => {
+            let _ = ws.close(None).await;
+            return SessionExit::StoppedByUser;
+        }
+        res = tokio::time::timeout(OBS_CONNECT_TIMEOUT, ws.next()) => res,
+    };
+
+    match ident_res {
+        Ok(Some(Ok(Message::Text(txt)))) => {
             let v: Value = serde_json::from_str(&txt).unwrap_or_default();
             if v.get("op").and_then(Value::as_u64) != Some(2) {
-                let _ = tx.send(ObsEvent::Disconnected {
-                    reason: "Ошибка авторизации OBS (проверьте пароль)".to_string(),
-                });
-                return;
+                return SessionExit::AuthFailed(
+                    "Ошибка авторизации OBS (проверьте пароль)".to_string(),
+                );
             }
         }
-        Some(Ok(Message::Close(frame))) => {
+        Ok(Some(Ok(Message::Close(frame)))) => {
             let reason = frame
                 .map(|f| f.reason.to_string())
                 .filter(|r| !r.is_empty())
                 .unwrap_or_else(|| "Неверный пароль OBS WebSocket".to_string());
-            let _ = tx.send(ObsEvent::Disconnected { reason });
-            return;
+            return SessionExit::AuthFailed(reason);
         }
-        other => {
-            let _ = tx.send(ObsEvent::Disconnected {
-                reason: format!("OBS разорвал handshake: {other:?}"),
-            });
-            return;
+        Ok(other) => {
+            return SessionExit::Transient(format!("OBS разорвал handshake: {other:?}"));
+        }
+        Err(_) => {
+            return SessionExit::Transient("Таймаут авторизации OBS".to_string());
         }
     }
 
@@ -161,19 +218,13 @@ pub async fn run_obs_session(
 
     loop {
         tokio::select! {
-            _ = &mut stop_rx => {
+            _ = &mut *stop_rx => {
                 let _ = ws.close(None).await;
-                let _ = tx.send(ObsEvent::Disconnected {
-                    reason: "Отключено пользователем".to_string(),
-                });
-                return;
+                return SessionExit::StoppedByUser;
             }
             maybe_msg = ws.next() => {
                 let Some(msg_res) = maybe_msg else {
-                    let _ = tx.send(ObsEvent::Disconnected {
-                        reason: "Соединение с OBS закрыто".to_string(),
-                    });
-                    return;
+                    return SessionExit::Transient("Соединение с OBS закрыто".to_string());
                 };
                 match msg_res {
                     Ok(Message::Text(txt)) => {
@@ -235,17 +286,11 @@ pub async fn run_obs_session(
                         let _ = ws.send(Message::Pong(payload)).await;
                     }
                     Ok(Message::Close(_)) => {
-                        let _ = tx.send(ObsEvent::Disconnected {
-                            reason: "OBS закрыл соединение".to_string(),
-                        });
-                        return;
+                        return SessionExit::Transient("OBS закрыл соединение".to_string());
                     }
                     Err(err) => {
                         warn!("OBS WebSocket error: {err}");
-                        let _ = tx.send(ObsEvent::Disconnected {
-                            reason: format!("Ошибка связи: {err}"),
-                        });
-                        return;
+                        return SessionExit::Transient(format!("Ошибка связи: {err}"));
                     }
                     _ => {}
                 }

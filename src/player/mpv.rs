@@ -70,10 +70,10 @@ fn next_ipc_endpoint() -> String {
     let pid = std::process::id();
     let seq = IPC_COUNTER.fetch_add(1, Ordering::Relaxed);
     if cfg!(windows) {
-        format!(r"\\.\pipe\twitch-musicbot-mpv-{pid}-{seq}")
+        format!(r"\\.\pipe\tmsbot-mpv-{pid}-{seq}")
     } else {
         std::env::temp_dir()
-            .join(format!("twitch-musicbot-mpv-{pid}-{seq}.sock"))
+            .join(format!("tmsbot-mpv-{pid}-{seq}.sock"))
             .to_string_lossy()
             .into_owned()
     }

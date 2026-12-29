@@ -47,6 +47,7 @@ pub fn is_blacklisted_app(app_id: &str) -> bool {
         "obs32",
         "obs.exe",
         "obs-studio",
+        "tmsbot",
         "twitch-musicbot",
         "mpv",
     ];
@@ -186,7 +187,11 @@ impl MediaController {
 
         #[cfg(windows)]
         if let Some(orig) = saved_vol {
-            // Restore volume slider silently while paused so user never finds player stuck at 0%
+            // Allow the background player's audio decoder to settle into paused state before
+            // restoring the mixer slider so no brief audible pop leaks through.
+            if ok {
+                tokio::time::sleep(Duration::from_millis(60)).await;
+            }
             win_wasapi::set_volume(&target.id, orig).await;
         }
 
@@ -265,6 +270,8 @@ mod tests {
         assert!(is_blacklisted_app("C:\\Program Files\\obs-studio\\bin\\64bit\\obs64.exe"));
         assert!(is_blacklisted_app("mpv.exe"));
         assert!(is_blacklisted_app("org.mpris.MediaPlayer2.mpv"));
+        assert!(is_blacklisted_app("TMSbot.exe"));
+        assert!(is_blacklisted_app("tmsbot"));
 
         assert!(!is_blacklisted_app("SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify"));
         assert!(!is_blacklisted_app("YandexMusic.exe"));

@@ -15,35 +15,60 @@ use windows::Win32::System::Threading::{
 
 const FADE_STEPS: u32 = 12;
 
-/// Smoothly fade target app volume down to 0.0 and return its original volume (0.0..=1.0).
+/// Smoothly fade target app volume down to 0.0 in a single COM session and return its original volume.
 pub async fn fade_out(app_hint: &str, duration: Duration) -> Option<f32> {
-    let orig = get_volume(app_hint).await?;
-    if orig <= 0.01 {
-        return Some(orig);
-    }
+    let hint = app_hint.to_string();
     let step_delay = duration / FADE_STEPS.max(1);
-    for i in 1..=FADE_STEPS {
-        let vol = orig * (1.0 - i as f32 / FADE_STEPS as f32);
-        set_volume(app_hint, vol).await;
-        tokio::time::sleep(step_delay).await;
-    }
-    Some(orig)
+    tokio::task::spawn_blocking(move || {
+        with_matching_volume(&hint, |v| unsafe {
+            let orig = v.GetMasterVolume().ok()?;
+            if orig <= 0.01 {
+                return Some(orig);
+            }
+            for i in 1..=FADE_STEPS {
+                let vol = (orig * (1.0 - i as f32 / FADE_STEPS as f32)).clamp(0.0, 1.0);
+                let _ = v.SetMasterVolume(vol, std::ptr::null());
+                std::thread::sleep(step_delay);
+            }
+            Some(orig)
+        })
+    })
+    .await
+    .ok()
+    .flatten()
 }
 
 /// Drop volume to 0.0 right before pressing Play so resume can smoothly fade back in.
 pub async fn prepare_fade_in(app_hint: &str) -> Option<f32> {
-    let orig = get_volume(app_hint).await?;
-    set_volume(app_hint, 0.0).await;
-    Some(orig)
+    let hint = app_hint.to_string();
+    tokio::task::spawn_blocking(move || {
+        with_matching_volume(&hint, |v| unsafe {
+            let orig = v.GetMasterVolume().ok()?;
+            let _ = v.SetMasterVolume(0.0, std::ptr::null());
+            Some(orig)
+        })
+    })
+    .await
+    .ok()
+    .flatten()
 }
 
+/// Smoothly fade target app volume up to `target_vol` in a single COM session.
 pub async fn fade_in(app_hint: &str, target_vol: f32, duration: Duration) {
+    let hint = app_hint.to_string();
+    let target = target_vol.clamp(0.0, 1.0);
     let step_delay = duration / FADE_STEPS.max(1);
-    for i in 1..=FADE_STEPS {
-        let vol = target_vol * (i as f32 / FADE_STEPS as f32);
-        set_volume(app_hint, vol).await;
-        tokio::time::sleep(step_delay).await;
-    }
+    let _ = tokio::task::spawn_blocking(move || {
+        with_matching_volume(&hint, |v| unsafe {
+            for i in 1..=FADE_STEPS {
+                let vol = (target * (i as f32 / FADE_STEPS as f32)).clamp(0.0, 1.0);
+                let _ = v.SetMasterVolume(vol, std::ptr::null());
+                std::thread::sleep(step_delay);
+            }
+            Some(())
+        })
+    })
+    .await;
 }
 
 pub async fn get_volume(app_hint: &str) -> Option<f32> {
@@ -163,6 +188,15 @@ fn extract_exe_stem(app_hint: &str) -> String {
     }
     if lower.contains("firefox") {
         return "firefox".into();
+    }
+    if lower.contains("msedge") || lower.contains("edge") {
+        return "msedge".into();
+    }
+    if lower.contains("foobar") {
+        return "foobar".into();
+    }
+    if lower.contains("vlc") {
+        return "vlc".into();
     }
     lower
         .split('!')

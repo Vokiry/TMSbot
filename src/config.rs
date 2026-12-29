@@ -244,7 +244,13 @@ impl AppConfig {
         }
         let body = serde_json::to_string_pretty(self)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-        fs::write(path, body)
+        let tmp = path.with_extension("json.tmp");
+        fs::write(&tmp, &body)?;
+        if let Err(err) = fs::rename(&tmp, path) {
+            let _ = fs::remove_file(&tmp);
+            return Err(err);
+        }
+        Ok(())
     }
 }
 
@@ -288,7 +294,7 @@ mod tests {
 
     #[test]
     fn roundtrip_and_defaults() {
-        let dir = std::env::temp_dir().join("twitch_musicbot_cfg_test");
+        let dir = std::env::temp_dir().join("tmsbot_cfg_test");
         let path = dir.join("config.json");
         let _ = fs::remove_file(&path);
 

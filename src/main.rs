@@ -28,6 +28,7 @@ use slint::{
     CloseRequestResponse, ComponentHandle, Image, ModelRc, Rgba8Pixel, SharedPixelBuffer,
     SharedString, VecModel,
 };
+use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -76,47 +77,51 @@ fn format_mmss(sec: u64) -> String {
     format!("{:02}:{:02}", sec / 60, sec % 60)
 }
 
-/// Generate a crisp 32x32 Swiss Obsidian neutral tray icon (0px Crust square, 1px hairline border,
-/// 2px Sky->Mauve top specular beam, and a geometric Sky play glyph — strictly de-branded).
+/// Generate a crisp 32x32 studio graphite tray/window icon (rounded matte tile + clean play glyph).
 fn build_tray_icon_image() -> Image {
     const SIZE: u32 = 32;
     let mut buf = SharedPixelBuffer::<Rgba8Pixel>::new(SIZE, SIZE);
     let pixels = buf.make_mut_slice();
 
-    let crust = Rgba8Pixel::new(0x11, 0x11, 0x1B, 0xFF);
-    let seam = Rgba8Pixel::new(0x31, 0x32, 0x44, 0xFF);
-    let sky = Rgba8Pixel::new(0x89, 0xDC, 0xEB, 0xFF);
+    let surface = Rgba8Pixel::new(0x14, 0x15, 0x18, 0xFF);
+    let border = Rgba8Pixel::new(0x2E, 0x31, 0x38, 0xFF);
+    let accent = Rgba8Pixel::new(0x67, 0xD5, 0xE8, 0xFF);
     let transparent = Rgba8Pixel::new(0, 0, 0, 0);
 
     for y in 0..SIZE {
         for x in 0..SIZE {
             let idx = (y * SIZE + x) as usize;
-            if !(2..SIZE - 2).contains(&x) || !(2..SIZE - 2).contains(&y) {
+            let dx = if x < 6 {
+                6.0 - x as f32
+            } else if x > SIZE - 7 {
+                x as f32 - (SIZE - 7) as f32
+            } else {
+                0.0
+            };
+            let dy = if y < 6 {
+                6.0 - y as f32
+            } else if y > SIZE - 7 {
+                y as f32 - (SIZE - 7) as f32
+            } else {
+                0.0
+            };
+            let dist = (dx * dx + dy * dy).sqrt();
+
+            if !(2..SIZE - 2).contains(&x) || !(2..SIZE - 2).contains(&y) || dist > 4.5 {
                 pixels[idx] = transparent;
                 continue;
             }
 
-            // Top 2px Glacial Harmony specular beam (Sky #89dceb -> Mauve #cba6f7)
-            if y == 2 || y == 3 {
-                let t = (x - 2) as f32 / (SIZE - 5) as f32;
-                let r = (0x89 as f32 + (0xCB as f32 - 0x89 as f32) * t) as u8;
-                let g = (0xDC as f32 + (0xA6 as f32 - 0xDC as f32) * t) as u8;
-                let b = (0xEB as f32 + (0xF7 as f32 - 0xEB as f32) * t) as u8;
-                pixels[idx] = Rgba8Pixel::new(r, g, b, 0xFF);
-                continue;
-            }
-
-            // 1px outer frame hairline
-            if x == 2 || x == SIZE - 3 || y == SIZE - 3 {
-                pixels[idx] = seam;
+            if x == 2 || x == SIZE - 3 || y == 2 || y == SIZE - 3 || dist > 3.5 {
+                pixels[idx] = border;
                 continue;
             }
 
             let px = x as f32;
             let py = y as f32;
             let in_play =
-                (11.0..=22.0).contains(&px) && (py - 16.5).abs() <= (22.0 - px) * 0.62;
-            pixels[idx] = if in_play { sky } else { crust };
+                (11.5..=22.5).contains(&px) && (py - 16.0).abs() <= (22.5 - px) * 0.62;
+            pixels[idx] = if in_play { accent } else { surface };
         }
     }
 
@@ -146,7 +151,7 @@ fn graceful_shutdown(rt: &tokio::runtime::Runtime, shared: &Arc<Mutex<SharedRunt
 
     if let Some(handle) = bot_handle {
         rt.block_on(async {
-            let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+            let _ = tokio::time::timeout(Duration::from_secs(4), handle).await;
         });
     }
 }
@@ -305,6 +310,8 @@ fn main() -> Result<(), slint::PlatformError> {
             cmd_tx: web_cmd_tx.clone(),
             focus_tx,
             oauth_slot: Arc::clone(&oauth_slot),
+            direct_http: WebState::build_direct_http(),
+            proxy_http_cache: Arc::new(Mutex::new(HashMap::new())),
         };
         rt.spawn(start_web_server(port, state));
     }
@@ -606,12 +613,12 @@ fn main() -> Result<(), slint::PlatformError> {
                         ctrl.resume(&id).await
                     };
                     if resumed {
-                        "Готово! Пауза и возобновление работают."
+                        "Пауза и возобновление работают"
                     } else {
-                        "Пауза сработала, но возобновить не удалось."
+                        "Пауза сработала, но возобновить не удалось"
                     }
                 } else {
-                    "Включите музыку в плеере перед тестом."
+                    "Включите музыку в плеере перед тестом"
                 };
 
                 let _ = slint::invoke_from_event_loop(move || {
@@ -647,12 +654,14 @@ fn main() -> Result<(), slint::PlatformError> {
             let host = ui.get_obs_host().to_string();
             let port: u16 = ui.get_obs_port().parse().unwrap_or(4455);
             let password = ui.get_obs_password().to_string();
+            let auto_reconnect = ui.get_obs_auto_connect();
 
             {
                 let mut st = shared.lock().unwrap();
                 st.config.obs.host = host.clone();
                 st.config.obs.port = port;
                 st.config.obs.password = password.clone();
+                st.config.obs.auto_connect = auto_reconnect;
                 let _ = st.config.save(&config_path);
             }
 
@@ -662,7 +671,14 @@ fn main() -> Result<(), slint::PlatformError> {
             let (stop_tx, stop_rx) = oneshot::channel();
             shared.lock().unwrap().obs_stop_tx = Some(stop_tx);
 
-            rt.spawn(run_obs_session(host, port, password, ev_tx, stop_rx));
+            rt.spawn(run_obs_session(
+                host,
+                port,
+                password,
+                auto_reconnect,
+                ev_tx,
+                stop_rx,
+            ));
 
             let shared_ev = Arc::clone(&shared);
             let media_ev = Arc::clone(&media);
@@ -711,6 +727,22 @@ fn main() -> Result<(), slint::PlatformError> {
                                 }
                                 if let Some(tr) = tray_w.upgrade() {
                                     tr.set_tray_status("TMSbot — OBS подключён".into());
+                                }
+                            });
+                        }
+                        ObsEvent::Reconnecting { reason } => {
+                            overlay_ev.lock().unwrap().obs_connected = false;
+                            let ui_w = ui_weak_ev.clone();
+                            let tray_w = tray_weak_ev.clone();
+                            let _ = slint::invoke_from_event_loop(move || {
+                                if let Some(ui) = ui_w.upgrade() {
+                                    ui.set_obs_connected(false);
+                                    ui.set_obs_status_text(reason.into());
+                                    ui.set_current_level_db(-60.0);
+                                    ui.set_meter_progress(0.0);
+                                }
+                                if let Some(tr) = tray_w.upgrade() {
+                                    tr.set_tray_status("TMSbot — ожидание OBS".into());
                                 }
                             });
                         }
@@ -793,9 +825,16 @@ fn main() -> Result<(), slint::PlatformError> {
                                     }
                                 }
                                 PauseAction::ResumeBackground => {
+                                    let target_player = shared_ev
+                                        .lock()
+                                        .unwrap()
+                                        .guard
+                                        .paused_player_id()
+                                        .map(ToString::to_string)
+                                        .unwrap_or(preferred_player);
                                     let resumed = {
                                         let ctrl = media_ev.lock().await;
-                                        ctrl.resume(&preferred_player).await
+                                        ctrl.resume(&target_player).await
                                     };
                                     shared_ev.lock().unwrap().guard.mark_resumed();
                                     overlay_ev.lock().unwrap().paused_by_bot = false;
@@ -1122,20 +1161,20 @@ fn main() -> Result<(), slint::PlatformError> {
                     ui.set_reward_cost(chosen.cost.to_string().into());
                 }
                 ui.set_channel_rewards(ModelRc::from(Rc::new(VecModel::from(rows))));
-                let role = if for_clip { "для КЛИПОВ (OBS /clip)" } else { "для АУДИО (mpv)" };
+                let role = if for_clip { "для клипов (OBS /clip)" } else { "для аудио (mpv)" };
                 let note = if chosen.is_manageable {
                     format!(
-                        "Выбрана {role}: управляемая «{}» ({} баллов) — авто-возврат и авто-пауза включены.",
+                        "Выбрана {role}: «{}» ({} баллов) — авто-возврат и авто-пауза включены",
                         chosen.title, chosen.cost
                     )
                 } else {
                     let input_hint = if chosen.is_user_input_required {
                         ""
                     } else {
-                        " Внимание: у награды выключен ввод текста — зрители не смогут ввести ссылку!"
+                        " — у награды выключен ввод текста, зрители не смогут указать ссылку"
                     };
                     format!(
-                        "Выбрана {role}: ручная «{}» ({} баллов) — режим чтения (авто-возврат недоступен).{input_hint}",
+                        "Выбрана {role}: «{}» ({} баллов) — режим чтения, авто-возврат недоступен{input_hint}",
                         chosen.title, chosen.cost
                     )
                 };
@@ -1565,7 +1604,7 @@ fn main() -> Result<(), slint::PlatformError> {
             let _ = tx.send(ControlCommand::SetVolume(volume));
             let _ = tx.send(ControlCommand::SetClipEnabled(clip_enabled));
 
-            let (kopuz_path, chat_rules_cmd) = {
+            let (kopuz_path, bot_cfg_cmd) = {
                 let mut st = shared.lock().unwrap();
                 st.config.minimize_to_tray = minimize;
                 st.config.obs.auto_connect = auto_connect;
@@ -1598,8 +1637,8 @@ fn main() -> Result<(), slint::PlatformError> {
                 st.config.twitch.enable_channel_points = enable_cp;
                 st.config.twitch.auto_pause_reward = auto_pause_reward;
                 st.config.twitch.enable_chat_commands = enable_chat;
-                st.config.twitch.sr_command = sr_command.clone();
-                st.config.twitch.sr_clip_command = sr_clip_command.clone();
+                st.config.twitch.sr_command = sr_command;
+                st.config.twitch.sr_clip_command = sr_clip_command;
                 st.config.twitch.sr_whitelist_only = sr_whitelist_only;
                 st.config.twitch.allow_text_search = allow_search;
                 st.config.twitch.auto_refund_on_error = auto_refund;
@@ -1608,23 +1647,17 @@ fn main() -> Result<(), slint::PlatformError> {
                 st.guard
                     .update_thresholds(trigger_db, release_db, Duration::from_secs_f32(delay_sec));
                 let _ = st.config.save(&config_path);
-                let chat_cmd = ControlCommand::UpdateChatRules {
-                    enable_chat_commands: enable_chat,
-                    sr_command,
-                    sr_clip_command,
-                    sr_whitelist_only,
-                    sr_whitelist: st.config.twitch.sr_whitelist.clone(),
-                };
+                let bot_cfg_cmd = ControlCommand::UpdateBotConfig(Box::new(st.config.twitch.clone()));
                 (
                     (
                         st.config.media.kopuzctl_path.clone(),
                         st.config.media.fade_duration_ms,
                     ),
-                    chat_cmd,
+                    bot_cfg_cmd,
                 )
             };
 
-            let _ = tx.send(chat_rules_cmd);
+            let _ = tx.send(bot_cfg_cmd);
 
             let media = Arc::clone(&media);
             rt.spawn(async move {
@@ -1727,7 +1760,7 @@ fn main() -> Result<(), slint::PlatformError> {
                                 ui.set_twitch_logged_in(true);
                                 ui.set_twitch_account_text(format!("@{}", stored.login).into());
                                 ui.set_bot_status_text(
-                                    "Вход выполнен! Нажмите «Запустить плеер».".into(),
+                                    "Вход выполнен — нажмите «Запустить плеер»".into(),
                                 );
                                 refresh_cb();
                             }
@@ -2076,13 +2109,13 @@ fn main() -> Result<(), slint::PlatformError> {
             let ok = arboard::Clipboard::new()
                 .and_then(|mut cb| cb.set_text(url))
                 .is_ok();
-            ui.set_dock_copy_label(if ok { "СКОПИРОВАНО" } else { "ОШИБКА" }.into());
+            ui.set_dock_copy_label(if ok { "Скопировано" } else { "Ошибка" }.into());
             let ui_w = ui_weak.clone();
             rt.spawn(async move {
                 tokio::time::sleep(Duration::from_secs(2)).await;
                 let _ = slint::invoke_from_event_loop(move || {
                     if let Some(ui) = ui_w.upgrade() {
-                        ui.set_dock_copy_label("КОПИРОВАТЬ".into());
+                        ui.set_dock_copy_label("Копировать".into());
                     }
                 });
             });
@@ -2097,13 +2130,13 @@ fn main() -> Result<(), slint::PlatformError> {
             let ok = arboard::Clipboard::new()
                 .and_then(|mut cb| cb.set_text(url))
                 .is_ok();
-            ui.set_overlay_copy_label(if ok { "СКОПИРОВАНО" } else { "ОШИБКА" }.into());
+            ui.set_overlay_copy_label(if ok { "Скопировано" } else { "Ошибка" }.into());
             let ui_w = ui_weak.clone();
             rt.spawn(async move {
                 tokio::time::sleep(Duration::from_secs(2)).await;
                 let _ = slint::invoke_from_event_loop(move || {
                     if let Some(ui) = ui_w.upgrade() {
-                        ui.set_overlay_copy_label("КОПИРОВАТЬ".into());
+                        ui.set_overlay_copy_label("Копировать".into());
                     }
                 });
             });
@@ -2118,13 +2151,13 @@ fn main() -> Result<(), slint::PlatformError> {
             let ok = arboard::Clipboard::new()
                 .and_then(|mut cb| cb.set_text(url))
                 .is_ok();
-            ui.set_clip_copy_label(if ok { "СКОПИРОВАНО" } else { "ОШИБКА" }.into());
+            ui.set_clip_copy_label(if ok { "Скопировано" } else { "Ошибка" }.into());
             let ui_w = ui_weak.clone();
             rt.spawn(async move {
                 tokio::time::sleep(Duration::from_secs(2)).await;
                 let _ = slint::invoke_from_event_loop(move || {
                     if let Some(ui) = ui_w.upgrade() {
-                        ui.set_clip_copy_label("КОПИРОВАТЬ".into());
+                        ui.set_clip_copy_label("Копировать".into());
                     }
                 });
             });
@@ -2140,14 +2173,25 @@ fn main() -> Result<(), slint::PlatformError> {
         ui.on_update_engine(move || {
             let Some(ui) = ui_weak.upgrade() else { return };
             ui.set_engine_update_busy(true);
-            ui.set_engine_update_msg("Скачиваю свежие yt-dlp, deno (и mpv на Windows)...".into());
+            ui.set_engine_update_msg("Скачиваю свежие yt-dlp и deno...".into());
 
             let proxy = shared.lock().unwrap().config.network.proxy_url.clone();
             let cdir = config_dir.clone();
             let ui_weak = ui_weak.clone();
 
             rt.spawn(async move {
-                let proxy_opt = (!proxy.trim().is_empty()).then_some(proxy.as_str());
+                let trimmed = proxy.trim();
+                let proxy_opt = if !trimmed.is_empty() && network::is_proxy_reachable(trimmed).await
+                {
+                    Some(trimmed)
+                } else {
+                    if !trimmed.is_empty() {
+                        warn!(
+                            "Сохранённый прокси ({trimmed}) недоступен — скачиваю yt-dlp/deno напрямую"
+                        );
+                    }
+                    None
+                };
                 let res = download_or_update_engine(&cdir, proxy_opt).await;
                 let status = check_engine_status(&cdir).await;
                 let status_line = status.summary();

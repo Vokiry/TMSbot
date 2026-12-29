@@ -139,33 +139,33 @@ pub async fn run_youtube_diagnostic(configured_proxy: &str, force_ipv4: bool) ->
     let (recommended_mode, verdict) = if direct_ok {
         (
             YoutubeTransportMode::DirectOnly,
-            "YouTube доступен напрямую! Прокси не требуется.",
+            "YouTube доступен напрямую — прокси не требуется",
         )
     } else if split_ok {
         (
             YoutubeTransportMode::UserspaceTlsSplit,
-            "Встроенный Userspace TLS-Split пробил DPI! Прокси не нужен.",
+            "Встроенный Userspace TLS-Split обошёл DPI — сторонний прокси не нужен",
         )
     } else if local_proxy_ok {
         (
             YoutubeTransportMode::LocalProxy,
-            "ТСПУ блокирует прямой доступ и сплит — выбран рабочий локальный прокси.",
+            "ТСПУ блокирует прямой доступ и сплит — выбран рабочий локальный прокси",
         )
     } else {
         (
             YoutubeTransportMode::LocalProxy,
-            "YouTube недоступен напрямую и через TLS-Split. Запустите Hiddify / v2rayN / Nekoray или используйте VK Video / Rutube.",
+            "YouTube недоступен напрямую и через TLS-Split. Запустите Hiddify / v2rayN / Nekoray или используйте VK Video / Rutube",
         )
     };
 
     let line = steps
         .iter()
         .map(|s| {
-            let mark = if s.ok { "✓" } else { "✗" };
-            format!("{mark} {}: {}", s.label, s.detail)
+            let status = if s.ok { "OK" } else { "нет" };
+            format!("{}: {} ({})", s.label, status, s.detail)
         })
         .collect::<Vec<_>>()
-        .join("  |  ");
+        .join(" · ");
 
     DiagnosticReport {
         recommended_mode,
