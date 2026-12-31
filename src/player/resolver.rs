@@ -105,6 +105,28 @@ pub fn extract_youtube_video_id(input: &str) -> Option<String> {
     None
 }
 
+fn strip_tracking_query_params(url: &mut Url) {
+    let kept: Vec<(String, String)> = url
+        .query_pairs()
+        .filter(|(k, _)| {
+            let lower = k.to_ascii_lowercase();
+            !matches!(lower.as_str(), "si" | "fbclid" | "yclid" | "feature" | "ref")
+                && !lower.starts_with("utm_")
+        })
+        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+        .collect();
+    if kept.is_empty() {
+        url.set_query(None);
+    } else {
+        let mut pairs = url.query_pairs_mut();
+        pairs.clear();
+        for (k, v) in kept {
+            pairs.append_pair(&k, &v);
+        }
+    }
+    url.set_fragment(None);
+}
+
 fn is_valid_yt_id(id: &str) -> bool {
     id.len() == 11
         && id
@@ -136,25 +158,28 @@ pub fn parse_request_input(input: &str, allow_text_search: bool) -> Result<Parse
         None
     };
 
-    if let Some(parsed) = maybe_url
+    if let Some(mut parsed) = maybe_url
         && let Some(host) = parsed.host_str().map(str::to_ascii_lowercase)
     {
         if host == "vkvideo.ru"
             || host.ends_with(".vkvideo.ru")
             || ((host == "vk.com" || host == "m.vk.com") && parsed.path().contains("video"))
         {
+            strip_tracking_query_params(&mut parsed);
             return Ok(ParsedRequest {
                 provider: MediaProvider::VkVideo,
                 target: parsed.to_string(),
             });
         }
         if host == "rutube.ru" || host.ends_with(".rutube.ru") {
+            strip_tracking_query_params(&mut parsed);
             return Ok(ParsedRequest {
                 provider: MediaProvider::Rutube,
                 target: parsed.to_string(),
             });
         }
         if host == "soundcloud.com" || host.ends_with(".soundcloud.com") {
+            strip_tracking_query_params(&mut parsed);
             return Ok(ParsedRequest {
                 provider: MediaProvider::SoundCloud,
                 target: parsed.to_string(),
@@ -439,5 +464,22 @@ mod tests {
     fn rejects_unsupported_domains() {
         assert!(parse_request_input("https://google.com/watch?v=dQw4w9WgXcQ", true).is_err());
         assert!(parse_request_input("", true).is_err());
+    }
+
+    #[test]
+    fn strips_tracking_query_params_and_fragments_preserving_functional_ones() {
+        let sc = parse_request_input(
+            "https://soundcloud.com/artist/track?si=abc&utm_source=tg#t=10",
+            false,
+        )
+        .unwrap();
+        assert_eq!(sc.target, "https://soundcloud.com/artist/track");
+
+        let vk = parse_request_input(
+            "https://vkvideo.ru/video-1_2?t=30&utm_medium=share&fbclid=xyz#frag",
+            false,
+        )
+        .unwrap();
+        assert_eq!(vk.target, "https://vkvideo.ru/video-1_2?t=30");
     }
 }

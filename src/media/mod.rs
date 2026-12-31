@@ -1,5 +1,6 @@
 //! Unified background music controller with strict blacklist protection against OBS/self-pausing.
 
+pub mod arbiter;
 pub mod kopuz;
 #[cfg(target_os = "linux")]
 pub mod linux_mpris;

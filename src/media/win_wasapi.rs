@@ -71,14 +71,6 @@ pub async fn fade_in(app_hint: &str, target_vol: f32, duration: Duration) {
     .await;
 }
 
-pub async fn get_volume(app_hint: &str) -> Option<f32> {
-    let hint = app_hint.to_string();
-    tokio::task::spawn_blocking(move || with_matching_volume(&hint, |v| unsafe { v.GetMasterVolume().ok() }))
-        .await
-        .ok()
-        .flatten()
-}
-
 pub async fn set_volume(app_hint: &str, level: f32) {
     let hint = app_hint.to_string();
     let clamped = level.clamp(0.0, 1.0);

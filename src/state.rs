@@ -31,6 +31,7 @@ pub struct PauseGuard {
     paused_by_us: bool,
     paused_player_id: Option<String>,
     silence_since: Option<Instant>,
+    #[allow(dead_code)]
     state_file: PathBuf,
 }
 
@@ -64,6 +65,7 @@ impl PauseGuard {
     }
 
     /// Return the exact player ID that we paused (if currently paused by us).
+    #[allow(dead_code)]
     pub fn paused_player_id(&self) -> Option<&str> {
         self.paused_player_id.as_deref()
     }
@@ -104,6 +106,7 @@ impl PauseGuard {
     }
 
     /// Mark that we confirmed the background player was actively playing and successfully paused it.
+    #[allow(dead_code)]
     pub fn mark_paused(&mut self, player_id: impl Into<String>) {
         let id = player_id.into();
         self.paused_by_us = true;
@@ -113,11 +116,27 @@ impl PauseGuard {
     }
 
     /// Mark that we resumed the player (or cleared ownership).
+    #[allow(dead_code)]
     pub fn mark_resumed(&mut self) {
         self.paused_by_us = false;
         self.paused_player_id = None;
         self.silence_since = None;
         clear_paused_flag(&self.state_file);
+    }
+
+    /// Update in-memory pause state without modifying `paused_by_us.json`
+    /// (used when `BackgroundAudioArbiter` owns the persisted flag).
+    pub fn mark_paused_in_memory(&mut self) {
+        self.paused_by_us = true;
+        self.silence_since = None;
+    }
+
+    /// Clear in-memory pause state without modifying `paused_by_us.json`
+    /// (used when `BackgroundAudioArbiter` owns the persisted flag).
+    pub fn mark_resumed_in_memory(&mut self) {
+        self.paused_by_us = false;
+        self.paused_player_id = None;
+        self.silence_since = None;
     }
 }
 

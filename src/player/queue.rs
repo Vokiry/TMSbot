@@ -167,6 +167,18 @@ impl RequestQueue {
         self.items.len()
     }
 
+    /// Atomically validate queue limits/dedup/bans and push under the same lock.
+    pub fn try_push_checked(
+        &mut self,
+        item: QueuedTrack,
+        bypass_limits: bool,
+    ) -> Result<usize, String> {
+        if !bypass_limits {
+            self.can_add(&item.requester_id, &item.url)?;
+        }
+        Ok(self.push(item))
+    }
+
     pub fn pop_next(&mut self) -> Option<QueuedTrack> {
         if self.items.is_empty() {
             None
@@ -343,5 +355,47 @@ mod tests {
         });
         assert!(q.can_add("u2", "https://youtu.be/22222222222").is_ok());
         assert!(q.can_add("u1", "https://youtu.be/33333333333").is_ok());
+    }
+
+    #[test]
+    fn try_push_checked_rejects_limit_and_duplicate_atomically() {
+        let mut q = RequestQueue::new(QueueLimits {
+            max_queue_size: 2,
+            max_per_user: 1,
+            user_cooldown_seconds: 0,
+            max_track_seconds: 300,
+        });
+
+        assert_eq!(
+            q.try_push_checked(sample_track("u1", "https://youtu.be/11111111111"), false),
+            Ok(1)
+        );
+        // Same user exceeds max_per_user
+        assert!(
+            q.try_push_checked(sample_track("u1", "https://youtu.be/22222222222"), false)
+                .is_err()
+        );
+        // Different user duplicate URL
+        assert!(
+            q.try_push_checked(sample_track("u2", "https://youtu.be/11111111111"), false)
+                .is_err()
+        );
+        // Second user valid URL fills queue
+        assert_eq!(
+            q.try_push_checked(sample_track("u2", "https://youtu.be/22222222222"), false),
+            Ok(2)
+        );
+        // Third user hits max_queue_size
+        assert!(
+            q.try_push_checked(sample_track("u3", "https://youtu.be/33333333333"), false)
+                .is_err()
+        );
+        assert_eq!(q.items().len(), 2);
+
+        // Streamer/tester bypass still succeeds
+        assert_eq!(
+            q.try_push_checked(sample_track("u3", "https://youtu.be/33333333333"), true),
+            Ok(3)
+        );
     }
 }

@@ -4,6 +4,7 @@
 
 mod bot_runner;
 mod config;
+mod logging;
 mod media;
 mod network;
 mod player;
@@ -13,6 +14,8 @@ mod web;
 
 use crate::bot_runner::{run_twitch_bot, BotUiUpdate};
 use crate::config::{AppConfig, YoutubeTransportMode};
+use crate::logging::{RotatingFileWriter, DEFAULT_MAX_LOG_BYTES};
+use crate::media::arbiter::{AudioLease, BackgroundAudioArbiter};
 use crate::media::{MediaController, PlayerSession};
 use crate::player::bins::{check_engine_status, download_or_update_engine};
 use crate::state::{PauseAction, PauseGuard};
@@ -29,6 +32,7 @@ use slint::{
     SharedString, VecModel,
 };
 use std::collections::HashMap;
+use std::fs::OpenOptions;
 use std::path::Path;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -36,6 +40,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, oneshot};
 use tracing::{info, warn};
+use tracing_subscriber::fmt::writer::MakeWriterExt;
 
 slint::include_modules!();
 
@@ -227,13 +232,69 @@ fn notify_already_running() {
     }
 }
 
+/// Atomic OS-backed single-instance lock (`flock` on Unix, `LockFileEx` on Windows).
+/// Automatically released by the OS on normal exit or crash.
+struct SingleInstanceLock {
+    _file: std::fs::File,
+}
+
+impl SingleInstanceLock {
+    fn try_acquire(lock_path: &Path) -> Option<Self> {
+        if let Some(parent) = lock_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let file = match OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(lock_path)
+        {
+            Ok(f) => f,
+            Err(err) => {
+                warn!(
+                    "Не удалось открыть lock-файл ({}): {err} — продолжаю без блокировки",
+                    lock_path.display()
+                );
+                return None;
+            }
+        };
+
+        match file.try_lock() {
+            Ok(()) => Some(Self { _file: file }),
+            Err(std::fs::TryLockError::WouldBlock) => None,
+            Err(std::fs::TryLockError::Error(err)) => {
+                warn!(
+                    "Ошибка OS lock ({}): {err} — продолжаю в fail-open режиме",
+                    lock_path.display()
+                );
+                Some(Self { _file: file })
+            }
+        }
+    }
+}
+
 fn main() -> Result<(), slint::PlatformError> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "tmsbot=info".into()),
-        )
-        .init();
+    let config_dir = AppConfig::default_config_dir();
+    let config_path = AppConfig::default_config_path();
+    let state_file = config_dir.join("paused_by_us.json");
+    let token_path = config_dir.join("tokens.json");
+    let lock_path = config_dir.join("tmsbot.lock");
+    let log_path = config_dir.join("logs").join("tmsbot.log");
+
+    let env_filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| "tmsbot=info".into());
+    if let Ok(file_writer) = RotatingFileWriter::new(&log_path, DEFAULT_MAX_LOG_BYTES) {
+        tracing_subscriber::fmt()
+            .with_env_filter(env_filter)
+            .with_ansi(false)
+            .with_writer(std::io::stderr.and(file_writer))
+            .init();
+    } else {
+        tracing_subscriber::fmt()
+            .with_env_filter(env_filter)
+            .init();
+    }
 
     let rt = Arc::new(
         tokio::runtime::Builder::new_multi_thread()
@@ -242,31 +303,41 @@ fn main() -> Result<(), slint::PlatformError> {
             .expect("Failed to start Tokio runtime"),
     );
 
-    let config_dir = AppConfig::default_config_dir();
-    let config_path = AppConfig::default_config_path();
-    let state_file = config_dir.join("paused_by_us.json");
-    let token_path = config_dir.join("tokens.json");
     let cfg = AppConfig::load_or_default(&config_path);
 
-    // Single-instance guard: restore existing window & alert user instead of colliding on port 17455
-    if focus_existing_instance(&rt, cfg.http_port) {
-        notify_already_running();
-        return Ok(());
-    }
+    // Atomic single-instance guard: eliminates TOCTOU races and skips HTTP probe on cold start
+    let _instance_lock = match SingleInstanceLock::try_acquire(&lock_path) {
+        Some(lock) => lock,
+        None => {
+            for attempt in 0..3 {
+                if focus_existing_instance(&rt, cfg.http_port) {
+                    break;
+                }
+                if attempt < 2 {
+                    std::thread::sleep(Duration::from_millis(250));
+                }
+            }
+            notify_already_running();
+            return Ok(());
+        }
+    };
 
-    let media = Arc::new(tokio::sync::Mutex::new(MediaController::new(
-        cfg.media.kopuzctl_path.clone(),
-        cfg.media.smooth_fade,
-        cfg.media.fade_duration_ms,
-    )));
+    let arbiter = Arc::new(BackgroundAudioArbiter::new(
+        MediaController::new(
+            cfg.media.kopuzctl_path.clone(),
+            cfg.media.smooth_fade,
+            cfg.media.fade_duration_ms,
+        ),
+        state_file.clone(),
+        cfg.media.selected_player_id.clone(),
+    ));
 
     // Fail-open recovery if previous run exited while background music was paused
     if let Some(prev_player) = PauseGuard::check_fail_open_recovery(&state_file) {
         warn!("Обнаружен незакрытый флаг паузы для '{prev_player}' — возобновляю музыку.");
-        let media_clone = Arc::clone(&media);
+        let arbiter_clone = Arc::clone(&arbiter);
         rt.spawn(async move {
-            let ctrl = media_clone.lock().await;
-            ctrl.resume(&prev_player).await;
+            arbiter_clone.resume_raw(&prev_player).await;
         });
     }
 
@@ -309,6 +380,7 @@ fn main() -> Result<(), slint::PlatformError> {
             }
         });
     }
+    let (bind_status_tx, bind_status_rx) = oneshot::channel::<Result<(), String>>();
     {
         let port = cfg.http_port;
         let state = WebState {
@@ -320,7 +392,7 @@ fn main() -> Result<(), slint::PlatformError> {
             direct_http: WebState::build_direct_http(),
             proxy_http_cache: Arc::new(Mutex::new(HashMap::new())),
         };
-        rt.spawn(start_web_server(port, state));
+        rt.spawn(start_web_server(port, state, bind_status_tx));
     }
 
     let ui = AppWindow::new()?;
@@ -328,6 +400,22 @@ fn main() -> Result<(), slint::PlatformError> {
     let app_icon = build_tray_icon_image();
     tray.set_tray_icon_image(app_icon.clone());
     ui.set_window_icon(app_icon);
+
+    // Surface HTTP port conflict warning in UI if 127.0.0.1:{http_port} is taken
+    {
+        let ui_weak = ui.as_weak();
+        rt.spawn(async move {
+            if let Ok(Err(msg)) = bind_status_rx.await {
+                let ui_w = ui_weak.clone();
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(ui) = ui_w.upgrade() {
+                        ui.set_bot_status_text(msg.clone().into());
+                        ui.set_status_text(msg.into());
+                    }
+                });
+            }
+        });
+    }
 
     // Restore window when a second launch signals `/api/focus`
     {
@@ -536,18 +624,15 @@ fn main() -> Result<(), slint::PlatformError> {
     // Helper: refresh background player list
     let trigger_refresh_players = {
         let rt = Arc::clone(&rt);
-        let media = Arc::clone(&media);
+        let arbiter = Arc::clone(&arbiter);
         let shared = Arc::clone(&shared);
         let ui_weak = ui.as_weak();
         move || {
-            let media = Arc::clone(&media);
+            let arbiter = Arc::clone(&arbiter);
             let shared = Arc::clone(&shared);
             let ui_weak = ui_weak.clone();
             rt.spawn(async move {
-                let sessions = {
-                    let ctrl = media.lock().await;
-                    ctrl.list_players().await
-                };
+                let sessions = arbiter.list_players().await;
                 let (labels, selected_idx) = {
                     let mut st = shared.lock().unwrap();
                     let saved_id = st.config.media.selected_player_id.clone();
@@ -575,11 +660,11 @@ fn main() -> Result<(), slint::PlatformError> {
     // Helper: test pause
     let trigger_test_pause = {
         let rt = Arc::clone(&rt);
-        let media = Arc::clone(&media);
+        let arbiter = Arc::clone(&arbiter);
         let shared = Arc::clone(&shared);
         let ui_weak = ui.as_weak();
         move || {
-            let media = Arc::clone(&media);
+            let arbiter = Arc::clone(&arbiter);
             let preferred = shared.lock().unwrap().config.media.selected_player_id.clone();
             let ui_weak = ui_weak.clone();
 
@@ -593,10 +678,7 @@ fn main() -> Result<(), slint::PlatformError> {
             });
 
             rt.spawn(async move {
-                let paused_id = {
-                    let ctrl = media.lock().await;
-                    ctrl.pause_if_playing(&preferred).await
-                };
+                let paused_id = arbiter.pause_if_playing_raw(&preferred).await;
 
                 let msg = if let Some(id) = paused_id {
                     let _ = slint::invoke_from_event_loop({
@@ -608,10 +690,7 @@ fn main() -> Result<(), slint::PlatformError> {
                         }
                     });
                     tokio::time::sleep(Duration::from_secs(2)).await;
-                    let resumed = {
-                        let ctrl = media.lock().await;
-                        ctrl.resume(&id).await
-                    };
+                    let resumed = arbiter.resume_raw(&id).await;
                     if resumed {
                         "Пауза и возобновление работают"
                     } else {
@@ -634,7 +713,7 @@ fn main() -> Result<(), slint::PlatformError> {
     let trigger_obs_toggle = {
         let rt = Arc::clone(&rt);
         let shared = Arc::clone(&shared);
-        let media = Arc::clone(&media);
+        let arbiter = Arc::clone(&arbiter);
         let overlay_state = Arc::clone(&overlay_state);
         let config_path = config_path.clone();
         let ui_weak = ui.as_weak();
@@ -681,7 +760,7 @@ fn main() -> Result<(), slint::PlatformError> {
             ));
 
             let shared_ev = Arc::clone(&shared);
-            let media_ev = Arc::clone(&media);
+            let arbiter_ev = Arc::clone(&arbiter);
             let overlay_ev = Arc::clone(&overlay_state);
             let ui_weak_ev = ui_weak.clone();
             let tray_weak_ev = tray_weak.clone();
@@ -731,12 +810,20 @@ fn main() -> Result<(), slint::PlatformError> {
                             });
                         }
                         ObsEvent::Reconnecting { reason } => {
-                            overlay_ev.lock().unwrap().obs_connected = false;
+                            shared_ev.lock().unwrap().guard.mark_resumed_in_memory();
+                            arbiter_ev.release(AudioLease::ObsWidget).await;
+                            let still_paused = arbiter_ev.is_paused_by_us().await;
+                            {
+                                let mut snap = overlay_ev.lock().unwrap();
+                                snap.obs_connected = false;
+                                snap.paused_by_bot = still_paused;
+                            }
                             let ui_w = ui_weak_ev.clone();
                             let tray_w = tray_weak_ev.clone();
                             let _ = slint::invoke_from_event_loop(move || {
                                 if let Some(ui) = ui_w.upgrade() {
                                     ui.set_obs_connected(false);
+                                    ui.set_is_paused_by_bot(still_paused);
                                     ui.set_obs_status_text(reason.into());
                                     ui.set_current_level_db(-60.0);
                                     ui.set_meter_progress(0.0);
@@ -747,13 +834,24 @@ fn main() -> Result<(), slint::PlatformError> {
                             });
                         }
                         ObsEvent::Disconnected { reason } => {
-                            overlay_ev.lock().unwrap().obs_connected = false;
-                            shared_ev.lock().unwrap().obs_stop_tx = None;
+                            {
+                                let mut st = shared_ev.lock().unwrap();
+                                st.obs_stop_tx = None;
+                                st.guard.mark_resumed_in_memory();
+                            }
+                            arbiter_ev.release(AudioLease::ObsWidget).await;
+                            let still_paused = arbiter_ev.is_paused_by_us().await;
+                            {
+                                let mut snap = overlay_ev.lock().unwrap();
+                                snap.obs_connected = false;
+                                snap.paused_by_bot = still_paused;
+                            }
                             let ui_w = ui_weak_ev.clone();
                             let tray_w = tray_weak_ev.clone();
                             let _ = slint::invoke_from_event_loop(move || {
                                 if let Some(ui) = ui_w.upgrade() {
                                     ui.set_obs_connected(false);
+                                    ui.set_is_paused_by_bot(still_paused);
                                     ui.set_obs_status_text(reason.into());
                                     ui.set_status_text("OBS отключён".into());
                                     ui.set_current_level_db(-60.0);
@@ -768,7 +866,7 @@ fn main() -> Result<(), slint::PlatformError> {
                             source_name,
                             peak_db,
                         } => {
-                            let (action, preferred_player, update_ui) = {
+                            let (action, update_ui) = {
                                 let mut st = shared_ev.lock().unwrap();
                                 if st.config.obs.watched_source != source_name {
                                     continue;
@@ -780,11 +878,7 @@ fn main() -> Result<(), slint::PlatformError> {
                                 if should_paint {
                                     st.last_meter_ui_update = now;
                                 }
-                                (
-                                    action,
-                                    st.config.media.selected_player_id.clone(),
-                                    should_paint,
-                                )
+                                (action, should_paint)
                             };
 
                             if update_ui {
@@ -800,12 +894,8 @@ fn main() -> Result<(), slint::PlatformError> {
 
                             match action {
                                 PauseAction::PauseBackground => {
-                                    let paused_id = {
-                                        let ctrl = media_ev.lock().await;
-                                        ctrl.pause_if_playing(&preferred_player).await
-                                    };
-                                    if let Some(id) = paused_id {
-                                        shared_ev.lock().unwrap().guard.mark_paused(id);
+                                    if arbiter_ev.acquire(AudioLease::ObsWidget).await {
+                                        shared_ev.lock().unwrap().guard.mark_paused_in_memory();
                                         overlay_ev.lock().unwrap().paused_by_bot = true;
                                         let ui_w = ui_weak_ev.clone();
                                         let tray_w = tray_weak_ev.clone();
@@ -825,20 +915,13 @@ fn main() -> Result<(), slint::PlatformError> {
                                     }
                                 }
                                 PauseAction::ResumeBackground => {
-                                    let target_player = shared_ev
-                                        .lock()
-                                        .unwrap()
-                                        .guard
-                                        .paused_player_id()
-                                        .map(ToString::to_string)
-                                        .unwrap_or(preferred_player);
-                                    let resumed = {
-                                        let ctrl = media_ev.lock().await;
-                                        ctrl.resume(&target_player).await
-                                    };
-                                    shared_ev.lock().unwrap().guard.mark_resumed();
-                                    overlay_ev.lock().unwrap().paused_by_bot = false;
-                                    let status = if resumed {
+                                    let resumed = arbiter_ev.release(AudioLease::ObsWidget).await;
+                                    shared_ev.lock().unwrap().guard.mark_resumed_in_memory();
+                                    let still_paused = arbiter_ev.is_paused_by_us().await;
+                                    overlay_ev.lock().unwrap().paused_by_bot = still_paused;
+                                    let status = if still_paused {
+                                        "Фоновая музыка на паузе (играет заказ Twitch)"
+                                    } else if resumed {
                                         "Фоновая музыка возобновлена"
                                     } else {
                                         "Слежу за звуком источника OBS"
@@ -847,13 +930,15 @@ fn main() -> Result<(), slint::PlatformError> {
                                     let tray_w = tray_weak_ev.clone();
                                     let _ = slint::invoke_from_event_loop(move || {
                                         if let Some(ui) = ui_w.upgrade() {
-                                            ui.set_is_paused_by_bot(false);
+                                            ui.set_is_paused_by_bot(still_paused);
                                             ui.set_status_text(status.into());
                                         }
                                         if let Some(tr) = tray_w.upgrade() {
-                                            tr.set_tray_status(
-                                                "TMSbot — OBS подключён".into(),
-                                            );
+                                            tr.set_tray_status(if still_paused {
+                                                "TMSbot — фон на паузе".into()
+                                            } else {
+                                                "TMSbot — OBS подключён".into()
+                                            });
                                         }
                                     });
                                 }
@@ -1484,25 +1569,34 @@ fn main() -> Result<(), slint::PlatformError> {
 
     {
         let shared = Arc::clone(&shared);
+        let arbiter = Arc::clone(&arbiter);
+        let rt = Arc::clone(&rt);
         let config_path = config_path.clone();
         ui.on_player_selected(move |idx| {
-            let mut st = shared.lock().unwrap();
-            let chosen_id = if idx <= 0 {
-                String::new()
-            } else {
-                st.players
-                    .get((idx - 1) as usize)
-                    .map(|p| p.id.clone())
-                    .unwrap_or_default()
+            let chosen_id = {
+                let mut st = shared.lock().unwrap();
+                let id = if idx <= 0 {
+                    String::new()
+                } else {
+                    st.players
+                        .get((idx - 1) as usize)
+                        .map(|p| p.id.clone())
+                        .unwrap_or_default()
+                };
+                st.config.media.selected_player_id = id.clone();
+                let _ = st.config.save(&config_path);
+                id
             };
-            st.config.media.selected_player_id = chosen_id;
-            let _ = st.config.save(&config_path);
+            let arbiter = Arc::clone(&arbiter);
+            rt.spawn(async move {
+                arbiter.set_preferred_player(chosen_id).await;
+            });
         });
     }
 
     {
         let shared = Arc::clone(&shared);
-        let media = Arc::clone(&media);
+        let arbiter = Arc::clone(&arbiter);
         let rt = Arc::clone(&rt);
         let twitch_auth = Arc::clone(&twitch_auth);
         let save_gen = Arc::clone(&settings_save_gen);
@@ -1658,14 +1752,15 @@ fn main() -> Result<(), slint::PlatformError> {
                 });
             }
             if smooth_changed {
-                let media = Arc::clone(&media);
+                let arbiter = Arc::clone(&arbiter);
                 rt.spawn(async move {
-                    let mut ctrl = media.lock().await;
-                    ctrl.update_settings(kopuz_path.0, smooth, kopuz_path.1);
+                    arbiter
+                        .update_settings(kopuz_path.0, smooth, kopuz_path.1)
+                        .await;
                 });
             }
 
-            // Debounce disk writes and live UpdateBotConfig propagation (300ms)
+            // Debounce disk writes and live UpdateBotConfig / UpdateNetworkConfig propagation (300ms)
             let rev = save_gen.fetch_add(1, Ordering::SeqCst) + 1;
             let save_gen_task = Arc::clone(&save_gen);
             let shared_task = Arc::clone(&shared);
@@ -1679,6 +1774,7 @@ fn main() -> Result<(), slint::PlatformError> {
                 let cfg_snap = shared_task.lock().unwrap().config.clone();
                 let _ = cfg_snap.save(&config_path_task);
                 let _ = tx_task.send(ControlCommand::UpdateBotConfig(Box::new(cfg_snap.twitch)));
+                let _ = tx_task.send(ControlCommand::UpdateNetworkConfig(Box::new(cfg_snap.network)));
             });
         });
     }
@@ -1838,7 +1934,7 @@ fn main() -> Result<(), slint::PlatformError> {
         let shared = Arc::clone(&shared);
         let twitch_auth = Arc::clone(&twitch_auth);
         let twitch_api = Arc::clone(&twitch_api);
-        let media = Arc::clone(&media);
+        let arbiter = Arc::clone(&arbiter);
         let overlay_state = Arc::clone(&overlay_state);
         let clip_hub = Arc::clone(&clip_hub);
         let config_dir = config_dir.clone();
@@ -1867,7 +1963,7 @@ fn main() -> Result<(), slint::PlatformError> {
                 config_dir.clone(),
                 Arc::clone(&twitch_auth),
                 Arc::clone(&twitch_api),
-                Arc::clone(&media),
+                Arc::clone(&arbiter),
                 Arc::clone(&overlay_state),
                 Arc::clone(&clip_hub),
                 cmd_rx,
@@ -2238,4 +2334,24 @@ fn main() -> Result<(), slint::PlatformError> {
     tray.show()?;
     ui.show()?;
     slint::run_event_loop()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn single_instance_lock_blocks_second_acquire_until_dropped() {
+        let lock_path = std::env::temp_dir().join("tmsbot_single_instance_test.lock");
+        let _ = std::fs::remove_file(&lock_path);
+
+        let first = SingleInstanceLock::try_acquire(&lock_path).expect("first lock succeeds");
+        assert!(SingleInstanceLock::try_acquire(&lock_path).is_none());
+        drop(first);
+
+        let second =
+            SingleInstanceLock::try_acquire(&lock_path).expect("lock succeeds after drop");
+        drop(second);
+        let _ = std::fs::remove_file(&lock_path);
+    }
 }

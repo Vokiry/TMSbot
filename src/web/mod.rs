@@ -72,6 +72,7 @@ pub enum ControlCommand {
         sr_whitelist: Vec<String>,
     },
     UpdateBotConfig(Box<crate::config::TwitchConfig>),
+    UpdateNetworkConfig(Box<crate::config::NetworkConfig>),
     SetClipEnabled(bool),
 }
 
@@ -383,7 +384,11 @@ pub fn build_router(state: WebState) -> Router {
 
 /// Bind on `127.0.0.1:port` and (best-effort) `[::1]:port` so `http://localhost:port` works
 /// reliably regardless of whether the OS resolves `localhost` to IPv4 or IPv6 first.
-pub async fn start_web_server(port: u16, state: WebState) {
+pub async fn start_web_server(
+    port: u16,
+    state: WebState,
+    bind_status_tx: oneshot::Sender<Result<(), String>>,
+) {
     let app_v4 = build_router(state.clone());
     let app_v6 = build_router(state);
 
@@ -398,6 +403,7 @@ pub async fn start_web_server(port: u16, state: WebState) {
     let addr_v4 = format!("127.0.0.1:{port}");
     match tokio::net::TcpListener::bind(&addr_v4).await {
         Ok(listener) => {
+            let _ = bind_status_tx.send(Ok(()));
             info!(
                 "Локальный сервер запущен: http://localhost:{port}/dock, /overlay, /auth/callback"
             );
@@ -406,7 +412,11 @@ pub async fn start_web_server(port: u16, state: WebState) {
             }
         }
         Err(err) => {
+            let msg = format!(
+                "Порт {port} занят другой программой ({err}) — вход Twitch и OBS-источники недоступны"
+            );
             warn!("Не удалось запустить HTTP сервер на {addr_v4}: {err}");
+            let _ = bind_status_tx.send(Err(msg));
         }
     }
 }

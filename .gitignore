@@ -2,7 +2,6 @@
 .cargo/config.toml
 **/*.rs.bk
 *.pdb
-Cargo.lock
 bin/
 state/
 tokens.json

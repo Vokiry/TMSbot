@@ -10,7 +10,8 @@
 
 use futures_util::{SinkExt, StreamExt};
 use serde_json::Value;
-use std::time::Duration;
+use std::collections::{HashSet, VecDeque};
+use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, oneshot};
 use tokio_tungstenite::{connect_async, tungstenite::Message};
 use tracing::{debug, info, warn};
@@ -66,14 +67,64 @@ enum ParsedFrame {
     },
     Reconnect(String),
     Keepalive,
-    Event(TwitchEvent),
+    Event {
+        message_id: Option<String>,
+        event: TwitchEvent,
+    },
     Close,
     Ignore,
+}
+
+struct SeenMessageIds {
+    ttl: Duration,
+    max_entries: usize,
+    order: VecDeque<(String, Instant)>,
+    set: HashSet<String>,
+}
+
+impl SeenMessageIds {
+    fn new(ttl: Duration, max_entries: usize) -> Self {
+        Self {
+            ttl,
+            max_entries: max_entries.max(1),
+            order: VecDeque::new(),
+            set: HashSet::new(),
+        }
+    }
+
+    fn mark_if_new(&mut self, id: &str, now: Instant) -> bool {
+        while let Some((_, ts)) = self.order.front() {
+            if now.duration_since(*ts) >= self.ttl {
+                if let Some((old, _)) = self.order.pop_front() {
+                    self.set.remove(&old);
+                }
+            } else {
+                break;
+            }
+        }
+        if self.set.contains(id) {
+            return false;
+        }
+        while self.order.len() >= self.max_entries {
+            if let Some((old, _)) = self.order.pop_front() {
+                self.set.remove(&old);
+            }
+        }
+        let owned = id.to_string();
+        self.set.insert(owned.clone());
+        self.order.push_back((owned, now));
+        true
+    }
 }
 
 fn parse_eventsub_frame(raw: &str) -> Option<ParsedFrame> {
     let msg: Value = serde_json::from_str(raw).ok()?;
     let mtype = msg.pointer("/metadata/message_type").and_then(Value::as_str)?;
+    let message_id = msg
+        .pointer("/metadata/message_id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
     let payload = msg.get("payload")?;
 
     match mtype {
@@ -108,7 +159,10 @@ fn parse_eventsub_frame(raw: &str) -> Option<ParsedFrame> {
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_string();
-            Some(ParsedFrame::Event(TwitchEvent::Revoked { sub_type, status }))
+            Some(ParsedFrame::Event {
+                message_id,
+                event: TwitchEvent::Revoked { sub_type, status },
+            })
         }
         "notification" => {
             let sub_type = payload
@@ -116,8 +170,9 @@ fn parse_eventsub_frame(raw: &str) -> Option<ParsedFrame> {
                 .and_then(Value::as_str)?;
             let ev = payload.get("event")?;
             match sub_type {
-                SUB_REDEMPTION => Some(ParsedFrame::Event(TwitchEvent::Redemption(
-                    RedemptionEvent {
+                SUB_REDEMPTION => Some(ParsedFrame::Event {
+                    message_id,
+                    event: TwitchEvent::Redemption(RedemptionEvent {
                         redemption_id: str_field(ev, "id"),
                         reward_id: ev
                             .pointer("/reward/id")
@@ -128,8 +183,8 @@ fn parse_eventsub_frame(raw: &str) -> Option<ParsedFrame> {
                         user_login: str_field(ev, "user_login"),
                         user_name: str_field(ev, "user_name"),
                         user_input: str_field(ev, "user_input"),
-                    },
-                ))),
+                    }),
+                }),
                 SUB_CHAT_MESSAGE => {
                     let is_mod_or_broadcaster = ev
                         .get("badges")
@@ -142,8 +197,9 @@ fn parse_eventsub_frame(raw: &str) -> Option<ParsedFrame> {
                                 )
                             })
                         });
-                    Some(ParsedFrame::Event(TwitchEvent::ChatMessage(
-                        ChatMessageEvent {
+                    Some(ParsedFrame::Event {
+                        message_id,
+                        event: TwitchEvent::ChatMessage(ChatMessageEvent {
                             user_id: str_field(ev, "chatter_user_id"),
                             user_login: str_field(ev, "chatter_user_login"),
                             user_name: str_field(ev, "chatter_user_name"),
@@ -153,8 +209,8 @@ fn parse_eventsub_frame(raw: &str) -> Option<ParsedFrame> {
                                 .unwrap_or("")
                                 .to_string(),
                             is_mod_or_broadcaster,
-                        },
-                    )))
+                        }),
+                    })
                 }
                 _ => Some(ParsedFrame::Ignore),
             }
@@ -208,6 +264,7 @@ pub async fn run_eventsub_loop(
     mut stop_rx: oneshot::Receiver<()>,
 ) {
     let mut backoff_sec = 2u64;
+    let mut seen_ids = SeenMessageIds::new(Duration::from_secs(600), 1024);
 
     loop {
         info!("Подключение к Twitch EventSub: {EVENTSUB_WS_URL}");
@@ -361,8 +418,14 @@ pub async fn run_eventsub_loop(
                                 }
                             }
                         }
-                        Some(ParsedFrame::Event(ev)) => {
-                            let _ = tx.send(ev);
+                        Some(ParsedFrame::Event { message_id, event }) => {
+                            if let Some(ref mid) = message_id
+                                && !seen_ids.mark_if_new(mid, Instant::now())
+                            {
+                                debug!("EventSub пропуск дубликата message_id={mid}");
+                                continue;
+                            }
+                            let _ = tx.send(event);
                         }
                         Some(ParsedFrame::Keepalive) => debug!("EventSub keepalive"),
                         Some(ParsedFrame::Close) => {
@@ -428,16 +491,17 @@ mod tests {
 
         assert_eq!(
             parse_eventsub_frame(raw),
-            Some(ParsedFrame::Event(TwitchEvent::Redemption(
-                RedemptionEvent {
+            Some(ParsedFrame::Event {
+                message_id: None,
+                event: TwitchEvent::Redemption(RedemptionEvent {
                     redemption_id: "redemp-42".into(),
                     reward_id: "reward-99".into(),
                     user_id: "1001".into(),
                     user_login: "viewer_ru".into(),
                     user_name: "ViewerRU".into(),
                     user_input: "https://youtu.be/dQw4w9WgXcQ".into(),
-                }
-            )))
+                }),
+            })
         );
     }
 
@@ -459,15 +523,16 @@ mod tests {
 
         assert_eq!(
             parse_eventsub_frame(raw),
-            Some(ParsedFrame::Event(TwitchEvent::ChatMessage(
-                ChatMessageEvent {
+            Some(ParsedFrame::Event {
+                message_id: None,
+                event: TwitchEvent::ChatMessage(ChatMessageEvent {
                     user_id: "777".into(),
                     user_login: "mod_alex".into(),
                     user_name: "ModAlex".into(),
                     text: "!skip".into(),
                     is_mod_or_broadcaster: true,
-                }
-            )))
+                }),
+            })
         );
     }
 
@@ -498,13 +563,32 @@ mod tests {
             Some(ParsedFrame::Reconnect("wss://new.twitch.tv/ws".into()))
         );
 
-        let revoked = r#"{"metadata":{"message_type":"revocation"},"payload":{"subscription":{"type":"channel.chat.message","status":"authorization_revoked"}}}"#;
+        let revoked = r#"{"metadata":{"message_id":"rev-1","message_type":"revocation"},"payload":{"subscription":{"type":"channel.chat.message","status":"authorization_revoked"}}}"#;
         assert_eq!(
             parse_eventsub_frame(revoked),
-            Some(ParsedFrame::Event(TwitchEvent::Revoked {
-                sub_type: "channel.chat.message".into(),
-                status: "authorization_revoked".into(),
-            }))
+            Some(ParsedFrame::Event {
+                message_id: Some("rev-1".into()),
+                event: TwitchEvent::Revoked {
+                    sub_type: "channel.chat.message".into(),
+                    status: "authorization_revoked".into(),
+                },
+            })
         );
+    }
+
+    #[test]
+    fn seen_message_ids_deduplicates_and_respects_ttl_and_cap() {
+        let t0 = Instant::now();
+        let mut seen = SeenMessageIds::new(Duration::from_secs(60), 2);
+
+        assert!(seen.mark_if_new("m1", t0));
+        assert!(!seen.mark_if_new("m1", t0 + Duration::from_secs(1)));
+        assert!(seen.mark_if_new("m2", t0 + Duration::from_secs(2)));
+        // Evicts m1 due to cap=2
+        assert!(seen.mark_if_new("m3", t0 + Duration::from_secs(3)));
+        assert!(!seen.mark_if_new("m2", t0 + Duration::from_secs(4)));
+        assert!(seen.mark_if_new("m1", t0 + Duration::from_secs(5)));
+        // After TTL expires, m3 becomes new again
+        assert!(seen.mark_if_new("m3", t0 + Duration::from_secs(65)));
     }
 }
