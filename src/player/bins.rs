@@ -116,6 +116,7 @@ async fn probe_tool(bin_dir: &Path, name: &str) -> Option<String> {
 
     let mut cmd = Command::new(name);
     cmd.arg("--version")
+        .kill_on_drop(true)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
@@ -234,6 +235,7 @@ pub async fn download_or_update_engine(
             "--accept-source-agreements",
             "--accept-package-agreements",
         ])
+        .kill_on_drop(true)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())

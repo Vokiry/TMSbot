@@ -29,7 +29,9 @@ use slint::{
     SharedString, VecModel,
 };
 use std::collections::HashMap;
+use std::path::Path;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, oneshot};
@@ -135,10 +137,15 @@ fn cookie_browser_to_index(name: &str) -> i32 {
         .unwrap_or(0) as i32
 }
 
-/// Gracefully signal OBS & Bot tasks to stop and wait briefly for Twitch reward auto-pause cleanup.
-fn graceful_shutdown(rt: &tokio::runtime::Runtime, shared: &Arc<Mutex<SharedRuntime>>) {
+/// Gracefully signal OBS & Bot tasks to stop, flush config, and wait briefly for Twitch reward auto-pause cleanup.
+fn graceful_shutdown(
+    rt: &tokio::runtime::Runtime,
+    shared: &Arc<Mutex<SharedRuntime>>,
+    config_path: &Path,
+) {
     let bot_handle = {
         let mut st = shared.lock().unwrap();
+        let _ = st.config.save(config_path);
         if let Some(tx) = st.obs_stop_tx.take() {
             let _ = tx.send(());
         }
@@ -403,13 +410,18 @@ fn main() -> Result<(), slint::PlatformError> {
         });
     }
 
+    // Single shared TwitchAuth + TwitchApi across the entire app (prevents refresh_token rotation races)
+    let twitch_auth = Arc::new(tokio::sync::Mutex::new(TwitchAuth::new(
+        cfg.twitch.client_id.clone(),
+        cfg.twitch.client_secret.clone(),
+        token_path,
+    )));
+    let twitch_api = Arc::new(TwitchApi::new());
+    let settings_save_gen = Arc::new(AtomicU64::new(0));
+
     // Check existing stored Twitch token
     let initial_logged_in = {
-        let auth = TwitchAuth::new(
-            cfg.twitch.client_id.clone(),
-            cfg.twitch.client_secret.clone(),
-            token_path.clone(),
-        );
+        let auth = rt.block_on(twitch_auth.lock());
         if let Some(stored) = auth.stored() {
             if auth.has_matching_client() {
                 ui.set_twitch_logged_in(true);
@@ -431,17 +443,11 @@ fn main() -> Result<(), slint::PlatformError> {
     let trigger_refresh_rewards = {
         let rt = Arc::clone(&rt);
         let shared = Arc::clone(&shared);
-        let token_path = token_path.clone();
+        let twitch_auth = Arc::clone(&twitch_auth);
+        let twitch_api = Arc::clone(&twitch_api);
         let ui_weak = ui.as_weak();
         move || {
-            let (client_id, client_secret, selected_id) = {
-                let st = shared.lock().unwrap();
-                (
-                    st.config.twitch.client_id.clone(),
-                    st.config.twitch.client_secret.clone(),
-                    st.config.twitch.managed_reward_id.clone(),
-                )
-            };
+            let selected_id = shared.lock().unwrap().config.twitch.managed_reward_id.clone();
 
             let _ = slint::invoke_from_event_loop({
                 let ui_weak = ui_weak.clone();
@@ -453,14 +459,10 @@ fn main() -> Result<(), slint::PlatformError> {
             });
 
             let shared = Arc::clone(&shared);
-            let token_path = token_path.clone();
+            let auth = Arc::clone(&twitch_auth);
+            let api = Arc::clone(&twitch_api);
             let ui_weak = ui_weak.clone();
             rt.spawn(async move {
-                let auth = tokio::sync::Mutex::new(TwitchAuth::new(
-                    client_id.clone(),
-                    client_secret,
-                    token_path,
-                ));
                 let broadcaster_id = {
                     let a = auth.lock().await;
                     if !a.has_matching_client() {
@@ -471,10 +473,7 @@ fn main() -> Result<(), slint::PlatformError> {
                 };
 
                 let result = match broadcaster_id {
-                    Some(bid) => {
-                        let api = TwitchApi::new(client_id);
-                        api.list_all_rewards(&auth, &bid).await
-                    }
+                    Some(bid) => api.list_all_rewards(&auth, &bid).await,
                     None => Ok(Vec::new()),
                 };
 
@@ -895,8 +894,9 @@ fn main() -> Result<(), slint::PlatformError> {
         let rt = Arc::clone(&rt);
         let tray_weak = tray.as_weak();
         let shared = Arc::clone(&shared);
+        let config_path = config_path.clone();
         tray.on_quit_app(move || {
-            graceful_shutdown(&rt, &shared);
+            graceful_shutdown(&rt, &shared, &config_path);
             if let Some(tr) = tray_weak.upgrade() {
                 tr.set_tray_visible(false);
             }
@@ -909,13 +909,14 @@ fn main() -> Result<(), slint::PlatformError> {
         let rt = Arc::clone(&rt);
         let shared = Arc::clone(&shared);
         let tray_weak = tray.as_weak();
+        let config_path = config_path.clone();
         ui.window().on_close_requested(move || {
             let hide_to_tray = shared.lock().unwrap().config.minimize_to_tray;
             if hide_to_tray {
                 info!("Сворачиваю окно в системный трей.");
                 CloseRequestResponse::HideWindow
             } else {
-                graceful_shutdown(&rt, &shared);
+                graceful_shutdown(&rt, &shared, &config_path);
                 if let Some(tr) = tray_weak.upgrade() {
                     tr.set_tray_visible(false);
                 }
@@ -990,7 +991,8 @@ fn main() -> Result<(), slint::PlatformError> {
     let make_create_reward_handler = |for_clip: bool| {
         let rt = Arc::clone(&rt);
         let shared = Arc::clone(&shared);
-        let token_path = token_path.clone();
+        let twitch_auth = Arc::clone(&twitch_auth);
+        let twitch_api = Arc::clone(&twitch_api);
         let config_path = config_path.clone();
         let tx = web_cmd_tx.clone();
         let ui_weak = ui.as_weak();
@@ -1019,7 +1021,7 @@ fn main() -> Result<(), slint::PlatformError> {
             };
             let cost = raw_cost.parse::<u32>().unwrap_or(default_cost).max(1);
 
-            let (client_id, client_secret) = {
+            {
                 let mut st = shared.lock().unwrap();
                 if for_clip {
                     st.config.twitch.clip_reward_title = title.clone();
@@ -1029,28 +1031,20 @@ fn main() -> Result<(), slint::PlatformError> {
                     st.config.twitch.reward_cost = cost;
                 }
                 let _ = st.config.save(&config_path);
-                (
-                    st.config.twitch.client_id.clone(),
-                    st.config.twitch.client_secret.clone(),
-                )
-            };
+            }
 
             let kind = if for_clip { "клип-награду" } else { "аудио-награду" };
             ui.set_rewards_loading(true);
             ui.set_reward_status_text(format!("Создаю {kind} «{title}» ({cost} баллов)...").into());
 
             let shared = Arc::clone(&shared);
-            let token_path = token_path.clone();
+            let auth = Arc::clone(&twitch_auth);
+            let api = Arc::clone(&twitch_api);
             let config_path = config_path.clone();
             let tx = tx.clone();
             let ui_weak = ui_weak.clone();
             let refresh_cb = refresh_cb.clone();
             rt.spawn(async move {
-                let auth = tokio::sync::Mutex::new(TwitchAuth::new(
-                    client_id.clone(),
-                    client_secret,
-                    token_path,
-                ));
                 let broadcaster_id = auth.lock().await.stored().map(|s| s.user_id.clone());
                 let Some(bid) = broadcaster_id else {
                     let _ = slint::invoke_from_event_loop(move || {
@@ -1062,7 +1056,6 @@ fn main() -> Result<(), slint::PlatformError> {
                     return;
                 };
 
-                let api = TwitchApi::new(client_id);
                 match api
                     .create_reward(&auth, &bid, &title, cost, DEFAULT_REWARD_PROMPT)
                     .await
@@ -1197,23 +1190,16 @@ fn main() -> Result<(), slint::PlatformError> {
     {
         let rt = Arc::clone(&rt);
         let shared = Arc::clone(&shared);
-        let token_path = token_path.clone();
+        let twitch_auth = Arc::clone(&twitch_auth);
+        let twitch_api = Arc::clone(&twitch_api);
         let ui_weak = ui.as_weak();
         let refresh_cb = trigger_refresh_rewards.clone();
         ui.on_toggle_reward_enabled(move |idx| {
             if idx < 0 {
                 return;
             }
-            let (rew, client_id, client_secret) = {
-                let st = shared.lock().unwrap();
-                let Some(r) = st.channel_rewards.get(idx as usize).cloned() else {
-                    return;
-                };
-                (
-                    r,
-                    st.config.twitch.client_id.clone(),
-                    st.config.twitch.client_secret.clone(),
-                )
+            let Some(rew) = shared.lock().unwrap().channel_rewards.get(idx as usize).cloned() else {
+                return;
             };
             if !rew.is_manageable {
                 return;
@@ -1223,19 +1209,14 @@ fn main() -> Result<(), slint::PlatformError> {
                 ui.set_rewards_loading(true);
             }
 
-            let token_path = token_path.clone();
+            let auth = Arc::clone(&twitch_auth);
+            let api = Arc::clone(&twitch_api);
             let ui_weak = ui_weak.clone();
             let refresh_cb = refresh_cb.clone();
             rt.spawn(async move {
-                let auth = tokio::sync::Mutex::new(TwitchAuth::new(
-                    client_id.clone(),
-                    client_secret,
-                    token_path,
-                ));
                 let Some(bid) = auth.lock().await.stored().map(|s| s.user_id.clone()) else {
                     return;
                 };
-                let api = TwitchApi::new(client_id);
                 let res = api
                     .update_reward(
                         &auth,
@@ -1273,7 +1254,8 @@ fn main() -> Result<(), slint::PlatformError> {
     {
         let rt = Arc::clone(&rt);
         let shared = Arc::clone(&shared);
-        let token_path = token_path.clone();
+        let twitch_auth = Arc::clone(&twitch_auth);
+        let twitch_api = Arc::clone(&twitch_api);
         let config_path = config_path.clone();
         let tx = web_cmd_tx.clone();
         let ui_weak = ui.as_weak();
@@ -1282,16 +1264,8 @@ fn main() -> Result<(), slint::PlatformError> {
             if idx < 0 {
                 return;
             }
-            let (rew, client_id, client_secret) = {
-                let st = shared.lock().unwrap();
-                let Some(r) = st.channel_rewards.get(idx as usize).cloned() else {
-                    return;
-                };
-                (
-                    r,
-                    st.config.twitch.client_id.clone(),
-                    st.config.twitch.client_secret.clone(),
-                )
+            let Some(rew) = shared.lock().unwrap().channel_rewards.get(idx as usize).cloned() else {
+                return;
             };
             if !rew.is_manageable {
                 return;
@@ -1301,21 +1275,16 @@ fn main() -> Result<(), slint::PlatformError> {
             }
 
             let shared = Arc::clone(&shared);
-            let token_path = token_path.clone();
+            let auth = Arc::clone(&twitch_auth);
+            let api = Arc::clone(&twitch_api);
             let config_path = config_path.clone();
             let tx = tx.clone();
             let ui_weak = ui_weak.clone();
             let refresh_cb = refresh_cb.clone();
             rt.spawn(async move {
-                let auth = tokio::sync::Mutex::new(TwitchAuth::new(
-                    client_id.clone(),
-                    client_secret,
-                    token_path,
-                ));
                 let Some(bid) = auth.lock().await.stored().map(|s| s.user_id.clone()) else {
                     return;
                 };
-                let api = TwitchApi::new(client_id);
                 let res = api.delete_reward(&auth, &bid, &rew.id).await;
                 if res.is_ok() {
                     let (was_audio, was_clip) = {
@@ -1535,6 +1504,8 @@ fn main() -> Result<(), slint::PlatformError> {
         let shared = Arc::clone(&shared);
         let media = Arc::clone(&media);
         let rt = Arc::clone(&rt);
+        let twitch_auth = Arc::clone(&twitch_auth);
+        let save_gen = Arc::clone(&settings_save_gen);
         let config_path = config_path.clone();
         let clip_hub_settings = Arc::clone(&clip_hub);
         let tx = web_cmd_tx.clone();
@@ -1595,19 +1566,20 @@ fn main() -> Result<(), slint::PlatformError> {
             let clip_enabled = ui.get_clip_enabled();
             let volume = ui.get_player_volume().clamp(5.0, 100.0) as u8;
 
-            {
-                let mut hub = clip_hub_settings.lock().unwrap();
-                hub.clip_enabled = clip_enabled;
-                hub.desired_volume = volume;
-                if !clip_enabled {
-                    hub.clear_any();
-                }
-            }
-            let _ = tx.send(ControlCommand::SetVolume(volume));
-            let _ = tx.send(ControlCommand::SetClipEnabled(clip_enabled));
-
-            let (kopuz_path, bot_cfg_cmd) = {
+            let (
+                clip_changed,
+                volume_changed,
+                smooth_changed,
+                client_id_changed,
+                client_secret_snap,
+                kopuz_path,
+            ) = {
                 let mut st = shared.lock().unwrap();
+                let prev_clip = st.config.twitch.clip_enabled;
+                let prev_vol = st.config.twitch.player_volume;
+                let prev_smooth = st.config.media.smooth_fade;
+                let prev_cid = st.config.twitch.client_id.clone();
+
                 st.config.minimize_to_tray = minimize;
                 st.config.obs.auto_connect = auto_connect;
                 st.config.media.smooth_fade = smooth;
@@ -1617,7 +1589,7 @@ fn main() -> Result<(), slint::PlatformError> {
                 st.config.network.youtube_transport = yt_mode;
                 st.config.network.proxy_url = proxy_url;
                 st.config.network.cookies_browser = cookies_browser;
-                st.config.twitch.client_id = client_id;
+                st.config.twitch.client_id = client_id.clone();
                 if !reward_title.is_empty() {
                     st.config.twitch.reward_title = reward_title;
                 }
@@ -1649,23 +1621,64 @@ fn main() -> Result<(), slint::PlatformError> {
                 st.config.twitch.player_volume = volume;
                 st.guard
                     .update_thresholds(trigger_db, release_db, Duration::from_secs_f32(delay_sec));
-                let _ = st.config.save(&config_path);
-                let bot_cfg_cmd = ControlCommand::UpdateBotConfig(Box::new(st.config.twitch.clone()));
+
                 (
+                    clip_enabled != prev_clip,
+                    volume != prev_vol,
+                    smooth != prev_smooth,
+                    client_id != prev_cid,
+                    st.config.twitch.client_secret.clone(),
                     (
                         st.config.media.kopuzctl_path.clone(),
                         st.config.media.fade_duration_ms,
                     ),
-                    bot_cfg_cmd,
                 )
             };
 
-            let _ = tx.send(bot_cfg_cmd);
+            if clip_changed || volume_changed {
+                let mut hub = clip_hub_settings.lock().unwrap();
+                hub.clip_enabled = clip_enabled;
+                hub.desired_volume = volume;
+                if clip_changed && !clip_enabled {
+                    hub.clear_any();
+                }
+            }
+            if volume_changed {
+                let _ = tx.send(ControlCommand::SetVolume(volume));
+            }
+            if clip_changed {
+                let _ = tx.send(ControlCommand::SetClipEnabled(clip_enabled));
+            }
+            if client_id_changed {
+                let auth = Arc::clone(&twitch_auth);
+                rt.spawn(async move {
+                    auth.lock()
+                        .await
+                        .set_client_credentials(client_id, client_secret_snap);
+                });
+            }
+            if smooth_changed {
+                let media = Arc::clone(&media);
+                rt.spawn(async move {
+                    let mut ctrl = media.lock().await;
+                    ctrl.update_settings(kopuz_path.0, smooth, kopuz_path.1);
+                });
+            }
 
-            let media = Arc::clone(&media);
+            // Debounce disk writes and live UpdateBotConfig propagation (300ms)
+            let rev = save_gen.fetch_add(1, Ordering::SeqCst) + 1;
+            let save_gen_task = Arc::clone(&save_gen);
+            let shared_task = Arc::clone(&shared);
+            let config_path_task = config_path.clone();
+            let tx_task = tx.clone();
             rt.spawn(async move {
-                let mut ctrl = media.lock().await;
-                ctrl.update_settings(kopuz_path.0, smooth, kopuz_path.1);
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                if save_gen_task.load(Ordering::SeqCst) != rev {
+                    return;
+                }
+                let cfg_snap = shared_task.lock().unwrap().config.clone();
+                let _ = cfg_snap.save(&config_path_task);
+                let _ = tx_task.send(ControlCommand::UpdateBotConfig(Box::new(cfg_snap.twitch)));
             });
         });
     }
@@ -1687,8 +1700,8 @@ fn main() -> Result<(), slint::PlatformError> {
     {
         let rt = Arc::clone(&rt);
         let shared = Arc::clone(&shared);
+        let twitch_auth = Arc::clone(&twitch_auth);
         let oauth_slot = Arc::clone(&oauth_slot);
-        let token_path = token_path.clone();
         let config_path = config_path.clone();
         let ui_weak = ui.as_weak();
         let trigger_refresh_rewards = trigger_refresh_rewards.clone();
@@ -1725,7 +1738,7 @@ fn main() -> Result<(), slint::PlatformError> {
                 "Открыт браузер — подтвердите вход на Twitch (возврат автоматический)...".into(),
             );
 
-            let token_path = token_path.clone();
+            let auth = Arc::clone(&twitch_auth);
             let oauth_slot = Arc::clone(&oauth_slot);
             let ui_weak = ui_weak.clone();
             let refresh_cb = trigger_refresh_rewards.clone();
@@ -1741,9 +1754,9 @@ fn main() -> Result<(), slint::PlatformError> {
                             Err("Несовпадение OAuth state (защита от CSRF). Повторите вход."
                                 .to_string())
                         } else if let Some(code) = cb.code {
-                            let mut auth =
-                                TwitchAuth::new(active_client_id, client_secret, token_path);
-                            auth.exchange_pkce_code(&session, &code).await
+                            let mut a = auth.lock().await;
+                            a.set_client_credentials(active_client_id, client_secret);
+                            a.exchange_pkce_code(&session, &code).await
                         } else {
                             Err("Twitch не вернул код авторизации.".to_string())
                         }
@@ -1782,21 +1795,17 @@ fn main() -> Result<(), slint::PlatformError> {
     {
         let rt = Arc::clone(&rt);
         let shared = Arc::clone(&shared);
-        let token_path = token_path.clone();
+        let twitch_auth = Arc::clone(&twitch_auth);
         let ui_weak = ui.as_weak();
         ui.on_twitch_logout(move || {
-            let (bot_handle, client_id, client_secret) = {
+            let bot_handle = {
                 let mut st = shared.lock().unwrap();
                 if let Some(tx) = st.bot_stop_tx.take() {
                     let _ = tx.send(());
                 }
                 st.bot_cmd_tx = None;
                 st.channel_rewards.clear();
-                (
-                    st.bot_task.take(),
-                    st.config.twitch.client_id.clone(),
-                    st.config.twitch.client_secret.clone(),
-                )
+                st.bot_task.take()
             };
 
             if let Some(ui) = ui_weak.upgrade() {
@@ -1804,14 +1813,13 @@ fn main() -> Result<(), slint::PlatformError> {
                 ui.set_channel_rewards(ModelRc::from(Rc::new(VecModel::from(Vec::<RewardRow>::new()))));
             }
 
-            let token_path = token_path.clone();
+            let auth = Arc::clone(&twitch_auth);
             let ui_weak = ui_weak.clone();
             rt.spawn(async move {
                 if let Some(handle) = bot_handle {
-                    let _ = tokio::time::timeout(Duration::from_secs(3), handle).await;
+                    let _ = tokio::time::timeout(Duration::from_secs(4), handle).await;
                 }
-                let mut auth = TwitchAuth::new(client_id, client_secret, token_path);
-                auth.revoke_and_clear().await;
+                auth.lock().await.revoke_and_clear().await;
 
                 let _ = slint::invoke_from_event_loop(move || {
                     if let Some(ui) = ui_weak.upgrade() {
@@ -1828,6 +1836,8 @@ fn main() -> Result<(), slint::PlatformError> {
     let trigger_toggle_bot = {
         let rt = Arc::clone(&rt);
         let shared = Arc::clone(&shared);
+        let twitch_auth = Arc::clone(&twitch_auth);
+        let twitch_api = Arc::clone(&twitch_api);
         let media = Arc::clone(&media);
         let overlay_state = Arc::clone(&overlay_state);
         let clip_hub = Arc::clone(&clip_hub);
@@ -1855,6 +1865,8 @@ fn main() -> Result<(), slint::PlatformError> {
             let handle = rt.spawn(run_twitch_bot(
                 cfg_snapshot,
                 config_dir.clone(),
+                Arc::clone(&twitch_auth),
+                Arc::clone(&twitch_api),
                 Arc::clone(&media),
                 Arc::clone(&overlay_state),
                 Arc::clone(&clip_hub),

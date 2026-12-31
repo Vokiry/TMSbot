@@ -7,7 +7,7 @@
 //! - Redemption fulfillment & automatic Channel Points refund (`CANCELED`)
 //! - Chat announcements with HTTP status checking
 
-use crate::triggers::twitch::auth::{effective_client_id, TwitchAuth};
+use crate::triggers::twitch::auth::TwitchAuth;
 use reqwest::{RequestBuilder, Response, StatusCode};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -97,38 +97,50 @@ pub fn explain_reward_error(status: u16, body: &str) -> String {
 
 pub struct TwitchApi {
     client: reqwest::Client,
-    client_id: String,
+}
+
+impl Default for TwitchApi {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl TwitchApi {
-    pub fn new(client_id: impl Into<String>) -> Self {
-        let cid = effective_client_id(&client_id.into());
+    pub fn new() -> Self {
         let client = reqwest::Client::builder()
             .no_proxy()
             .timeout(Duration::from_secs(20))
             .build()
             .unwrap_or_default();
-        Self {
-            client,
-            client_id: cid,
-        }
+        Self { client }
     }
 
-    /// Execute a Twitch Helix HTTP request with automatic `401 Unauthorized` refresh + single retry.
+    /// Execute a Twitch Helix HTTP request using the shared `TwitchAuth` instance with
+    /// automatic `401 Unauthorized` refresh + single retry.
     async fn send_authed<F>(&self, auth: &Mutex<TwitchAuth>, build: F) -> Result<Response, String>
     where
         F: Fn(&reqwest::Client, &str, &str) -> RequestBuilder,
     {
-        let token = auth.lock().await.ensure_access_token().await?;
-        let resp = build(&self.client, &self.client_id, &token)
+        let (cid, token) = {
+            let mut a = auth.lock().await;
+            let cid = a.client_id().to_string();
+            let tok = a.ensure_access_token().await?;
+            (cid, tok)
+        };
+        let resp = build(&self.client, &cid, &token)
             .send()
             .await
             .map_err(|e| format!("Ошибка сети Twitch API: {e}"))?;
 
         if resp.status() == StatusCode::UNAUTHORIZED {
             warn!("Twitch Helix вернул 401 — обновляю access_token и повторяю запрос");
-            let fresh_token = auth.lock().await.refresh().await?;
-            return build(&self.client, &self.client_id, &fresh_token)
+            let (fresh_cid, fresh_token) = {
+                let mut a = auth.lock().await;
+                let cid = a.client_id().to_string();
+                let tok = a.refresh().await?;
+                (cid, tok)
+            };
+            return build(&self.client, &fresh_cid, &fresh_token)
                 .send()
                 .await
                 .map_err(|e| format!("Ошибка сети Twitch API (retry): {e}"));

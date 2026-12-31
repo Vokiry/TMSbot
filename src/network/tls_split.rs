@@ -6,11 +6,12 @@
 //! Only processes explicitly pointed at this loopback SOCKS5 address (our own `yt-dlp`, `mpv`,
 //! and diagnostic probe) pass through it; games, OBS, and Twitch stay completely untouched.
 
-use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, Semaphore};
 use tracing::{debug, info, warn};
 
 const SOCKS5_VERSION: u8 = 0x05;
@@ -19,8 +20,44 @@ const CMD_CONNECT: u8 = 0x01;
 const ATYP_IPV4: u8 = 0x01;
 const ATYP_DOMAIN: u8 = 0x03;
 const ATYP_IPV6: u8 = 0x04;
+const MAX_CONCURRENT_CONNS: usize = 64;
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Running instance of the local Userspace TLS-Split SOCKS5 proxy.
+fn is_allowed_target_port(port: u16) -> bool {
+    port == 80 || port == 443
+}
+
+fn is_public_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let oct = v4.octets();
+            let is_cgnat = oct[0] == 100 && (64..=127).contains(&oct[1]);
+            !v4.is_loopback()
+                && !v4.is_private()
+                && !v4.is_link_local()
+                && !v4.is_unspecified()
+                && !v4.is_multicast()
+                && !v4.is_broadcast()
+                && !v4.is_documentation()
+                && !is_cgnat
+        }
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_public_ip(IpAddr::V4(v4));
+            }
+            let seg0 = v6.segments()[0];
+            let is_unique_local = (seg0 & 0xfe00) == 0xfc00;
+            let is_link_local = (seg0 & 0xffc0) == 0xfe80;
+            !v6.is_loopback()
+                && !v6.is_unspecified()
+                && !v6.is_multicast()
+                && !is_unique_local
+                && !is_link_local
+        }
+    }
+}
+
+/// Running instance of the local Userspace TLS-Split SOCKS5 / HTTP CONNECT proxy.
 pub struct TlsSplitProxy {
     addr: SocketAddr,
     stop_tx: Option<oneshot::Sender<()>>,
@@ -28,10 +65,25 @@ pub struct TlsSplitProxy {
 
 impl TlsSplitProxy {
     /// Start the proxy on `127.0.0.1:port` (pass `0` for an OS-assigned free port).
+    /// Restricts outbound connections to public IPs on ports 80/443.
     pub async fn start(port: u16, force_ipv4: bool) -> std::io::Result<Self> {
+        Self::start_inner(port, force_ipv4, false).await
+    }
+
+    #[cfg(test)]
+    async fn start_for_tests(port: u16, force_ipv4: bool) -> std::io::Result<Self> {
+        Self::start_inner(port, force_ipv4, true).await
+    }
+
+    async fn start_inner(
+        port: u16,
+        force_ipv4: bool,
+        allow_local_targets: bool,
+    ) -> std::io::Result<Self> {
         let listener = TcpListener::bind(("127.0.0.1", port)).await?;
         let addr = listener.local_addr()?;
         let (stop_tx, mut stop_rx) = oneshot::channel();
+        let conn_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_CONNS));
 
         info!("Userspace TLS-Split SOCKS5 прокси запущен на socks5h://{addr}");
 
@@ -45,8 +97,13 @@ impl TlsSplitProxy {
                     accepted = listener.accept() => {
                         match accepted {
                             Ok((stream, peer)) => {
+                                let Ok(permit) = Arc::clone(&conn_sem).try_acquire_owned() else {
+                                    debug!("TLS-Split connection limit reached; dropping {peer}");
+                                    continue;
+                                };
                                 tokio::spawn(async move {
-                                    if let Err(err) = handle_client(stream, force_ipv4).await {
+                                    let _permit = permit;
+                                    if let Err(err) = handle_client(stream, force_ipv4, allow_local_targets).await {
                                         debug!("TLS-Split SOCKS5 session ({peer}) ended: {err}");
                                     }
                                 });
@@ -96,129 +153,26 @@ impl Drop for TlsSplitProxy {
     }
 }
 
-async fn handle_client(mut client: TcpStream, force_ipv4: bool) -> std::io::Result<()> {
+async fn handle_client(
+    mut client: TcpStream,
+    force_ipv4: bool,
+    allow_local_targets: bool,
+) -> std::io::Result<()> {
     let _ = client.set_nodelay(true);
 
-    // Peek/read first byte to auto-detect SOCKS5 (0x05) vs HTTP CONNECT ('C')
-    let mut first_byte = [0u8; 1];
-    client.read_exact(&mut first_byte).await?;
-
-    let mut upstream = if first_byte[0] == SOCKS5_VERSION {
-        // 1. SOCKS5 Greeting: [VER(already read), NMETHODS, METHODS...]
-        let mut nmethods_buf = [0u8; 1];
-        client.read_exact(&mut nmethods_buf).await?;
-        let mut methods = vec![0u8; nmethods_buf[0] as usize];
-        client.read_exact(&mut methods).await?;
-
-        if !methods.contains(&AUTH_NONE) {
-            client.write_all(&[SOCKS5_VERSION, 0xFF]).await?;
+    let mut upstream = match tokio::time::timeout(
+        HANDSHAKE_TIMEOUT,
+        negotiate_upstream(&mut client, force_ipv4, allow_local_targets),
+    )
+    .await
+    {
+        Ok(res) => res?,
+        Err(_) => {
             return Err(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                "no acceptable SOCKS5 auth method",
+                std::io::ErrorKind::TimedOut,
+                "proxy handshake timeout",
             ));
         }
-        client.write_all(&[SOCKS5_VERSION, AUTH_NONE]).await?;
-
-        // 2. SOCKS5 Request: [VER, CMD, RSV, ATYP, DST.ADDR, DST.PORT]
-        let mut req = [0u8; 4];
-        client.read_exact(&mut req).await?;
-        if req[0] != SOCKS5_VERSION || req[1] != CMD_CONNECT {
-            send_socks_reply(&mut client, 0x07).await?;
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::Unsupported,
-                "only SOCKS5 CONNECT is supported",
-            ));
-        }
-
-        let target = match req[3] {
-            ATYP_IPV4 => {
-                let mut octets = [0u8; 4];
-                client.read_exact(&mut octets).await?;
-                let port = read_port(&mut client).await?;
-                TargetAddr::Ip(SocketAddr::from((Ipv4Addr::from(octets), port)))
-            }
-            ATYP_DOMAIN => {
-                let mut len_buf = [0u8; 1];
-                client.read_exact(&mut len_buf).await?;
-                let mut domain_buf = vec![0u8; len_buf[0] as usize];
-                client.read_exact(&mut domain_buf).await?;
-                let domain = String::from_utf8(domain_buf).map_err(|_| {
-                    std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid domain UTF-8")
-                })?;
-                let port = read_port(&mut client).await?;
-                TargetAddr::Domain(domain, port)
-            }
-            ATYP_IPV6 => {
-                let mut octets = [0u8; 16];
-                client.read_exact(&mut octets).await?;
-                let port = read_port(&mut client).await?;
-                TargetAddr::Ip(SocketAddr::from((Ipv6Addr::from(octets), port)))
-            }
-            _ => {
-                send_socks_reply(&mut client, 0x08).await?;
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    "unsupported ATYP",
-                ));
-            }
-        };
-
-        let upstream = match connect_upstream(&target, force_ipv4).await {
-            Ok(stream) => stream,
-            Err(err) => {
-                let _ = send_socks_reply(&mut client, 0x05).await;
-                return Err(err);
-            }
-        };
-        send_socks_reply(&mut client, 0x00).await?;
-        upstream
-    } else if first_byte[0] == b'C' {
-        // HTTP CONNECT proxy tunnel: "CONNECT host:port HTTP/1.1\r\n...\r\n\r\n"
-        let mut req_buf = vec![b'C'];
-        let mut byte = [0u8; 1];
-        while req_buf.len() < 8192 {
-            client.read_exact(&mut byte).await?;
-            req_buf.push(byte[0]);
-            if req_buf.ends_with(b"\r\n\r\n") {
-                break;
-            }
-        }
-        let req_str = std::str::from_utf8(&req_buf).map_err(|_| {
-            std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid HTTP CONNECT UTF-8")
-        })?;
-        let first_line = req_str.lines().next().unwrap_or("");
-        let mut parts = first_line.split_whitespace();
-        let method = parts.next().unwrap_or("");
-        let authority = parts.next().unwrap_or("");
-        if method != "CONNECT" || authority.is_empty() {
-            let _ = client
-                .write_all(b"HTTP/1.1 405 Method Not Allowed\r\n\r\n")
-                .await;
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::Unsupported,
-                "only HTTP CONNECT is supported",
-            ));
-        }
-
-        let target = parse_connect_authority(authority)?;
-        let upstream = match connect_upstream(&target, force_ipv4).await {
-            Ok(stream) => stream,
-            Err(err) => {
-                let _ = client
-                    .write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n")
-                    .await;
-                return Err(err);
-            }
-        };
-        client
-            .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
-            .await?;
-        upstream
-    } else {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "unsupported proxy protocol",
-        ));
     };
 
     let _ = upstream.set_nodelay(true);
@@ -257,6 +211,151 @@ enum TargetAddr {
     Domain(String, u16),
 }
 
+async fn negotiate_upstream(
+    client: &mut TcpStream,
+    force_ipv4: bool,
+    allow_local_targets: bool,
+) -> std::io::Result<TcpStream> {
+    let mut first_byte = [0u8; 1];
+    client.read_exact(&mut first_byte).await?;
+
+    if first_byte[0] == SOCKS5_VERSION {
+        // 1. SOCKS5 Greeting: [VER(already read), NMETHODS, METHODS...]
+        let mut nmethods_buf = [0u8; 1];
+        client.read_exact(&mut nmethods_buf).await?;
+        let mut methods = vec![0u8; nmethods_buf[0] as usize];
+        client.read_exact(&mut methods).await?;
+
+        if !methods.contains(&AUTH_NONE) {
+            client.write_all(&[SOCKS5_VERSION, 0xFF]).await?;
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "no acceptable SOCKS5 auth method",
+            ));
+        }
+        client.write_all(&[SOCKS5_VERSION, AUTH_NONE]).await?;
+
+        // 2. SOCKS5 Request: [VER, CMD, RSV, ATYP, DST.ADDR, DST.PORT]
+        let mut req = [0u8; 4];
+        client.read_exact(&mut req).await?;
+        if req[0] != SOCKS5_VERSION || req[1] != CMD_CONNECT {
+            send_socks_reply(client, 0x07).await?;
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "only SOCKS5 CONNECT is supported",
+            ));
+        }
+
+        let target = match req[3] {
+            ATYP_IPV4 => {
+                let mut octets = [0u8; 4];
+                client.read_exact(&mut octets).await?;
+                let port = read_port(client).await?;
+                TargetAddr::Ip(SocketAddr::from((Ipv4Addr::from(octets), port)))
+            }
+            ATYP_DOMAIN => {
+                let mut len_buf = [0u8; 1];
+                client.read_exact(&mut len_buf).await?;
+                let mut domain_buf = vec![0u8; len_buf[0] as usize];
+                client.read_exact(&mut domain_buf).await?;
+                let domain = String::from_utf8(domain_buf).map_err(|_| {
+                    std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid domain UTF-8")
+                })?;
+                let port = read_port(client).await?;
+                TargetAddr::Domain(domain, port)
+            }
+            ATYP_IPV6 => {
+                let mut octets = [0u8; 16];
+                client.read_exact(&mut octets).await?;
+                let port = read_port(client).await?;
+                TargetAddr::Ip(SocketAddr::from((Ipv6Addr::from(octets), port)))
+            }
+            _ => {
+                send_socks_reply(client, 0x08).await?;
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "unsupported ATYP",
+                ));
+            }
+        };
+
+        let upstream = match connect_upstream(&target, force_ipv4, allow_local_targets).await {
+            Ok(stream) => stream,
+            Err(err) => {
+                let code = if err.kind() == std::io::ErrorKind::PermissionDenied {
+                    0x02
+                } else {
+                    0x05
+                };
+                let _ = send_socks_reply(client, code).await;
+                return Err(err);
+            }
+        };
+        send_socks_reply(client, 0x00).await?;
+        Ok(upstream)
+    } else if first_byte[0] == b'C' {
+        // HTTP CONNECT proxy tunnel: "CONNECT host:port HTTP/1.1\r\n...\r\n\r\n"
+        let mut req_buf = vec![b'C'];
+        let mut byte = [0u8; 1];
+        while req_buf.len() < 8192 {
+            client.read_exact(&mut byte).await?;
+            req_buf.push(byte[0]);
+            if req_buf.ends_with(b"\r\n\r\n") {
+                break;
+            }
+        }
+        if !req_buf.ends_with(b"\r\n\r\n") {
+            let _ = client
+                .write_all(b"HTTP/1.1 431 Request Header Fields Too Large\r\n\r\n")
+                .await;
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "HTTP CONNECT headers too large",
+            ));
+        }
+
+        let req_str = std::str::from_utf8(&req_buf).map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid HTTP CONNECT UTF-8")
+        })?;
+        let first_line = req_str.lines().next().unwrap_or("");
+        let mut parts = first_line.split_whitespace();
+        let method = parts.next().unwrap_or("");
+        let authority = parts.next().unwrap_or("");
+        if method != "CONNECT" || authority.is_empty() {
+            let _ = client
+                .write_all(b"HTTP/1.1 405 Method Not Allowed\r\n\r\n")
+                .await;
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "only HTTP CONNECT is supported",
+            ));
+        }
+
+        let target = parse_connect_authority(authority)?;
+        let upstream = match connect_upstream(&target, force_ipv4, allow_local_targets).await {
+            Ok(stream) => stream,
+            Err(err) => {
+                let status_line = if err.kind() == std::io::ErrorKind::PermissionDenied {
+                    b"HTTP/1.1 403 Forbidden\r\n\r\n".as_slice()
+                } else {
+                    b"HTTP/1.1 502 Bad Gateway\r\n\r\n".as_slice()
+                };
+                let _ = client.write_all(status_line).await;
+                return Err(err);
+            }
+        };
+        client
+            .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+            .await?;
+        Ok(upstream)
+    } else {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "unsupported proxy protocol",
+        ))
+    }
+}
+
 fn parse_connect_authority(authority: &str) -> std::io::Result<TargetAddr> {
     if let Ok(addr) = authority.parse::<SocketAddr>() {
         return Ok(TargetAddr::Ip(addr));
@@ -275,15 +374,33 @@ fn parse_connect_authority(authority: &str) -> std::io::Result<TargetAddr> {
     }
 }
 
-async fn connect_upstream(target: &TargetAddr, force_ipv4: bool) -> std::io::Result<TcpStream> {
+async fn connect_upstream(
+    target: &TargetAddr,
+    force_ipv4: bool,
+    allow_local_targets: bool,
+) -> std::io::Result<TcpStream> {
     let connect_timeout = Duration::from_secs(6);
     match target {
         TargetAddr::Ip(addr) => {
+            if !allow_local_targets
+                && (!is_allowed_target_port(addr.port()) || !is_public_ip(addr.ip()))
+            {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "target IP or port blocked by proxy policy",
+                ));
+            }
             tokio::time::timeout(connect_timeout, TcpStream::connect(*addr))
                 .await
                 .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "connect timeout"))?
         }
         TargetAddr::Domain(host, port) => {
+            if !allow_local_targets && !is_allowed_target_port(*port) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "target port blocked by proxy policy",
+                ));
+            }
             let addrs: Vec<SocketAddr> =
                 tokio::net::lookup_host((host.as_str(), *port)).await?.collect();
             let ordered: Vec<SocketAddr> = if force_ipv4 {
@@ -298,8 +415,23 @@ async fn connect_upstream(target: &TargetAddr, force_ipv4: bool) -> std::io::Res
                 addrs
             };
 
+            let filtered: Vec<SocketAddr> = if allow_local_targets {
+                ordered
+            } else {
+                ordered
+                    .into_iter()
+                    .filter(|a| is_public_ip(a.ip()))
+                    .collect()
+            };
+            if filtered.is_empty() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "no allowed public target addresses",
+                ));
+            }
+
             let mut last_err = None;
-            for addr in ordered {
+            for addr in filtered {
                 match tokio::time::timeout(connect_timeout, TcpStream::connect(addr)).await {
                     Ok(Ok(stream)) => return Ok(stream),
                     Ok(Err(e)) => last_err = Some(e),
@@ -495,8 +627,8 @@ mod tests {
             received
         });
 
-        // 2. Start our Userspace TLS-Split SOCKS5 proxy on an ephemeral port
-        let proxy = TlsSplitProxy::start(0, true).await.unwrap();
+        // 2. Start our Userspace TLS-Split SOCKS5 proxy on an ephemeral port (local test target allowed)
+        let proxy = TlsSplitProxy::start_for_tests(0, true).await.unwrap();
 
         // 3. Connect client via SOCKS5 to upstream_addr
         let mut client = TcpStream::connect(proxy.addr()).await.unwrap();
@@ -543,7 +675,7 @@ mod tests {
             received
         });
 
-        let proxy = TlsSplitProxy::start(0, true).await.unwrap();
+        let proxy = TlsSplitProxy::start_for_tests(0, true).await.unwrap();
         assert!(proxy.http_proxy_url().starts_with("http://127.0.0.1:"));
 
         let mut client = TcpStream::connect(proxy.addr()).await.unwrap();
@@ -568,6 +700,38 @@ mod tests {
 
         let received = server_task.await.unwrap();
         assert_eq!(received, hello);
+        proxy.stop();
+    }
+
+    #[tokio::test]
+    async fn production_proxy_blocks_loopback_private_and_non_web_ports() {
+        let proxy = TlsSplitProxy::start(0, true).await.unwrap();
+
+        for target in ["127.0.0.1:4455", "192.168.1.1:443", "example.com:22"] {
+            let mut client = TcpStream::connect(proxy.addr()).await.unwrap();
+            let req = format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n");
+            client.write_all(req.as_bytes()).await.unwrap();
+            let mut resp = Vec::new();
+            let mut b = [0u8; 1];
+            while !resp.ends_with(b"\r\n\r\n") && resp.len() < 512 {
+                if client.read_exact(&mut b).await.is_err() {
+                    break;
+                }
+                resp.push(b[0]);
+            }
+            let text = std::str::from_utf8(&resp).unwrap_or("");
+            assert!(
+                text.starts_with("HTTP/1.1 403"),
+                "expected 403 for {target}, got: {text:?}"
+            );
+        }
+
+        assert!(is_public_ip("142.250.74.110".parse().unwrap()));
+        assert!(!is_public_ip("127.0.0.1".parse().unwrap()));
+        assert!(!is_public_ip("100.64.0.1".parse().unwrap()));
+        assert!(!is_public_ip("192.168.0.10".parse().unwrap()));
+        assert!(!is_public_ip("fc00::1".parse().unwrap()));
+        assert!(!is_public_ip("::1".parse().unwrap()));
         proxy.stop();
     }
 }

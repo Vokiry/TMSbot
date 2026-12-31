@@ -89,6 +89,8 @@ struct RequestContext {
 pub async fn run_twitch_bot(
     config: AppConfig,
     config_dir: PathBuf,
+    auth: Arc<tokio::sync::Mutex<TwitchAuth>>,
+    api: Arc<TwitchApi>,
     media: Arc<tokio::sync::Mutex<MediaController>>,
     overlay_state: Arc<Mutex<LiveSnapshot>>,
     clip_hub: Arc<Mutex<ClipHub>>,
@@ -99,16 +101,13 @@ pub async fn run_twitch_bot(
     let _ = ui_tx.send(BotUiUpdate::Running(true));
     let _ = ui_tx.send(BotUiUpdate::Status("Проверка авторизации Twitch и движка...".into()));
 
-    // 1. Validate Twitch auth
-    let token_path = config_dir.join("tokens.json");
-    let auth = Arc::new(tokio::sync::Mutex::new(TwitchAuth::new(
-        config.twitch.client_id.clone(),
-        config.twitch.client_secret.clone(),
-        token_path,
-    )));
-
+    // 1. Validate Twitch auth on the single shared TwitchAuth instance
     let (broadcaster_id, broadcaster_login) = {
         let mut a = auth.lock().await;
+        a.set_client_credentials(
+            config.twitch.client_id.clone(),
+            config.twitch.client_secret.clone(),
+        );
         if let Err(err) = a
             .validate_session(config.twitch.enable_channel_points)
             .await
@@ -194,8 +193,6 @@ pub async fn run_twitch_bot(
             }
         }
     };
-
-    let api = Arc::new(TwitchApi::new(config.twitch.client_id.clone()));
 
     // 4. Smart dual Channel Points rewards lifecycle:
     //    - Reward #1: audio-only (`mpv`)
@@ -310,12 +307,12 @@ pub async fn run_twitch_bot(
     let queue = Arc::new(Mutex::new(initial_queue));
 
     let wake_player = Arc::new(Notify::new());
-    let live_volume = Arc::new(AtomicU8::new(config.twitch.player_volume.clamp(10, 100)));
+    let live_volume = Arc::new(AtomicU8::new(config.twitch.player_volume.clamp(5, 100)));
     let clip_enabled = Arc::new(AtomicBool::new(config.twitch.clip_enabled));
     {
         let mut hub = clip_hub.lock().unwrap();
         hub.clip_enabled = config.twitch.clip_enabled;
-        hub.desired_volume = config.twitch.player_volume.clamp(10, 100);
+        hub.desired_volume = config.twitch.player_volume.clamp(5, 100);
     }
     let mpv_ctrl_slot: Arc<Mutex<Option<mpsc::UnboundedSender<MpvControl>>>> =
         Arc::new(Mutex::new(None));
@@ -666,7 +663,7 @@ pub async fn run_twitch_bot(
                         }
                     }
                     ControlCommand::SetVolume(vol) => {
-                        let clamped = vol.clamp(10, 100);
+                        let clamped = vol.clamp(5, 100);
                         live_volume.store(clamped, Ordering::Relaxed);
                         if let Some(ref tx) = *mpv_ctrl_slot.lock().unwrap() {
                             let _ = tx.send(MpvControl::SetVolume(clamped));
@@ -1000,7 +997,10 @@ pub async fn run_twitch_bot(
                         info!("Конфигурация бота обновлена без перезапуска");
                     }
                     ControlCommand::SetClipEnabled(enabled) => {
-                        clip_enabled.store(enabled, Ordering::Relaxed);
+                        let prev = clip_enabled.swap(enabled, Ordering::Relaxed);
+                        if prev == enabled {
+                            continue;
+                        }
                         {
                             let mut hub = clip_hub.lock().unwrap();
                             hub.clip_enabled = enabled;

@@ -165,6 +165,20 @@ impl TwitchAuth {
         (!s.is_empty()).then_some(s)
     }
 
+    pub fn client_id(&self) -> &str {
+        &self.client_id
+    }
+
+    /// Update configured Twitch client credentials in-place without replacing the shared instance.
+    pub fn set_client_credentials(
+        &mut self,
+        client_id: impl Into<String>,
+        client_secret: impl Into<String>,
+    ) {
+        self.client_id = effective_client_id(&client_id.into());
+        self.client_secret = client_secret.into();
+    }
+
     pub fn stored(&self) -> Option<&StoredTokens> {
         self.tokens.as_ref()
     }
@@ -530,6 +544,37 @@ mod tests {
 
         let custom = TwitchAuth::new("custom_cid", "my_secret", path);
         assert_eq!(custom.confidential_secret(), Some("my_secret"));
+    }
+
+    #[test]
+    fn set_client_credentials_updates_client_id_and_matching_check() {
+        let dir = std::env::temp_dir().join(format!("tms_creds_test_{}", std::process::id()));
+        let path = dir.join("tokens.json");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let mut auth = TwitchAuth::new("", "", path);
+        auth.tokens = Some(StoredTokens {
+            client_id: DEFAULT_PUBLIC_CLIENT_ID.to_string(),
+            access_token: "acc".into(),
+            refresh_token: Some("ref".into()),
+            expires_at: 9_999_999_999,
+            user_id: "1".into(),
+            login: "tester".into(),
+            scopes: "channel:manage:redemptions".into(),
+        });
+        assert_eq!(auth.client_id(), DEFAULT_PUBLIC_CLIENT_ID);
+        assert!(auth.has_matching_client());
+
+        auth.set_client_credentials("custom_app_id", "secret");
+        assert_eq!(auth.client_id(), "custom_app_id");
+        assert!(!auth.has_matching_client());
+
+        auth.set_client_credentials("", "");
+        assert_eq!(auth.client_id(), DEFAULT_PUBLIC_CLIENT_ID);
+        assert!(auth.has_matching_client());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -11,6 +11,7 @@ use serde_json::{json, Value};
 use std::path::Path;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
@@ -77,6 +78,42 @@ fn next_ipc_endpoint() -> String {
             .to_string_lossy()
             .into_owned()
     }
+}
+
+struct IpcSocketGuard(String);
+
+impl Drop for IpcSocketGuard {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+}
+
+struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+fn validate_pipe_outcome(
+    mpv_ok: bool,
+    ytdlp_failed: bool,
+    bytes_piped: u64,
+) -> Result<(), &'static str> {
+    if !mpv_ok {
+        return Err("mpv завершился с ошибкой");
+    }
+    if bytes_piped == 0 {
+        return Err("поток от yt-dlp пуст (0 байт)");
+    }
+    if ytdlp_failed {
+        return Err("yt-dlp завершился с ошибкой до конца трека");
+    }
+    Ok(())
 }
 
 pub fn format_ipc_command(cmd: Value, request_id: u64) -> String {
@@ -173,6 +210,7 @@ async fn play_via_mpv_direct(
     let ipc_path = next_ipc_endpoint();
     #[cfg(unix)]
     let _ = std::fs::remove_file(&ipc_path);
+    let _sock_guard = IpcSocketGuard(ipc_path.clone());
 
     let mut ytdl_opts = Vec::new();
     if opts.force_ipv4 {
@@ -223,6 +261,7 @@ async fn play_via_mpv_direct(
         .env_remove("https_proxy")
         .env_remove("HTTP_PROXY")
         .env_remove("http_proxy")
+        .kill_on_drop(true)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
@@ -244,9 +283,9 @@ async fn play_via_mpv_direct(
     let ipc_path_task = ipc_path.clone();
     let progress_tx_clone = progress_tx.clone();
 
-    let ipc_task = tokio::spawn(async move {
+    let mut ipc_task_guard = AbortOnDrop(tokio::spawn(async move {
         run_ipc_loop(ipc_path_task, ipc_cmd_rx, progress_tx_clone, ipc_stop_rx).await;
-    });
+    }));
 
     let outcome = loop {
         tokio::select! {
@@ -291,9 +330,7 @@ async fn play_via_mpv_direct(
     };
 
     let _ = ipc_stop_tx.send(());
-    let _ = ipc_task.await;
-    #[cfg(unix)]
-    let _ = std::fs::remove_file(&ipc_path);
+    let _ = tokio::time::timeout(Duration::from_millis(500), &mut ipc_task_guard.0).await;
 
     outcome
 }
@@ -309,6 +346,7 @@ async fn play_via_ytdlp_pipe(
     let ipc_path = next_ipc_endpoint();
     #[cfg(unix)]
     let _ = std::fs::remove_file(&ipc_path);
+    let _sock_guard = IpcSocketGuard(ipc_path.clone());
 
     let path_env = prepend_bin_to_path(opts.bin_dir);
 
@@ -343,6 +381,7 @@ async fn play_via_ytdlp_pipe(
         .env_remove("https_proxy")
         .env_remove("HTTP_PROXY")
         .env_remove("http_proxy")
+        .kill_on_drop(true)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -365,6 +404,7 @@ async fn play_via_ytdlp_pipe(
             "-",
         ])
         .env("PATH", &path_env)
+        .kill_on_drop(true)
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
@@ -391,21 +431,25 @@ async fn play_via_ytdlp_pipe(
 
     let ytdlp_out = ytdlp.stdout.take();
     let mpv_in = mpv.stdin.take();
-    let pipe_task = tokio::spawn(async move {
+    let bytes_piped = Arc::new(AtomicU64::new(0));
+    let bytes_piped_task = Arc::clone(&bytes_piped);
+    let mut pipe_task = AbortOnDrop(tokio::spawn(async move {
         if let (Some(mut out), Some(mut inp)) = (ytdlp_out, mpv_in) {
-            let _ = tokio::io::copy(&mut out, &mut inp).await;
+            if let Ok(copied) = tokio::io::copy(&mut out, &mut inp).await {
+                bytes_piped_task.store(copied, Ordering::Relaxed);
+            }
             let _ = inp.shutdown().await;
         }
-    });
+    }));
 
     let (ipc_stop_tx, ipc_stop_rx) = tokio::sync::oneshot::channel::<()>();
     let (ipc_cmd_tx, ipc_cmd_rx) = mpsc::unbounded_channel::<MpvControl>();
     let ipc_path_task = ipc_path.clone();
     let progress_tx_clone = progress_tx.clone();
 
-    let ipc_task = tokio::spawn(async move {
+    let mut ipc_task_guard = AbortOnDrop(tokio::spawn(async move {
         run_ipc_loop(ipc_path_task, ipc_cmd_rx, progress_tx_clone, ipc_stop_rx).await;
-    });
+    }));
 
     let outcome = loop {
         tokio::select! {
@@ -425,31 +469,40 @@ async fn play_via_ytdlp_pipe(
                 }
             }
             status_res = mpv.wait() => {
-                let _ = ytdlp.kill().await;
-                let _ = ytdlp.wait().await;
+                // Check yt-dlp exit status BEFORE killing it so crashes/403s aren't masked as Finished.
+                let ytdlp_status = ytdlp.try_wait().ok().flatten();
+                if ytdlp_status.is_none() {
+                    let _ = ytdlp.kill().await;
+                    let _ = ytdlp.wait().await;
+                }
+                // Let pipe_task flush its copied byte count briefly before aborting on drop.
+                let _ = tokio::time::timeout(Duration::from_millis(300), &mut pipe_task.0).await;
+                let total_bytes = bytes_piped.load(Ordering::Relaxed);
+
                 match status_res {
-                    Ok(st) if st.success() => {
-                        info!("yt-dlp | mpv завершил трек: '{}'", opts.title);
-                        break Ok(PlayOutcome::Finished);
-                    }
                     Ok(st) => {
-                        let code = st.code().unwrap_or(-1);
-                        let mpv_err = match mpv_stderr_task {
-                            Some(t) => t.await.unwrap_or_default(),
-                            None => String::new(),
-                        };
-                        let ytdlp_err = match ytdlp_stderr_task {
-                            Some(t) => t.await.unwrap_or_default(),
-                            None => String::new(),
-                        };
-                        let detail = last_meaningful_line(&ytdlp_err)
-                            .or_else(|| last_meaningful_line(&mpv_err));
-                        if let Some(d) = detail {
-                            warn!("yt-dlp | mpv ошибка (код {code}) для '{}': {d}", opts.title);
-                            break Err(format!("Не удалось проиграть трек (mpv код {code}): {d}"));
+                        let ytdlp_failed = ytdlp_status.is_some_and(|ys| !ys.success());
+                        if let Err(reason) = validate_pipe_outcome(st.success(), ytdlp_failed, total_bytes) {
+                            let code = st.code().unwrap_or(-1);
+                            let mpv_err = match mpv_stderr_task {
+                                Some(t) => t.await.unwrap_or_default(),
+                                None => String::new(),
+                            };
+                            let ytdlp_err = match ytdlp_stderr_task {
+                                Some(t) => t.await.unwrap_or_default(),
+                                None => String::new(),
+                            };
+                            let detail = last_meaningful_line(&ytdlp_err)
+                                .or_else(|| last_meaningful_line(&mpv_err));
+                            if let Some(d) = detail {
+                                warn!("yt-dlp | mpv ошибка ({reason}, код {code}, {total_bytes} Б) для '{}': {d}", opts.title);
+                                break Err(format!("Не удалось проиграть трек ({reason}): {d}"));
+                            }
+                            warn!("yt-dlp | mpv ошибка ({reason}, код {code}, {total_bytes} Б) для '{}'", opts.title);
+                            break Err(format!("Не удалось проиграть трек ({reason})."));
                         }
-                        warn!("yt-dlp | mpv ошибка (код {code}) для '{}'", opts.title);
-                        break Err(format!("Не удалось проиграть трек (mpv код {code})."));
+                        info!("yt-dlp | mpv завершил трек: '{}' ({total_bytes} Б)", opts.title);
+                        break Ok(PlayOutcome::Finished);
                     }
                     Err(e) => break Err(format!("Ошибка ожидания mpv: {e}")),
                 }
@@ -457,11 +510,9 @@ async fn play_via_ytdlp_pipe(
         }
     };
 
-    pipe_task.abort();
+    pipe_task.0.abort();
     let _ = ipc_stop_tx.send(());
-    let _ = ipc_task.await;
-    #[cfg(unix)]
-    let _ = std::fs::remove_file(&ipc_path);
+    let _ = tokio::time::timeout(Duration::from_millis(500), &mut ipc_task_guard.0).await;
 
     outcome
 }
@@ -614,5 +665,13 @@ mod tests {
         assert_eq!(st.elapsed_seconds, 65);
         assert_eq!(st.duration_seconds, Some(210));
         assert!(st.paused);
+    }
+
+    #[test]
+    fn validates_pipe_outcome_against_empty_stream_and_ytdlp_failure() {
+        assert!(validate_pipe_outcome(true, false, 1024).is_ok());
+        assert!(validate_pipe_outcome(true, false, 0).is_err());
+        assert!(validate_pipe_outcome(true, true, 1024).is_err());
+        assert!(validate_pipe_outcome(false, false, 1024).is_err());
     }
 }

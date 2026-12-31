@@ -6,8 +6,9 @@
 //! - Self-hosted offline Cyrillic+Latin fonts (`/fonts/*`) in Studio Graphite design system
 
 use axum::body::Body;
-use axum::extract::{Path, Query, State};
-use axum::http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode};
+use axum::extract::{Path, Query, Request, State};
+use axum::http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
+use axum::middleware::{self, Next};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -17,6 +18,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, oneshot};
 use tracing::{debug, info, warn};
+use url::Url;
 
 pub const DEFAULT_HTTP_PORT: u16 = 17455;
 
@@ -265,6 +267,94 @@ struct ClipErrorBody {
     message: String,
 }
 
+pub fn html_escape(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn is_local_host_name(host: &str) -> bool {
+    let h = host.trim().to_ascii_lowercase();
+    matches!(h.as_str(), "localhost" | "127.0.0.1" | "[::1]" | "::1")
+}
+
+fn is_valid_local_host_header(raw_host: &str) -> bool {
+    let trimmed = raw_host.trim();
+    if trimmed.is_empty() || trimmed.contains('@') || trimmed.contains('/') || trimmed.contains('\\') {
+        return false;
+    }
+    Url::parse(&format!("http://{trimmed}"))
+        .ok()
+        .and_then(|u| u.host_str().map(is_local_host_name))
+        .unwrap_or(false)
+}
+
+async fn local_security_guard(req: Request, next: Next) -> Response {
+    let headers = req.headers();
+
+    // 1. Block DNS rebinding on ALL routes (GET and POST)
+    if let Some(host_val) = headers.get(header::HOST) {
+        let Ok(host_str) = host_val.to_str() else {
+            return StatusCode::FORBIDDEN.into_response();
+        };
+        if !is_valid_local_host_header(host_str) {
+            return StatusCode::FORBIDDEN.into_response();
+        }
+    }
+
+    // 2. Block cross-site CSRF on state-mutating endpoints
+    let method = req.method();
+    if matches!(
+        *method,
+        Method::POST | Method::PUT | Method::PATCH | Method::DELETE
+    ) {
+        if let Some(sfs) = headers.get("sec-fetch-site") {
+            let Ok(sfs_str) = sfs.to_str() else {
+                return StatusCode::FORBIDDEN.into_response();
+            };
+            let sfs_lower = sfs_str.trim().to_ascii_lowercase();
+            if sfs_lower != "same-origin" && sfs_lower != "none" {
+                return StatusCode::FORBIDDEN.into_response();
+            }
+        }
+
+        if let Some(origin) = headers.get(header::ORIGIN) {
+            let Ok(origin_str) = origin.to_str() else {
+                return StatusCode::FORBIDDEN.into_response();
+            };
+            let ok = Url::parse(origin_str.trim())
+                .ok()
+                .is_some_and(|u| {
+                    u.scheme() == "http" && u.host_str().is_some_and(is_local_host_name)
+                });
+            if !ok {
+                return StatusCode::FORBIDDEN.into_response();
+            }
+        } else if let Some(referer) = headers.get(header::REFERER) {
+            let Ok(referer_str) = referer.to_str() else {
+                return StatusCode::FORBIDDEN.into_response();
+            };
+            let ok = Url::parse(referer_str.trim())
+                .ok()
+                .is_some_and(|u| u.host_str().is_some_and(is_local_host_name));
+            if !ok {
+                return StatusCode::FORBIDDEN.into_response();
+            }
+        }
+    }
+
+    next.run(req).await
+}
+
 pub fn build_router(state: WebState) -> Router {
     Router::new()
         .route("/auth/callback", get(oauth_callback))
@@ -287,6 +377,7 @@ pub fn build_router(state: WebState) -> Router {
         .route("/api/clear", post(api_clear))
         .route("/api/remove/{idx}", post(api_remove))
         .route("/api/add", post(api_add))
+        .layer(middleware::from_fn(local_security_guard))
         .with_state(state)
 }
 
@@ -361,6 +452,10 @@ async fn oauth_callback(State(st): State<WebState>, Query(q): Query<OAuthQuery>)
         )
     };
 
+    let status_label_esc = html_escape(status_label);
+    let title_esc = html_escape(title);
+    let desc_esc = html_escape(desc);
+
     Html(format!(
         r#"<!doctype html>
 <html lang="ru">
@@ -380,9 +475,9 @@ async fn oauth_callback(State(st): State<WebState>, Query(q): Query<OAuthQuery>)
 </head>
 <body>
   <main class="card">
-    <div class="status"><span class="dot" aria-hidden="true"></span>{status_label}</div>
-    <h1>{title}</h1>
-    <p>{desc}</p>
+    <div class="status"><span class="dot" aria-hidden="true"></span>{status_label_esc}</div>
+    <h1>{title_esc}</h1>
+    <p>{desc_esc}</p>
   </main>
 </body>
 </html>"#
@@ -881,7 +976,10 @@ function fmtDur(sec) {
   const m = Math.floor(sec / 60), s = Math.floor(sec % 60);
   return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
 }
+let dockBusy = false;
 async function refresh() {
+  if (dockBusy) return;
+  dockBusy = true;
   try {
     const s = await (await fetch('/api/state')).json();
 
@@ -952,6 +1050,7 @@ async function refresh() {
         }).join('')
       : '<li class="queue-empty">Очередь пуста</li>';
   } catch (e) {}
+  finally { dockBusy = false; }
 }
 refresh();
 setInterval(refresh, 1000);
@@ -1064,7 +1163,10 @@ function fmtDur(sec) {
   const m = Math.floor(sec / 60), s = Math.floor(sec % 60);
   return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
 }
+let overlayBusy = false;
 async function refresh() {
+  if (overlayBusy) return;
+  overlayBusy = true;
   try {
     const s = await (await fetch('/api/state')).json();
     const card = document.getElementById('card');
@@ -1108,6 +1210,7 @@ async function refresh() {
       card.classList.remove('show');
     }
   } catch (e) {}
+  finally { overlayBusy = false; }
 }
 refresh();
 setInterval(refresh, 1000);
@@ -1198,7 +1301,10 @@ video.addEventListener('timeupdate', () => {
   });
 });
 
+let clipPollBusy = false;
 async function poll() {
+  if (clipPollBusy) return;
+  clipPollBusy = true;
   try {
     const s = await (await fetch('/api/clip/state', { cache: 'no-store' })).json();
     if (!s.clip_enabled || !s.active_seq) {
@@ -1236,6 +1342,7 @@ async function poll() {
       video.play().catch(() => {});
     }
   } catch (e) {}
+  finally { clipPollBusy = false; }
 }
 
 poll();
@@ -1287,6 +1394,104 @@ mod tests {
         assert!(FONTS_CSS.contains("'Geologica'"));
         assert!(FONTS_CSS.contains("'JetBrains Mono'"));
         assert!(!FONTS_CSS.contains("Unbounded"));
+    }
+
+    #[test]
+    fn html_escape_neutralizes_xss_chars() {
+        assert_eq!(
+            html_escape(r#"<script>alert("x" & 'y')</script>"#),
+            "&lt;script&gt;alert(&quot;x&quot; &amp; &#39;y&#39;)&lt;/script&gt;"
+        );
+    }
+
+    #[tokio::test]
+    async fn local_http_security_blocks_xss_csrf_and_dns_rebinding() {
+        let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
+        let (focus_tx, _focus_rx) = mpsc::unbounded_channel();
+        let state = WebState {
+            snapshot: Arc::new(Mutex::new(LiveSnapshot::default())),
+            clip_hub: Arc::new(Mutex::new(ClipHub::new(false, 80))),
+            cmd_tx,
+            focus_tx,
+            oauth_slot: Arc::new(Mutex::new(None)),
+            direct_http: WebState::build_direct_http(),
+            proxy_http_cache: Arc::new(Mutex::new(HashMap::new())),
+        };
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, build_router(state)).await;
+        });
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let base = format!("http://{addr}");
+
+        // 1. Reflected XSS escaped in /auth/callback
+        let xss_body = client
+            .get(format!(
+                "{base}/auth/callback?error_description=%3Cscript%3Ealert(1)%3C/script%3E"
+            ))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(!xss_body.contains("<script>"));
+        assert!(xss_body.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
+
+        // 2. Cross-site Origin rejected with 403
+        let st_origin = client
+            .post(format!("{base}/api/clear"))
+            .header(header::ORIGIN, "https://evil.example")
+            .send()
+            .await
+            .unwrap()
+            .status();
+        assert_eq!(st_origin, StatusCode::FORBIDDEN);
+
+        // 3. Sec-Fetch-Site: cross-site rejected with 403
+        let st_sfs = client
+            .post(format!("{base}/api/clear"))
+            .header("Sec-Fetch-Site", "cross-site")
+            .send()
+            .await
+            .unwrap()
+            .status();
+        assert_eq!(st_sfs, StatusCode::FORBIDDEN);
+
+        // 4. DNS rebinding Host rejected with 403
+        let st_host = client
+            .get(format!("{base}/api/state"))
+            .header(header::HOST, "evil.example")
+            .send()
+            .await
+            .unwrap()
+            .status();
+        assert_eq!(st_host, StatusCode::FORBIDDEN);
+
+        // 5. Same-origin localhost POST succeeds
+        let st_ok = client
+            .post(format!("{base}/api/clear"))
+            .header(header::ORIGIN, format!("http://localhost:{}", addr.port()))
+            .header("Sec-Fetch-Site", "same-origin")
+            .send()
+            .await
+            .unwrap()
+            .status();
+        assert_eq!(st_ok, StatusCode::OK);
+
+        // 6. Native client POST /api/focus without Origin/Sec-Fetch-Site succeeds
+        let st_focus = client
+            .post(format!("{base}/api/focus"))
+            .send()
+            .await
+            .unwrap()
+            .status();
+        assert_eq!(st_focus, StatusCode::OK);
+
+        server.abort();
     }
 
     #[test]

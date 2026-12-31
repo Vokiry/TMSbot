@@ -69,6 +69,9 @@ pub async fn play(target_id: &str) -> bool {
 }
 
 fn control_session_blocking(target_id: &str, do_pause: bool) -> bool {
+    if target_id.trim().is_empty() {
+        return false;
+    }
     let Ok(op) = GlobalSystemMediaTransportControlsSessionManager::RequestAsync() else {
         return false;
     };
@@ -81,6 +84,8 @@ fn control_session_blocking(target_id: &str, do_pause: bool) -> bool {
 
     let target_lower = target_id.to_ascii_lowercase();
     let count = sessions.Size().unwrap_or(0);
+    let mut partial_match = None;
+
     for idx in 0..count {
         let Ok(session) = sessions.GetAt(idx) else {
             continue;
@@ -92,7 +97,7 @@ fn control_session_blocking(target_id: &str, do_pause: bool) -> bool {
         if is_blacklisted_app(&id) {
             continue;
         }
-        if id == target_id || id.to_ascii_lowercase().contains(&target_lower) {
+        if id == target_id {
             let res = if do_pause {
                 session.TryPauseAsync().and_then(|a| a.join())
             } else {
@@ -100,6 +105,19 @@ fn control_session_blocking(target_id: &str, do_pause: bool) -> bool {
             };
             return res.unwrap_or(false);
         }
+        if partial_match.is_none() && id.to_ascii_lowercase().contains(&target_lower) {
+            partial_match = Some(session);
+        }
     }
+
+    if let Some(session) = partial_match {
+        let res = if do_pause {
+            session.TryPauseAsync().and_then(|a| a.join())
+        } else {
+            session.TryPlayAsync().and_then(|a| a.join())
+        };
+        return res.unwrap_or(false);
+    }
+
     false
 }

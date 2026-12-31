@@ -3,8 +3,8 @@
 use std::time::Duration;
 use windows::core::Interface;
 use windows::Win32::Media::Audio::{
-    eMultimedia, eRender, IAudioSessionControl2, IAudioSessionManager2, IMMDeviceEnumerator,
-    ISimpleAudioVolume, MMDeviceEnumerator,
+    eMultimedia, eRender, AudioSessionStateActive, IAudioSessionControl2, IAudioSessionManager2,
+    IMMDeviceEnumerator, ISimpleAudioVolume, MMDeviceEnumerator,
 };
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_ALL, COINIT_MULTITHREADED,
@@ -124,6 +124,8 @@ where
         let session_enum = manager.GetSessionEnumerator().ok()?;
         let count = session_enum.GetCount().ok()?;
 
+        let mut fallback_vol: Option<ISimpleAudioVolume> = None;
+
         for i in 0..count {
             let Ok(ctrl) = session_enum.GetSession(i) else {
                 continue;
@@ -141,10 +143,16 @@ where
                 && proc_name.to_ascii_lowercase().contains(needle)
                 && let Ok(simple_vol) = ctrl.cast::<ISimpleAudioVolume>()
             {
-                return f(&simple_vol);
+                // Prefer the actively rendering session (avoids muted helper processes in Chromium/Electron).
+                if ctrl.GetState().ok() == Some(AudioSessionStateActive) {
+                    return f(&simple_vol);
+                }
+                if fallback_vol.is_none() {
+                    fallback_vol = Some(simple_vol);
+                }
             }
         }
-        None
+        fallback_vol.as_ref().and_then(f)
     }
 }
 
@@ -199,6 +207,9 @@ fn extract_exe_stem(app_hint: &str) -> String {
         return "vlc".into();
     }
     lower
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or(&lower)
         .split('!')
         .next_back()
         .unwrap_or(&lower)

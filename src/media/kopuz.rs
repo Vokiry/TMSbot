@@ -2,14 +2,17 @@
 
 use serde_json::Value;
 use std::process::Stdio;
+use std::time::Duration;
 use tokio::process::Command;
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const KOPUZ_TIMEOUT: Duration = Duration::from_secs(3);
 
 fn build_cmd(kopuzctl_path: &str, args: &[&str]) -> Command {
     let mut cmd = Command::new(kopuzctl_path);
     cmd.args(args)
+        .kill_on_drop(true)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -25,10 +28,13 @@ pub async fn probe_status(kopuzctl_path: &str) -> Option<bool> {
     if kopuzctl_path.trim().is_empty() {
         return None;
     }
-    let output = build_cmd(kopuzctl_path, &["status", "--json"])
-        .output()
-        .await
-        .ok()?;
+    let output = tokio::time::timeout(
+        KOPUZ_TIMEOUT,
+        build_cmd(kopuzctl_path, &["status", "--json"]).output(),
+    )
+    .await
+    .ok()?
+    .ok()?;
     if !output.status.success() {
         return None;
     }
@@ -38,15 +44,13 @@ pub async fn probe_status(kopuzctl_path: &str) -> Option<bool> {
 }
 
 pub async fn pause(kopuzctl_path: &str) -> bool {
-    build_cmd(kopuzctl_path, &["pause"])
-        .output()
+    tokio::time::timeout(KOPUZ_TIMEOUT, build_cmd(kopuzctl_path, &["pause"]).output())
         .await
-        .is_ok_and(|o| o.status.success())
+        .is_ok_and(|r| r.is_ok_and(|o| o.status.success()))
 }
 
 pub async fn play(kopuzctl_path: &str) -> bool {
-    build_cmd(kopuzctl_path, &["play"])
-        .output()
+    tokio::time::timeout(KOPUZ_TIMEOUT, build_cmd(kopuzctl_path, &["play"]).output())
         .await
-        .is_ok_and(|o| o.status.success())
+        .is_ok_and(|r| r.is_ok_and(|o| o.status.success()))
 }
