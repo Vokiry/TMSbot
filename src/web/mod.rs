@@ -3,7 +3,7 @@
 //! - OBS Custom Dock (`/dock`) with live progress, pause/skip/ban, manual add, and per-track remove
 //! - Transparent Broadcast Now Playing Overlay (`/overlay`) with live progress bar
 //! - Optional OBS Browser Source Video Clip Player (`/clip` + `/api/clip/stream`)
-//! - Self-hosted offline Cyrillic+Latin fonts (`/fonts/*`) in Studio Graphite design system
+//! - Self-hosted offline Cyrillic+Latin fonts (`/fonts/*`) in Swiss Obsidian × Glacial Harmony design system
 
 mod pages;
 
@@ -519,21 +519,21 @@ async fn oauth_callback(State(st): State<WebState>, Query(q): Query<OAuthQuery>)
     let (status_label, dot_color, title, desc) = if ok && delivered {
         (
             "Вход выполнен",
-            "#4cc38a",
+            "#a6e3a1",
             "Авторизация Twitch завершена",
             "Токен получен и сохранён. Эту вкладку можно закрыть и вернуться в TMSbot.",
         )
     } else if ok {
         (
             "Требуется внимание",
-            "#e5b567",
+            "#f9e2af",
             "Ответ не доставлен в активное окно",
             "Окно входа TMSbot не ожидало этот ответ (возможно, была открыта копия в трее или сессия устарела). Закройте лишние копии и нажмите «Войти через Twitch» ещё раз.",
         )
     } else {
         (
             "Ошибка входа",
-            "#e5484d",
+            "#f38ba8",
             "Авторизация отклонена",
             err_msg.as_deref().unwrap_or("Код авторизации не получен."),
         )
@@ -548,21 +548,27 @@ async fn oauth_callback(State(st): State<WebState>, Query(q): Query<OAuthQuery>)
 <html lang="ru">
 <head>
 <meta charset="utf-8">
-<title>TMSbot — Авторизация Twitch</title>
+<title>TMSbot · Авторизация Twitch</title>
 <link rel="stylesheet" href="/fonts/fonts.css">
 <style>
   *, *::before, *::after {{ box-sizing:border-box; margin:0; padding:0; }}
-  body {{ background:#141415; color:#ededed; font-family:'Geologica',-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif; min-height:100vh; display:grid; place-items:center; padding:24px; -webkit-font-smoothing:antialiased; }}
-  .card {{ max-width:440px; width:100%; background:#19191b; border:1px solid rgba(237,237,237,0.08); border-radius:12px; padding:24px; }}
-  .status {{ display:inline-flex; align-items:center; gap:8px; font-size:12px; font-weight:500; color:{dot_color}; margin-bottom:16px; }}
-  .dot {{ width:6px; height:6px; border-radius:50%; background:{dot_color}; flex-shrink:0; }}
-  h1 {{ font-size:18px; font-weight:500; line-height:1.3; margin-bottom:8px; color:#ededed; }}
-  p {{ color:#a1a1a6; font-size:14px; line-height:1.5; }}
+  body {{ background:#11111b; color:#cdd6f4; font-family:'Geologica',-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif; min-height:100vh; display:grid; place-items:center; padding:24px; -webkit-font-smoothing:antialiased; }}
+  .card {{ position:relative; max-width:440px; width:100%; background:#181825; border:1px solid rgba(205,214,244,0.16); box-shadow:inset 0 1px 0 rgba(205,214,244,0.06); border-radius:0; padding:24px; }}
+  .card::before {{ content:""; position:absolute; top:0; left:0; right:0; height:1.5px; background:linear-gradient(90deg, #89dceb 0%, rgba(137,220,235,0.56) 45%, rgba(203,166,247,0.62) 80%, transparent 100%); pointer-events:none; }}
+  .top {{ display:flex; align-items:center; justify-content:space-between; gap:12px; margin-bottom:16px; }}
+  .brand {{ font-family:'Unbounded','Geologica',sans-serif; font-size:14px; font-weight:600; letter-spacing:-0.02em; color:#cdd6f4; }}
+  .status {{ display:inline-flex; align-items:center; gap:8px; font-size:12px; font-weight:500; color:{dot_color}; }}
+  .lamp {{ width:6px; height:6px; border-radius:0; background:{dot_color}; flex-shrink:0; }}
+  h1 {{ font-size:18px; font-weight:600; line-height:1.3; margin-bottom:8px; color:#cdd6f4; }}
+  p {{ color:#a6adc8; font-size:14px; line-height:1.5; }}
 </style>
 </head>
 <body>
   <main class="card">
-    <div class="status"><span class="dot" aria-hidden="true"></span>{status_label_esc}</div>
+    <div class="top">
+      <span class="brand">TMSbot</span>
+      <div class="status"><span class="lamp" aria-hidden="true"></span>{status_label_esc}</div>
+    </div>
     <h1>{title_esc}</h1>
     <p>{desc_esc}</p>
   </main>
@@ -839,6 +845,12 @@ async fn fonts_css() -> Response {
 
 async fn font_file(Path(name): Path<String>) -> Response {
     let bytes: Option<&'static [u8]> = match name.as_str() {
+        "unbounded-600-cyrillic.woff2" => {
+            Some(include_bytes!("../../assets/fonts/unbounded-600-cyrillic.woff2"))
+        }
+        "unbounded-600-latin.woff2" => {
+            Some(include_bytes!("../../assets/fonts/unbounded-600-latin.woff2"))
+        }
         "geologica-400-cyrillic.woff2" => {
             Some(include_bytes!("../../assets/fonts/geologica-400-cyrillic.woff2"))
         }
@@ -890,44 +902,49 @@ mod tests {
     use super::*;
 
     #[test]
-    fn web_pages_follow_studio_graphite_unslop_tokens() {
+    fn web_pages_follow_swiss_obsidian_glacial_harmony_tokens() {
         for (name, html) in [("dock", DOCK_HTML), ("overlay", OVERLAY_HTML)] {
             let lower = html.to_lowercase();
             assert!(!lower.contains("vokiry"), "{name} must stay strictly de-branded");
             assert!(!lower.contains("//v"), "{name} must not contain personal logo");
-            assert!(!lower.contains("unbounded"), "{name} must use strict 2-family font pairing");
-            assert!(!lower.contains("linear-gradient"), "{name} must have zero hue gradients");
             assert!(!lower.contains("radial-gradient"), "{name} must have zero color wash blobs");
             assert!(!lower.contains("cross--"), "{name} must have zero decorative crosshairs");
-            assert!(html.contains("#67d5e8"), "{name} must use single broadcast signal accent");
+            assert!(!lower.contains("border-radius: 12px"), "{name} must use strict 0px Swiss Obsidian geometry");
+            assert!(html.contains("#89dceb"), "{name} must use Glacial Harmony Sky accent");
+            assert!(html.contains("#cba6f7"), "{name} must use Glacial Harmony Mauve accent");
             assert!(html.contains("/fonts/fonts.css"), "{name} must load self-hosted fonts");
-            assert!(html.contains("border-radius: 12px"), "{name} must use 12px card radius");
         }
+        assert!(DOCK_HTML.contains("'Unbounded'"), "dock must use Unbounded for header wordmark");
+        assert!(DOCK_HTML.contains("#11111b"), "dock must use Mocha Crust canvas");
+        assert!(DOCK_HTML.contains("#181825"), "dock must use Mocha Mantle panels");
+        assert!(DOCK_HTML.contains("#0b0b13"), "dock must use recessed OLED well");
+        assert!(OVERLAY_HTML.contains("rgba(17, 17, 27, 0.93)"), "overlay must use 0.93 Crust backdrop");
+        assert!(OVERLAY_HTML.contains("spectrum"), "overlay must include calm-reactive spectrum bars");
     }
 
     #[test]
-    fn web_pages_have_zero_infinite_idle_animations() {
-        for (name, html) in [
-            ("dock", DOCK_HTML),
-            ("overlay", OVERLAY_HTML),
-            ("clip", CLIP_HTML),
-        ] {
+    fn web_pages_have_zero_idle_animations_and_respect_reduced_motion() {
+        for (name, html) in [("dock", DOCK_HTML), ("clip", CLIP_HTML)] {
             assert!(
                 !html.contains("infinite"),
                 "{name} must have zero infinite looping animations"
             );
         }
         assert!(
-            OVERLAY_HTML.contains("rgba(20, 20, 21, 0.94)"),
-            "OBS overlay must use 0.94 opaque graphite backdrop for stream readability"
+            OVERLAY_HTML.contains("prefers-reduced-motion: reduce"),
+            "overlay must honor prefers-reduced-motion"
+        );
+        assert!(
+            OVERLAY_HTML.contains(".spectrum.is-playing span"),
+            "overlay spectrum animation must only run while actively playing"
         );
     }
 
     #[test]
-    fn fonts_css_exposes_only_two_families() {
+    fn fonts_css_exposes_canonical_font_families() {
+        assert!(FONTS_CSS.contains("'Unbounded'"));
         assert!(FONTS_CSS.contains("'Geologica'"));
         assert!(FONTS_CSS.contains("'JetBrains Mono'"));
-        assert!(!FONTS_CSS.contains("Unbounded"));
     }
 
     #[test]

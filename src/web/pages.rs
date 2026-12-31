@@ -1,7 +1,9 @@
-//! Embedded self-hosted fonts stylesheet and Studio Graphite HTML pages for OBS Dock,
-//! Broadcast Overlay, and Clip Player (SSE real-time updates with polling fallback).
+//! Embedded self-hosted fonts stylesheet and Swiss Obsidian (Glacial Harmony) HTML pages
+//! for OBS Dock, Broadcast Overlay, and Clip Player (SSE real-time updates with polling fallback).
 
-pub(crate) const FONTS_CSS: &str = r#"/* Self-hosted offline Cyrillic + Latin typography (2-family pairing) */
+pub(crate) const FONTS_CSS: &str = r#"/* Self-hosted offline Cyrillic + Latin typography: Unbounded (wordmark) + Geologica + JetBrains Mono */
+@font-face { font-family:'Unbounded'; font-style:normal; font-weight:600; font-display:swap; src:url(/fonts/unbounded-600-cyrillic.woff2) format('woff2'); unicode-range:U+0301,U+0400-045F,U+0490-0491,U+04B0-04B1,U+2116; }
+@font-face { font-family:'Unbounded'; font-style:normal; font-weight:600; font-display:swap; src:url(/fonts/unbounded-600-latin.woff2) format('woff2'); unicode-range:U+0000-00FF,U+0131,U+0152-0153,U+02BB-02BC,U+02C6,U+02DA,U+02DC,U+0304,U+0308,U+0329,U+2000-206F,U+20AC,U+2122,U+2191,U+2193,U+2212,U+2215,U+FEFF,U+FFFD; }
 @font-face { font-family:'Geologica'; font-style:normal; font-weight:400; font-display:swap; src:url(/fonts/geologica-400-cyrillic.woff2) format('woff2'); unicode-range:U+0301,U+0400-045F,U+0490-0491,U+04B0-04B1,U+2116; }
 @font-face { font-family:'Geologica'; font-style:normal; font-weight:400; font-display:swap; src:url(/fonts/geologica-400-latin.woff2) format('woff2'); unicode-range:U+0000-00FF,U+0131,U+0152-0153,U+2000-206F,U+20AC,U+2122,U+2212,U+FEFF,U+FFFD; }
 @font-face { font-family:'Geologica'; font-style:normal; font-weight:500; font-display:swap; src:url(/fonts/geologica-500-cyrillic.woff2) format('woff2'); unicode-range:U+0301,U+0400-045F,U+0490-0491,U+04B0-04B1,U+2116; }
@@ -19,167 +21,456 @@ pub(crate) const DOCK_HTML: &str = r#"<!doctype html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>TMSbot — OBS Dock</title>
+<title>TMSbot · Пульт OBS</title>
 <link rel="stylesheet" href="/fonts/fonts.css">
 <style>
   :root {
-    --deep: #0f0f10;
-    --bg: #141415;
-    --card: #19191b;
-    --raised: #232325;
-    --raised-hover: #2c2c30;
-    --hairline: rgba(237, 237, 237, 0.08);
-    --hairline-strong: rgba(237, 237, 237, 0.14);
-    --text: #ededed;
-    --secondary: #a1a1a6;
-    --muted: #85858b;
-    --ink: #111112;
-    --accent: #67d5e8;
-    --positive: #4cc38a;
-    --warning: #e5b567;
-    --danger: #e5484d;
+    --surface-oled: #0b0b13;
+    --surface-canvas: #11111b;
+    --surface-panel: #181825;
+    --surface-elevated: #1e1e2e;
+    --surface-control: #313244;
+    --surface-control-hover: #45475a;
+    --seam: rgba(205, 214, 244, 0.08);
+    --seam-strong: rgba(205, 214, 244, 0.16);
+    --specular-top: rgba(205, 214, 244, 0.06);
+    --hover-wash: rgba(205, 214, 244, 0.04);
+    --text-primary: #cdd6f4;
+    --text-secondary: #a6adc8;
+    --text-dim: #7f849c;
+    --text-on-accent: #11111b;
+    --accent: #89dceb;
+    --accent-subtle: rgba(137, 220, 235, 0.07);
+    --accent-border: rgba(137, 220, 235, 0.45);
+    --soul: #cba6f7;
+    --success: #a6e3a1;
+    --warning: #f9e2af;
+    --danger: #f38ba8;
+    --danger-tint: rgba(243, 139, 168, 0.12);
+    --danger-border: rgba(243, 139, 168, 0.36);
+    --grad-hero: linear-gradient(180deg, rgba(30, 30, 46, 0.96) 0%, rgba(24, 24, 37, 0.96) 100%);
+    --grad-beam: linear-gradient(90deg, #89dceb 0%, rgba(137, 220, 235, 0.56) 45%, rgba(203, 166, 247, 0.62) 80%, transparent 100%);
+    --font-display: 'Unbounded', 'Geologica', sans-serif;
     --font-sans: 'Geologica', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
     --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
+    --dur-fast: 140ms;
     --ease: cubic-bezier(0.22, 1, 0.36, 1);
   }
   *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
   html, body { min-height: 100%; }
   body {
-    background: var(--bg);
-    color: var(--text);
+    background: var(--surface-canvas);
+    color: var(--text-primary);
     font-family: var(--font-sans);
-    font-size: 13px;
-    line-height: 1.45;
+    font-size: 14px;
+    line-height: 1.4;
     padding: 12px;
+    user-select: none;
+    overflow-y: auto;
     -webkit-font-smoothing: antialiased;
   }
   ::-webkit-scrollbar { width: 6px; height: 6px; }
-  ::-webkit-scrollbar-track { background: transparent; }
-  ::-webkit-scrollbar-thumb { background: var(--raised); border-radius: 3px; }
-  ::-webkit-scrollbar-thumb:hover { background: var(--raised-hover); }
+  ::-webkit-scrollbar-track { background: var(--surface-canvas); }
+  ::-webkit-scrollbar-thumb { background: var(--surface-control); border-radius: 0; }
+  ::-webkit-scrollbar-thumb:hover { background: var(--surface-control-hover); }
 
-  .stack { display: flex; flex-direction: column; gap: 12px; }
+  .dock { max-width: 440px; margin: 0 auto; }
 
-  .topbar { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 0 4px; }
-  .brand-title { font-size: 15px; font-weight: 600; color: var(--text); }
-  .status-group { display: inline-flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-
-  .pill {
-    display: inline-flex; align-items: center; gap: 6px;
-    height: 24px; padding: 0 8px; border-radius: 6px;
-    background: var(--card); border: 1px solid var(--hairline);
-    font-size: 12px; font-weight: 500; color: var(--secondary);
+  .frame {
+    position: relative;
+    border: 1px solid var(--seam-strong);
+    background: var(--seam);
+    border-radius: 0;
   }
-  .pill--ok { color: var(--positive); border-color: rgba(76, 195, 138, 0.35); background: rgba(76, 195, 138, 0.10); }
-  .pill--accent { color: var(--accent); border-color: rgba(103, 213, 232, 0.35); background: rgba(103, 213, 232, 0.10); }
-  .pill--warn { color: var(--warning); border-color: rgba(229, 181, 103, 0.35); background: rgba(229, 181, 103, 0.10); }
+  .matrix {
+    display: grid;
+    grid-template-columns: 1fr;
+    gap: 1px;
+    background: var(--seam);
+  }
 
-  .dot { width: 6px; height: 6px; border-radius: 50%; background: var(--muted); flex-shrink: 0; }
-  .dot--ok { background: var(--positive); }
-  .dot--accent { background: var(--accent); }
-  .dot--warn { background: var(--warning); }
+  .cell--hero {
+    position: relative;
+    background: var(--grad-hero);
+    box-shadow: inset 0 1px 0 rgba(205, 214, 244, 0.08);
+    padding: 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .cell--hero::before {
+    content: "";
+    position: absolute;
+    top: 0;
+    left: 0;
+    right: 0;
+    height: 1.5px;
+    background: var(--grad-beam);
+    pointer-events: none;
+  }
 
-  .card {
-    background: var(--card);
-    border: 1px solid var(--hairline);
-    border-radius: 12px;
-    padding: 16px;
+  .dock__header-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  .dock__title {
+    font-family: var(--font-display);
+    font-size: 14px;
+    font-weight: 600;
+    letter-spacing: -0.02em;
+    color: var(--text-primary);
+  }
+  .dock__status-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 4px 12px;
+    font-family: var(--font-mono);
+    font-size: 12px;
+    font-variant-numeric: tabular-nums;
+  }
+  .dock__tag {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    color: var(--text-dim);
+  }
+  .dock__tag.is-ok { color: var(--success); }
+  .dock__tag.is-accent { color: var(--accent); }
+  .dock__tag.is-warn { color: var(--warning); }
+
+  .lamp {
+    display: inline-block;
+    width: 6px;
+    height: 6px;
+    border-radius: 0;
+    background: var(--text-dim);
+    flex-shrink: 0;
+  }
+  .lamp--ok { background: var(--success); }
+  .lamp--sky { background: var(--accent); }
+  .lamp--warn { background: var(--warning); }
+
+  .dock__section {
     display: flex;
     flex-direction: column;
     gap: 12px;
+    background: var(--surface-panel);
+    box-shadow: inset 0 1px 0 var(--specular-top);
+    padding: 12px;
   }
 
-  .card-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
-  .label-row { display: inline-flex; align-items: center; gap: 8px; font-size: 12px; font-weight: 500; color: var(--secondary); }
-  .timecode { font-family: var(--font-mono); font-size: 12px; font-weight: 600; color: var(--secondary); font-variant-numeric: tabular-nums; }
+  .card-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  .label-row {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 12px;
+    font-weight: 500;
+    color: var(--text-secondary);
+  }
+  .label-row.is-playing { color: var(--accent); }
+  .label-row.is-paused { color: var(--warning); }
 
-  .np-title { font-size: 15px; font-weight: 500; color: var(--text); line-height: 1.35; word-break: break-word; }
-  .np-title.is-idle { color: var(--secondary); font-weight: 400; }
-  .np-meta { margin-top: 4px; display: flex; flex-wrap: wrap; align-items: center; gap: 6px; font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
-  .np-meta .req { font-family: var(--font-mono); color: var(--secondary); }
-  .np-meta .prov { font-family: var(--font-mono); color: var(--muted); }
+  .timecode {
+    font-family: var(--font-mono);
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--text-secondary);
+    font-variant-numeric: tabular-nums;
+  }
 
-  .prog { height: 4px; border-radius: 2px; background: var(--raised); overflow: hidden; }
-  .prog-fill { height: 100%; width: 0%; border-radius: 2px; background: var(--accent); transition: width 360ms var(--ease); }
+  .np-title {
+    font-size: 14px;
+    font-weight: 600;
+    color: var(--text-primary);
+    line-height: 1.35;
+    word-break: break-word;
+  }
+  .np-title.is-idle {
+    color: var(--text-secondary);
+    font-weight: 400;
+  }
+  .np-meta {
+    margin-top: 4px;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 4px;
+    font-size: 12px;
+    color: var(--text-dim);
+    font-variant-numeric: tabular-nums;
+  }
+  .np-meta .req { font-family: var(--font-mono); color: var(--text-secondary); }
+  .np-meta .clip { color: var(--soul); font-weight: 500; }
+  .np-meta .prov { font-family: var(--font-mono); color: var(--text-dim); }
+
+  .prog {
+    height: 3px;
+    border-radius: 0;
+    background: var(--surface-control);
+    overflow: hidden;
+  }
+  .prog-fill {
+    height: 100%;
+    width: 100%;
+    transform-origin: left center;
+    transform: scaleX(0);
+    background: var(--accent);
+    transition: transform 360ms var(--ease), background-color var(--dur-fast) var(--ease);
+  }
   .prog-fill.is-paused { background: var(--warning); }
 
-  .actions { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 8px; }
-  .btn {
-    display: inline-flex; align-items: center; justify-content: center;
-    height: 32px; padding: 0 12px; border-radius: 8px;
-    border: 1px solid var(--hairline); background: var(--raised);
-    color: var(--text); font-family: var(--font-sans); font-size: 13px; font-weight: 500;
-    cursor: pointer; box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08);
-    transition: background-color 150ms var(--ease), border-color 150ms var(--ease), color 150ms var(--ease), transform 120ms var(--ease);
+  .actions {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 4px;
   }
-  .btn:hover { background: var(--raised-hover); border-color: var(--hairline-strong); }
+  .btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-height: 32px;
+    padding: 4px 12px;
+    border-radius: 0;
+    border: 1px solid var(--seam-strong);
+    background: var(--surface-control);
+    color: var(--text-primary);
+    font-family: var(--font-sans);
+    font-size: 12px;
+    font-weight: 500;
+    cursor: pointer;
+    white-space: nowrap;
+    box-shadow: inset 0 1px 0 var(--specular-top);
+    transition:
+      background-color var(--dur-fast) var(--ease),
+      border-color var(--dur-fast) var(--ease),
+      color var(--dur-fast) var(--ease),
+      transform 100ms var(--ease);
+  }
+  .btn:hover {
+    background: var(--surface-control-hover);
+    border-color: var(--accent-border);
+    color: var(--accent);
+  }
   .btn:active { transform: scale(0.98); }
-  .btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
-  .btn--primary { background: var(--text); border-color: transparent; color: var(--ink); box-shadow: none; }
-  .btn--primary:hover { background: #ffffff; }
-  .btn--danger { background: var(--deep); border-color: rgba(229, 72, 77, 0.38); color: var(--danger); box-shadow: none; }
-  .btn--danger:hover { background: rgba(229, 72, 77, 0.14); border-color: var(--danger); }
-  .btn--ghost { background: transparent; border-color: var(--hairline); color: var(--secondary); box-shadow: none; }
-  .btn--ghost:hover { background: var(--raised); border-color: var(--hairline-strong); color: var(--text); }
-  .btn--selected { background: rgba(103, 213, 232, 0.12); border-color: rgba(103, 213, 232, 0.42); color: var(--accent); box-shadow: none; }
-  .btn--selected:hover { background: rgba(103, 213, 232, 0.18); border-color: rgba(103, 213, 232, 0.55); }
-  .btn--compact { height: 28px; padding: 0 10px; border-radius: 6px; font-size: 12px; }
+  .btn:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 
-  .vol-row { display: flex; align-items: center; gap: 10px; }
-  .vol-label { font-size: 12px; color: var(--secondary); white-space: nowrap; }
+  .btn--ink {
+    background: var(--text-primary);
+    border-color: var(--text-primary);
+    color: var(--text-on-accent);
+    font-weight: 600;
+    box-shadow: none;
+  }
+  .btn--ink:hover {
+    background: var(--accent);
+    border-color: var(--accent);
+    color: var(--text-on-accent);
+  }
+  .btn--danger {
+    background: transparent;
+    border-color: var(--danger-border);
+    color: var(--danger);
+    box-shadow: none;
+  }
+  .btn--danger:hover {
+    background: var(--danger-tint);
+    border-color: var(--danger);
+    color: var(--danger);
+  }
+  .btn--ghost {
+    background: transparent;
+    border-color: var(--seam);
+    color: var(--text-secondary);
+    box-shadow: none;
+  }
+  .btn--ghost:hover {
+    background: var(--hover-wash);
+    border-color: var(--seam-strong);
+    color: var(--text-primary);
+  }
+  .btn--selected {
+    background: var(--accent-subtle);
+    border-color: var(--accent);
+    color: var(--accent);
+    font-weight: 600;
+    box-shadow: none;
+  }
+  .btn--selected:hover {
+    background: var(--accent-subtle);
+    border-color: var(--accent);
+    color: var(--accent);
+  }
+  .btn--compact {
+    min-height: 28px;
+    padding: 4px 8px;
+  }
+
+  .vol-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .vol-label {
+    font-size: 12px;
+    color: var(--text-secondary);
+    white-space: nowrap;
+  }
   .vol-slider {
-    -webkit-appearance: none; appearance: none;
-    flex: 1; height: 4px; border-radius: 2px;
-    background: var(--raised); outline: none; cursor: pointer;
+    -webkit-appearance: none;
+    appearance: none;
+    flex: 1;
+    height: 4px;
+    border-radius: 0;
+    background: var(--surface-control);
+    outline: none;
+    cursor: pointer;
   }
   .vol-slider::-webkit-slider-thumb {
-    -webkit-appearance: none; appearance: none;
-    width: 12px; height: 16px; border-radius: 4px;
-    background: var(--text); border: 1px solid var(--bg); cursor: pointer;
+    -webkit-appearance: none;
+    appearance: none;
+    width: 10px;
+    height: 16px;
+    border-radius: 0;
+    background: var(--text-primary);
+    border: 1px solid var(--surface-canvas);
+    cursor: pointer;
   }
-  .vol-slider::-webkit-slider-thumb:hover { background: #ffffff; }
+  .vol-slider::-webkit-slider-thumb:hover { background: var(--accent); }
   .vol-slider:focus-visible { outline: 2px solid var(--accent); outline-offset: 4px; }
   .vol-val { min-width: 36px; text-align: right; }
 
-  .head-actions { display: inline-flex; align-items: center; gap: 6px; }
-
-  .section-title { display: inline-flex; align-items: center; gap: 8px; font-size: 15px; font-weight: 500; color: var(--text); }
-  .count { font-family: var(--font-mono); font-size: 12px; font-weight: 600; color: var(--muted); font-variant-numeric: tabular-nums; }
+  .head-actions { display: inline-flex; align-items: center; gap: 4px; flex-shrink: 0; }
+  .section-title {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 14px;
+    font-weight: 600;
+    color: var(--text-primary);
+    white-space: nowrap;
+  }
+  .count {
+    font-family: var(--font-mono);
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--text-dim);
+    font-variant-numeric: tabular-nums;
+  }
   .count.has-items { color: var(--accent); }
 
-  .add-row { display: flex; gap: 8px; }
+  .add-row { display: flex; gap: 4px; }
   .add-row input {
-    flex: 1; min-width: 0; height: 32px; padding: 0 10px; border-radius: 8px;
-    background: var(--deep); border: 1px solid var(--hairline);
-    color: var(--text); font-family: var(--font-sans); font-size: 13px; outline: none;
-    transition: border-color 150ms var(--ease);
+    flex: 1;
+    min-width: 0;
+    height: 32px;
+    padding: 0 12px;
+    border-radius: 0;
+    background: var(--surface-oled);
+    border: 1px solid var(--seam);
+    color: var(--text-primary);
+    font-family: var(--font-sans);
+    font-size: 12px;
+    outline: none;
+    transition: border-color var(--dur-fast) var(--ease);
   }
-  .add-row input:focus { border-color: rgba(103, 213, 232, 0.45); }
-  .add-row input::placeholder { color: var(--muted); }
+  .add-row input:focus { border-color: var(--accent); }
+  .add-row input::placeholder { color: var(--text-dim); }
 
-  .queue-well { background: var(--deep); border: 1px solid var(--hairline); border-radius: 8px; max-height: 280px; overflow-y: auto; }
+  .oled {
+    background: var(--surface-oled);
+    border: 1px solid var(--seam);
+    border-radius: 0;
+    max-height: 280px;
+    overflow-y: auto;
+  }
   .queue-list { list-style: none; }
   .queue-item {
-    display: grid; grid-template-columns: 24px minmax(0, 1fr) auto auto;
-    align-items: center; gap: 6px; min-height: 36px; padding: 4px 8px 4px 12px;
-    border-bottom: 1px solid var(--hairline);
+    display: grid;
+    grid-template-columns: 20px minmax(0, 1fr) auto;
+    align-items: center;
+    gap: 8px;
+    min-height: 44px;
+    padding: 4px 8px 4px 12px;
+    border-bottom: 1px solid var(--seam);
   }
   .queue-item:last-child { border-bottom: none; }
-  .queue-idx { font-family: var(--font-mono); font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
+  .queue-idx {
+    font-family: var(--font-mono);
+    font-size: 12px;
+    color: var(--text-dim);
+    font-variant-numeric: tabular-nums;
+  }
   .queue-item:first-child .queue-idx { color: var(--accent); }
-  .queue-track { min-width: 0; font-size: 13px; color: var(--text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  .queue-meta { font-family: var(--font-mono); font-size: 12px; color: var(--muted); white-space: nowrap; }
+  .queue-body {
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 0;
+  }
+  .queue-track {
+    min-width: 0;
+    font-size: 14px;
+    font-weight: 500;
+    line-height: 1.3;
+    color: var(--text-primary);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .queue-meta {
+    font-family: var(--font-mono);
+    font-size: 12px;
+    line-height: 1.25;
+    color: var(--text-dim);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .queue-meta .clip-tag { color: var(--soul); }
   .queue-actions { display: inline-flex; align-items: center; gap: 2px; }
   .queue-btn {
-    min-width: 24px; height: 24px; padding: 0 4px; border-radius: 6px; border: 1px solid transparent;
-    background: transparent; color: var(--muted); font-family: var(--font-mono); font-size: 12px; cursor: pointer;
-    transition: color 150ms var(--ease), background-color 150ms var(--ease);
+    min-width: 24px;
+    height: 24px;
+    padding: 0 4px;
+    border-radius: 0;
+    border: 1px solid transparent;
+    background: transparent;
+    color: var(--text-secondary);
+    font-family: var(--font-mono);
+    font-size: 12px;
+    cursor: pointer;
+    transition:
+      color var(--dur-fast) var(--ease),
+      background-color var(--dur-fast) var(--ease),
+      border-color var(--dur-fast) var(--ease);
   }
-  .queue-btn:hover:not(:disabled) { color: var(--text); background: var(--raised); }
-  .queue-btn:disabled { opacity: 0.3; cursor: default; }
+  .queue-btn:hover:not(:disabled) {
+    color: var(--accent);
+    background: var(--surface-control);
+    border-color: var(--seam-strong);
+  }
+  .queue-btn:disabled { opacity: 0.25; cursor: default; }
   .queue-btn--rm { font-family: var(--font-sans); font-size: 14px; }
-  .queue-btn--rm:hover:not(:disabled) { color: var(--danger); background: rgba(229, 72, 77, 0.14); }
-  .queue-empty { padding: 16px 12px; font-size: 13px; color: var(--muted); text-align: center; }
+  .queue-btn--rm:hover:not(:disabled) {
+    color: var(--danger);
+    background: var(--danger-tint);
+    border-color: var(--danger-border);
+  }
+  .queue-empty {
+    padding: 16px 12px;
+    font-size: 12px;
+    color: var(--text-dim);
+    text-align: center;
+  }
 
   @media (prefers-reduced-motion: reduce) {
     .prog-fill, .btn, .add-row input, .queue-btn { transition: none; }
@@ -187,55 +478,61 @@ pub(crate) const DOCK_HTML: &str = r#"<!doctype html>
 </style>
 </head>
 <body>
-  <div class="stack">
-    <header class="topbar">
-      <span class="brand-title">TMSbot</span>
-      <div class="status-group">
-        <span id="obs-badge" class="pill"><span class="dot"></span>OBS</span>
-        <span id="status" class="pill"><span class="dot"></span>Ожидание</span>
-      </div>
-    </header>
+  <div class="dock">
+    <div class="frame">
+      <div class="matrix">
+        <header class="cell--hero">
+          <div class="dock__header-top">
+            <span class="dock__title">TMSbot</span>
+            <div class="dock__status-bar">
+              <span id="obs-badge" class="dock__tag"><span class="lamp"></span><span>OBS выкл</span></span>
+              <span id="status" class="dock__tag"><span class="lamp"></span><span>Ожидание</span></span>
+            </div>
+          </div>
+        </header>
 
-    <section class="card">
-      <div class="card-head">
-        <span class="label-row"><span id="live-dot" class="dot"></span><span id="np-state">Сейчас играет</span></span>
-        <span id="np-time" class="timecode">--:-- / --:--</span>
-      </div>
-      <div>
-        <div id="np-title" class="np-title is-idle">Ничего не играет</div>
-        <div id="np-sub" class="np-meta">Фоновая музыка активна</div>
-      </div>
-      <div class="prog"><div id="prog-fill" class="prog-fill"></div></div>
-      <div class="actions">
-        <button id="pause-btn" class="btn" onclick="post('/api/pause')">Пауза</button>
-        <button class="btn btn--primary" onclick="post('/api/skip')">Пропустить</button>
-        <button class="btn btn--danger" onclick="post('/api/ban')">В бан</button>
-      </div>
-      <div class="vol-row">
-        <label class="vol-label" for="vol-slider">Громкость</label>
-        <input id="vol-slider" class="vol-slider" type="range" min="5" max="100" value="85">
-        <span id="vol-val" class="timecode vol-val">85%</span>
-      </div>
-    </section>
+        <section class="dock__section">
+          <div class="card-head">
+            <span id="np-state-wrap" class="label-row"><span id="live-dot" class="lamp"></span><span id="np-state">Сейчас играет</span></span>
+            <span id="np-time" class="timecode">--:-- / --:--</span>
+          </div>
+          <div>
+            <div id="np-title" class="np-title is-idle">Ничего не играет</div>
+            <div id="np-sub" class="np-meta">Фоновая музыка активна</div>
+          </div>
+          <div class="prog"><div id="prog-fill" class="prog-fill"></div></div>
+          <div class="actions">
+            <button id="pause-btn" type="button" class="btn" onclick="post('/api/pause')">Пауза</button>
+            <button type="button" class="btn btn--ink" onclick="post('/api/skip')">Пропустить</button>
+            <button type="button" class="btn btn--danger" onclick="post('/api/ban')">В бан</button>
+          </div>
+          <div class="vol-row">
+            <label class="vol-label" for="vol-slider">Громкость</label>
+            <input id="vol-slider" class="vol-slider" type="range" min="5" max="100" value="85">
+            <span id="vol-val" class="timecode vol-val">85%</span>
+          </div>
+        </section>
 
-    <section class="card">
-      <div class="card-head">
-        <span class="section-title">Очередь заказов <span id="q-count" class="count">0</span></span>
-        <div class="head-actions">
-          <button id="close-q-btn" class="btn btn--ghost btn--compact" onclick="post('/api/queue/toggle-accepting')">Закрыть приём</button>
-          <button class="btn btn--ghost btn--compact" onclick="post('/api/clear')">Очистить</button>
-        </div>
+        <section class="dock__section">
+          <div class="card-head">
+            <span class="section-title">Очередь <span id="q-count" class="count">0</span></span>
+            <div class="head-actions">
+              <button id="close-q-btn" type="button" class="btn btn--ghost btn--compact" onclick="post('/api/queue/toggle-accepting')">Закрыть приём</button>
+              <button type="button" class="btn btn--ghost btn--compact" onclick="post('/api/clear')">Очистить</button>
+            </div>
+          </div>
+          <form class="add-row" onsubmit="addManual(event)">
+            <input id="manual-input" type="text" placeholder="Ссылка или название трека">
+            <button class="btn" type="submit">Добавить</button>
+          </form>
+          <div class="oled">
+            <ul id="q-list" class="queue-list">
+              <li class="queue-empty">Очередь пуста</li>
+            </ul>
+          </div>
+        </section>
       </div>
-      <form class="add-row" onsubmit="addManual(event)">
-        <input id="manual-input" type="text" placeholder="Ссылка или название трека">
-        <button class="btn" type="submit">Добавить</button>
-      </form>
-      <div class="queue-well">
-        <ul id="q-list" class="queue-list">
-          <li class="queue-empty">Очередь пуста</li>
-        </ul>
-      </div>
-    </section>
+    </div>
   </div>
 
 <script>
@@ -291,22 +588,23 @@ function fmtDur(sec) {
 }
 function renderState(s) {
   const obs = document.getElementById('obs-badge');
-  obs.className = s.obs_connected ? 'pill pill--ok' : 'pill';
-  obs.innerHTML = s.obs_connected ? '<span class="dot dot--ok"></span>OBS' : '<span class="dot"></span>OBS выкл';
+  obs.className = s.obs_connected ? 'dock__tag is-ok' : 'dock__tag';
+  obs.innerHTML = s.obs_connected ? '<span class="lamp lamp--ok"></span><span>OBS</span>' : '<span class="lamp"></span><span>OBS выкл</span>';
 
   const badge = document.getElementById('status');
   if (s.paused_by_bot) {
-    badge.className = 'pill pill--accent';
-    badge.innerHTML = '<span class="dot dot--accent"></span>Фон на паузе';
+    badge.className = 'dock__tag is-accent';
+    badge.innerHTML = '<span class="lamp lamp--sky"></span><span>Фон на паузе</span>';
   } else if (s.bot_running) {
-    badge.className = 'pill pill--ok';
-    badge.innerHTML = '<span class="dot dot--ok"></span>Активен';
+    badge.className = 'dock__tag is-ok';
+    badge.innerHTML = '<span class="lamp lamp--ok"></span><span>Активен</span>';
   } else {
-    badge.className = 'pill pill--warn';
-    badge.innerHTML = '<span class="dot dot--warn"></span>Остановлен';
+    badge.className = 'dock__tag is-warn';
+    badge.innerHTML = '<span class="lamp lamp--warn"></span><span>Остановлен</span>';
   }
 
   const dotEl = document.getElementById('live-dot');
+  const stateWrap = document.getElementById('np-state-wrap');
   const stateEl = document.getElementById('np-state');
   const timeEl = document.getElementById('np-time');
   const titleEl = document.getElementById('np-title');
@@ -317,25 +615,29 @@ function renderState(s) {
   pauseBtn.textContent = s.player_paused ? 'Продолжить' : 'Пауза';
 
   if (s.now_playing) {
-    dotEl.className = s.player_paused ? 'dot dot--warn' : 'dot dot--accent';
+    dotEl.className = s.player_paused ? 'lamp lamp--warn' : 'lamp lamp--sky';
+    stateWrap.className = s.player_paused ? 'label-row is-paused' : 'label-row is-playing';
     stateEl.textContent = s.player_paused ? 'На паузе' : 'Сейчас играет';
     const dur = s.now_playing.duration_seconds;
     timeEl.textContent = dur ? `${fmtDur(s.elapsed_seconds)} / ${fmtDur(dur)}` : `${fmtDur(s.elapsed_seconds)} / --:--`;
     titleEl.textContent = s.now_playing.title;
     titleEl.className = 'np-title';
-    const kind = s.now_playing.with_clip ? 'Клип · ' : '';
-    subEl.innerHTML = `<span class="req">@${esc(s.now_playing.requester)}</span><span class="prov">·</span><span class="prov">${kind}${esc(s.now_playing.provider || 'Медиа')}</span>`;
-    const pct = dur > 0 ? Math.min(100, (s.elapsed_seconds / dur) * 100) : 0;
-    fillEl.style.width = `${pct}%`;
+    const parts = [`<span class="req">@${esc(s.now_playing.requester)}</span>`];
+    if (s.now_playing.with_clip) parts.push(`<span class="prov">·</span><span class="clip">Клип</span>`);
+    parts.push(`<span class="prov">·</span><span class="prov">${esc(s.now_playing.provider || 'Медиа')}</span>`);
+    subEl.innerHTML = parts.join('');
+    const ratio = dur > 0 ? Math.min(1, Math.max(0, s.elapsed_seconds / dur)) : 0;
+    fillEl.style.transform = `scaleX(${ratio})`;
     fillEl.classList.toggle('is-paused', Boolean(s.player_paused));
   } else {
-    dotEl.className = 'dot';
+    dotEl.className = 'lamp';
+    stateWrap.className = 'label-row';
     stateEl.textContent = 'Сейчас играет';
     timeEl.textContent = '--:-- / --:--';
     titleEl.textContent = 'Ничего не играет';
     titleEl.className = 'np-title is-idle';
     subEl.textContent = s.queue.length ? 'Загрузка следующего трека...' : 'Фоновая музыка активна';
-    fillEl.style.width = '0%';
+    fillEl.style.transform = 'scaleX(0)';
     fillEl.classList.remove('is-paused');
   }
 
@@ -363,18 +665,20 @@ function renderState(s) {
   qList.innerHTML = s.queue.length
     ? s.queue.map((t, i) => {
         const idx = String(i + 1).padStart(2, '0');
-        const prefix = t.with_clip ? 'Клип · ' : '';
+        const metaClip = t.with_clip ? '<span class="clip-tag">Клип</span> · ' : '';
         const upDis = i === 0 ? ' disabled' : '';
         const dnDis = i === lastIdx ? ' disabled' : '';
         return `<li class="queue-item">` +
           `<span class="queue-idx">${idx}</span>` +
-          `<span class="queue-track" title="${esc(t.title)}">${prefix}${esc(t.title)}</span>` +
-          `<span class="queue-meta">@${esc(t.requester)}</span>` +
+          `<div class="queue-body">` +
+            `<span class="queue-track" title="${esc(t.title)}">${esc(t.title)}</span>` +
+            `<span class="queue-meta">${metaClip}@${esc(t.requester)}</span>` +
+          `</div>` +
           `<span class="queue-actions">` +
-            `<button class="queue-btn" title="Играть следующим" onclick="post('/api/queue/promote/${i}')"${upDis}>#1</button>` +
-            `<button class="queue-btn" title="Выше" onclick="moveItem(${i}, ${i - 1})"${upDis}>&uarr;</button>` +
-            `<button class="queue-btn" title="Ниже" onclick="moveItem(${i}, ${i + 1})"${dnDis}>&darr;</button>` +
-            `<button class="queue-btn queue-btn--rm" title="Удалить и вернуть баллы" onclick="post('/api/remove/${i}')">&times;</button>` +
+            `<button type="button" class="queue-btn" title="Играть следующим" onclick="post('/api/queue/promote/${i}')"${upDis}>#1</button>` +
+            `<button type="button" class="queue-btn" title="Выше" onclick="moveItem(${i}, ${i - 1})"${upDis}>&uarr;</button>` +
+            `<button type="button" class="queue-btn" title="Ниже" onclick="moveItem(${i}, ${i + 1})"${dnDis}>&darr;</button>` +
+            `<button type="button" class="queue-btn queue-btn--rm" title="Удалить и вернуть баллы" onclick="post('/api/remove/${i}')">&times;</button>` +
           `</span>` +
           `</li>`;
       }).join('')
@@ -410,77 +714,196 @@ pub(crate) const OVERLAY_HTML: &str = r#"<!doctype html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>TMSbot — Broadcast Overlay</title>
+<title>TMSbot · Оверлей</title>
 <link rel="stylesheet" href="/fonts/fonts.css">
 <style>
   :root {
-    --overlay-bg: rgba(20, 20, 21, 0.94);
-    --raised: #232325;
-    --hairline: rgba(237, 237, 237, 0.10);
-    --text: #ededed;
-    --secondary: #a1a1a6;
-    --muted: #85858b;
-    --accent: #67d5e8;
-    --warning: #e5b567;
+    --surface-overlay: rgba(17, 17, 27, 0.93);
+    --surface-control: #313244;
+    --surface-control-hover: #45475a;
+    --seam-strong: rgba(205, 214, 244, 0.16);
+    --specular-top: rgba(205, 214, 244, 0.06);
+    --text-primary: #cdd6f4;
+    --text-secondary: #a6adc8;
+    --text-dim: #7f849c;
+    --accent: #89dceb;
+    --soul: #cba6f7;
+    --telemetry: #94e2d5;
+    --warning: #f9e2af;
+    --grad-beam: linear-gradient(90deg, #89dceb 0%, rgba(137, 220, 235, 0.56) 45%, rgba(203, 166, 247, 0.62) 80%, transparent 100%);
     --font-sans: 'Geologica', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
     --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
     --ease: cubic-bezier(0.22, 1, 0.36, 1);
   }
   *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
-  body { background: transparent; overflow: hidden; padding: 16px; font-family: var(--font-sans); -webkit-font-smoothing: antialiased; }
+  body {
+    background: transparent;
+    overflow: hidden;
+    padding: 16px;
+    font-family: var(--font-sans);
+    -webkit-font-smoothing: antialiased;
+  }
 
   #card {
-    display: inline-flex;
+    position: relative;
+    display: flex;
     flex-direction: column;
-    gap: 10px;
-    min-width: 340px;
-    max-width: 520px;
-    padding: 16px 20px;
-    border-radius: 12px;
-    background: var(--overlay-bg);
-    border: 1px solid var(--hairline);
-    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08), 0 12px 28px rgba(0, 0, 0, 0.45);
-    color: var(--text);
+    gap: 12px;
+    width: 440px;
+    max-width: 100%;
+    padding: 16px;
+    border-radius: 0;
+    background: var(--surface-overlay);
+    border: 1px solid var(--seam-strong);
+    box-shadow: inset 0 1px 0 var(--specular-top);
+    color: var(--text-primary);
     opacity: 0;
     transform: translateY(8px);
-    transition: opacity 320ms var(--ease), transform 320ms var(--ease);
+    transition: opacity 200ms var(--ease), transform 200ms var(--ease);
     will-change: opacity, transform;
+    user-select: none;
+  }
+  #card::before {
+    content: "";
+    position: absolute;
+    top: 0;
+    left: 0;
+    right: 0;
+    height: 1.5px;
+    background: var(--grad-beam);
+    pointer-events: none;
   }
   #card.show { opacity: 1; transform: translateY(0); }
 
-  .hdr { display: flex; align-items: center; justify-content: space-between; gap: 16px; }
-  .hdr-left { display: inline-flex; align-items: center; gap: 8px; }
-  .dot { width: 6px; height: 6px; border-radius: 50%; background: var(--accent); flex-shrink: 0; }
-  .dot.is-paused { background: var(--warning); }
-  .hdr-label { font-size: 12px; font-weight: 500; color: var(--secondary); }
-  .timecode { font-family: var(--font-mono); font-size: 12px; font-weight: 600; color: var(--secondary); font-variant-numeric: tabular-nums; }
+  .hdr {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+  }
+  .hdr-left {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .hdr-right {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    flex-shrink: 0;
+  }
+  .lamp {
+    display: inline-block;
+    width: 6px;
+    height: 6px;
+    border-radius: 0;
+    background: var(--accent);
+    flex-shrink: 0;
+  }
+  .lamp.is-paused { background: var(--warning); }
+
+  .hdr-label {
+    font-size: 12px;
+    font-weight: 500;
+    color: var(--accent);
+  }
+  .hdr-label.is-paused { color: var(--warning); }
+
+  .spectrum {
+    display: inline-flex;
+    align-items: flex-end;
+    gap: 2px;
+    height: 14px;
+    flex-shrink: 0;
+  }
+  .spectrum span {
+    width: 2px;
+    height: 100%;
+    background: var(--surface-control-hover);
+    transform-origin: bottom;
+    transform: scaleY(0.18);
+    transition: transform 200ms var(--ease), background-color 200ms var(--ease);
+  }
+  .spectrum.is-playing span {
+    background: var(--accent);
+    animation: eq-bar var(--d, 0.85s) ease-in-out infinite;
+  }
+  .spectrum.is-playing span:nth-child(3n) { background: var(--soul); }
+  .spectrum.is-playing span:nth-child(4n) { background: var(--telemetry); }
+  .spectrum span:nth-child(1) { --d: 0.72s; animation-delay: 0.04s; }
+  .spectrum span:nth-child(2) { --d: 0.96s; animation-delay: 0.16s; }
+  .spectrum span:nth-child(3) { --d: 0.64s; animation-delay: 0.25s; }
+  .spectrum span:nth-child(4) { --d: 1.05s; animation-delay: 0.10s; }
+  .spectrum span:nth-child(5) { --d: 0.78s; animation-delay: 0.30s; }
+  .spectrum span:nth-child(6) { --d: 0.68s; animation-delay: 0.06s; }
+  @keyframes eq-bar {
+    0%   { transform: scaleY(0.18); }
+    45%  { transform: scaleY(1); }
+    100% { transform: scaleY(0.32); }
+  }
+
+  .timecode {
+    font-family: var(--font-mono);
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--text-secondary);
+    font-variant-numeric: tabular-nums;
+  }
 
   .track { display: flex; flex-direction: column; gap: 4px; }
-  .track.track-changed { animation: track-rise 300ms var(--ease) 1; }
+  .track.track-changed { animation: track-rise 280ms var(--ease) 1; }
   @keyframes track-rise {
     0% { opacity: 0.4; transform: translateY(4px); }
     100% { opacity: 1; transform: translateY(0); }
   }
 
   .title {
-    font-size: 16px; font-weight: 500; line-height: 1.3; color: var(--text);
-    white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 480px;
+    font-size: 18px;
+    font-weight: 600;
+    letter-spacing: -0.015em;
+    line-height: 1.25;
+    color: var(--text-primary);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
   .meta {
-    display: flex; align-items: center; gap: 6px;
-    font-size: 13px; color: var(--secondary); font-variant-numeric: tabular-nums;
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    font-size: 12px;
+    color: var(--text-dim);
+    font-variant-numeric: tabular-nums;
   }
-  .meta .req { font-family: var(--font-mono); font-size: 12px; color: var(--text); }
-  .meta .muted { font-size: 12px; color: var(--muted); }
-  .meta .sep { font-size: 12px; color: var(--muted); }
+  .meta .req {
+    font-family: var(--font-mono);
+    color: var(--text-primary);
+  }
+  .meta .clip {
+    color: var(--soul);
+    font-weight: 500;
+  }
 
-  .prog { height: 3px; border-radius: 2px; background: var(--raised); overflow: hidden; }
-  .prog-fill { height: 100%; width: 0%; border-radius: 2px; background: var(--accent); transition: width 400ms linear; }
+  .prog {
+    height: 3px;
+    border-radius: 0;
+    background: var(--surface-control);
+    overflow: hidden;
+  }
+  .prog-fill {
+    height: 100%;
+    width: 100%;
+    transform-origin: left center;
+    transform: scaleX(0);
+    background: var(--accent);
+    transition: transform 360ms linear, background-color 200ms var(--ease);
+  }
   .prog-fill.is-paused { background: var(--warning); }
 
   @media (prefers-reduced-motion: reduce) {
-    #card, .prog-fill { transition: none; }
+    #card, .prog-fill, .spectrum span { transition: none; }
     .track.track-changed { animation: none; }
+    .spectrum.is-playing span { animation: none !important; transform: scaleY(0.55); }
   }
 </style>
 </head>
@@ -488,10 +911,13 @@ pub(crate) const OVERLAY_HTML: &str = r#"<!doctype html>
   <div id="card" role="status" aria-live="polite">
     <div class="hdr">
       <div class="hdr-left">
-        <span id="dot" class="dot" aria-hidden="true"></span>
+        <span id="dot" class="lamp" aria-hidden="true"></span>
         <span id="hdr-label" class="hdr-label">Сейчас играет</span>
       </div>
-      <span id="timecode" class="timecode"></span>
+      <div class="hdr-right">
+        <span id="spectrum" class="spectrum" aria-hidden="true"><span></span><span></span><span></span><span></span><span></span><span></span></span>
+        <span id="timecode" class="timecode"></span>
+      </div>
     </div>
 
     <div id="track" class="track">
@@ -514,6 +940,8 @@ function renderState(s) {
   const card = document.getElementById('card');
   const trackEl = document.getElementById('track');
   const dotEl = document.getElementById('dot');
+  const labelEl = document.getElementById('hdr-label');
+  const spectrumEl = document.getElementById('spectrum');
   const fillEl = document.getElementById('prog-fill');
 
   if (s.now_playing) {
@@ -521,8 +949,11 @@ function renderState(s) {
     const changed = key !== lastTrackKey;
     lastTrackKey = key;
 
-    dotEl.classList.toggle('is-paused', Boolean(s.player_paused));
-    document.getElementById('hdr-label').textContent = s.player_paused ? 'На паузе' : 'Сейчас играет';
+    const paused = Boolean(s.player_paused);
+    dotEl.classList.toggle('is-paused', paused);
+    labelEl.classList.toggle('is-paused', paused);
+    labelEl.textContent = paused ? 'На паузе' : 'Сейчас играет';
+    spectrumEl.classList.toggle('is-playing', !paused);
 
     const dur = s.now_playing.duration_seconds;
     const timeStr = dur ? `${fmtDur(s.elapsed_seconds)} / ${fmtDur(dur)}` : fmtDur(s.elapsed_seconds);
@@ -531,14 +962,14 @@ function renderState(s) {
     document.getElementById('title').textContent = s.now_playing.title;
 
     const parts = [`<span class="req">@${esc(s.now_playing.requester)}</span>`];
-    if (s.now_playing.with_clip) parts.push(`<span class="sep">·</span><span class="muted">Клип</span>`);
-    if (s.now_playing.provider) parts.push(`<span class="sep">·</span><span class="muted">${esc(s.now_playing.provider)}</span>`);
-    if (s.queue.length > 0) parts.push(`<span class="sep">·</span><span class="muted">в очереди ${s.queue.length}</span>`);
+    if (s.now_playing.with_clip) parts.push(`<span>·</span><span class="clip">Клип</span>`);
+    if (s.now_playing.provider) parts.push(`<span>·</span><span>${esc(s.now_playing.provider)}</span>`);
+    if (s.queue.length > 0) parts.push(`<span>·</span><span>в очереди ${s.queue.length}</span>`);
     document.getElementById('meta').innerHTML = parts.join('');
 
-    const pct = dur > 0 ? Math.min(100, (s.elapsed_seconds / dur) * 100) : 0;
-    fillEl.style.width = `${pct}%`;
-    fillEl.classList.toggle('is-paused', Boolean(s.player_paused));
+    const ratio = dur > 0 ? Math.min(1, Math.max(0, s.elapsed_seconds / dur)) : 0;
+    fillEl.style.transform = `scaleX(${ratio})`;
+    fillEl.classList.toggle('is-paused', paused);
 
     card.classList.add('show');
 
@@ -549,6 +980,7 @@ function renderState(s) {
     }
   } else {
     lastTrackKey = '';
+    spectrumEl.classList.remove('is-playing');
     card.classList.remove('show');
   }
 }
