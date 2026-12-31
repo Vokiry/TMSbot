@@ -18,7 +18,7 @@ const FADE_STEPS: u32 = 12;
 /// Smoothly fade target app volume down to 0.0 in a single COM session and return its original volume.
 pub async fn fade_out(app_hint: &str, duration: Duration) -> Option<f32> {
     let hint = app_hint.to_string();
-    let step_delay = duration / FADE_STEPS.max(1);
+    let step_delay = duration / FADE_STEPS;
     tokio::task::spawn_blocking(move || {
         with_matching_volume(&hint, |v| unsafe {
             let orig = v.GetMasterVolume().ok()?;
@@ -57,7 +57,7 @@ pub async fn prepare_fade_in(app_hint: &str) -> Option<f32> {
 pub async fn fade_in(app_hint: &str, target_vol: f32, duration: Duration) {
     let hint = app_hint.to_string();
     let target = target_vol.clamp(0.0, 1.0);
-    let step_delay = duration / FADE_STEPS.max(1);
+    let step_delay = duration / FADE_STEPS;
     let _ = tokio::task::spawn_blocking(move || {
         with_matching_volume(&hint, |v| unsafe {
             for i in 1..=FADE_STEPS {

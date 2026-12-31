@@ -80,6 +80,7 @@ fn next_ipc_endpoint() -> String {
     }
 }
 
+#[cfg_attr(not(unix), allow(dead_code))]
 struct IpcSocketGuard(String);
 
 impl Drop for IpcSocketGuard {

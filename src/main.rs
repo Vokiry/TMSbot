@@ -235,7 +235,7 @@ fn notify_already_running() {
 /// Atomic OS-backed single-instance lock (`flock` on Unix, `LockFileEx` on Windows).
 /// Automatically released by the OS on normal exit or crash.
 struct SingleInstanceLock {
-    _file: std::fs::File,
+    _file: Option<std::fs::File>,
 }
 
 impl SingleInstanceLock {
@@ -256,19 +256,19 @@ impl SingleInstanceLock {
                     "Не удалось открыть lock-файл ({}): {err} — продолжаю без блокировки",
                     lock_path.display()
                 );
-                return None;
+                return Some(Self { _file: None });
             }
         };
 
         match file.try_lock() {
-            Ok(()) => Some(Self { _file: file }),
+            Ok(()) => Some(Self { _file: Some(file) }),
             Err(std::fs::TryLockError::WouldBlock) => None,
             Err(std::fs::TryLockError::Error(err)) => {
                 warn!(
                     "Ошибка OS lock ({}): {err} — продолжаю в fail-open режиме",
                     lock_path.display()
                 );
-                Some(Self { _file: file })
+                Some(Self { _file: Some(file) })
             }
         }
     }
