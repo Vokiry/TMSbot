@@ -99,6 +99,20 @@ impl RequestQueue {
         self.banned_urls.insert(url.into());
     }
 
+    pub fn unban_url(&mut self, url: &str) -> bool {
+        self.banned_urls.remove(url)
+    }
+
+    pub fn banned_urls_sorted(&self) -> Vec<String> {
+        let mut list: Vec<String> = self.banned_urls.iter().cloned().collect();
+        list.sort();
+        list
+    }
+
+    pub fn clear_bans(&mut self) {
+        self.banned_urls.clear();
+    }
+
     pub fn is_banned(&self, url: &str) -> bool {
         self.banned_urls.contains(url)
     }
@@ -232,6 +246,41 @@ impl RequestQueue {
             }
         }
         q
+    }
+}
+
+/// Load sorted unique banned track URLs from `banned.json` (used when bot is stopped).
+pub fn load_ban_list(path: &Path) -> Vec<String> {
+    let Ok(raw) = fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let Ok(list) = serde_json::from_str::<Vec<String>>(&raw) else {
+        return Vec::new();
+    };
+    let set: HashSet<String> = list
+        .into_iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let mut sorted: Vec<String> = set.into_iter().collect();
+    sorted.sort();
+    sorted
+}
+
+/// Atomically persist sorted unique banned track URLs to `banned.json`.
+pub fn save_ban_list(path: &Path, bans: &[String]) {
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let set: HashSet<&str> = bans
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let mut sorted: Vec<&str> = set.into_iter().collect();
+    sorted.sort();
+    if let Ok(json) = serde_json::to_string_pretty(&sorted) {
+        write_atomic_json(path, &json);
     }
 }
 
@@ -397,5 +446,41 @@ mod tests {
             q.try_push_checked(sample_track("u3", "https://youtu.be/33333333333"), true),
             Ok(3)
         );
+    }
+
+    #[test]
+    fn ban_list_helpers_manage_add_remove_clear_and_persistence() {
+        let path = std::env::temp_dir().join("tmsbot_ban_helpers_test.json");
+        let _ = fs::remove_file(&path);
+
+        let initial = vec![
+            "https://youtu.be/bbbbbbbbbbb".to_string(),
+            "https://youtu.be/aaaaaaaaaaa".to_string(),
+            "https://youtu.be/aaaaaaaaaaa".to_string(),
+            "  ".to_string(),
+        ];
+        save_ban_list(&path, &initial);
+        assert_eq!(
+            load_ban_list(&path),
+            vec![
+                "https://youtu.be/aaaaaaaaaaa".to_string(),
+                "https://youtu.be/bbbbbbbbbbb".to_string(),
+            ]
+        );
+
+        let mut q = RequestQueue::new(QueueLimits::default());
+        q.load_bans(&path);
+        assert!(q.unban_url("https://youtu.be/aaaaaaaaaaa"));
+        assert!(!q.unban_url("https://youtu.be/missing"));
+        assert_eq!(
+            q.banned_urls_sorted(),
+            vec!["https://youtu.be/bbbbbbbbbbb".to_string()]
+        );
+
+        q.clear_bans();
+        assert!(q.banned_urls_sorted().is_empty());
+        q.save_bans(&path);
+        assert!(load_ban_list(&path).is_empty());
+        let _ = fs::remove_file(&path);
     }
 }

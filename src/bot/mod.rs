@@ -1,20 +1,25 @@
 //! Standalone Twitch Channel Points Song Request orchestrator:
 //! - Smart reward lifecycle (auto-unpause on start, auto-pause on stop, duplicate conflict handling,
 //!   live title/cost sync, pending UNFULFILLED recovery)
-//! - Non-blocking concurrent track resolution (`tokio::spawn` + semaphore) so `!skip`/UI never freeze
-//! - Live `mpv` JSON IPC (real-time volume, Play/Pause, live elapsed/duration progress bar)
+//! - Non-blocking concurrent track resolution (`src/bot/requests.rs`)
+//! - Live `mpv` / OBS `/clip` playback loop (`src/bot/playback.rs`)
 //! - Full moderation: per-track remove with automatic refund, clear-with-refund, ban list, manual add
 
-use crate::config::{AppConfig, NetworkConfig, TwitchConfig, YoutubeTransportMode};
-use crate::media::arbiter::{AudioLease, BackgroundAudioArbiter};
+mod playback;
+mod requests;
+
+use crate::bot::playback::spawn_playback_task;
+use crate::bot::requests::{
+    handle_song_request, sync_ui_and_overlay, try_claim_redemption, RequestContext,
+};
+use crate::config::{AppConfig, YoutubeTransportMode};
+use crate::media::arbiter::BackgroundAudioArbiter;
 use crate::network::is_proxy_reachable;
 use crate::network::tls_split::TlsSplitProxy;
 use crate::player::bins::{bin_dir, check_engine_status};
-use crate::player::mpv::{play_track, MpvControl, PlayOptions, PlayOutcome, PlaybackProgress};
-use crate::player::queue::{QueueLimits, QueuedTrack, RequestQueue};
-use crate::player::resolver::{
-    parse_request_input, resolve_clip_stream, resolve_track, ResolveOptions, ResolvedClipStream,
-};
+use crate::player::mpv::MpvControl;
+use crate::player::queue::{QueueLimits, RequestQueue};
+use crate::player::resolver::parse_request_input;
 use crate::triggers::twitch::api::{TwitchApi, DEFAULT_REWARD_PROMPT};
 use crate::triggers::twitch::auth::TwitchAuth;
 use crate::triggers::twitch::eventsub::{
@@ -24,14 +29,14 @@ use crate::triggers::twitch::{
     can_use_free_sr, is_builtin_tester, normalize_clip_command, normalize_command,
     parse_chat_command, ChatCommand,
 };
-use crate::web::{ClipEvent, ClipHub, ControlCommand, LiveSnapshot, TrackSummary};
+use crate::web::{ClipHub, ControlCommand, SharedLiveState};
 
 use serde_json::json;
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 use tokio::sync::{mpsc, oneshot, Notify, Semaphore};
 use tracing::{info, warn};
 
@@ -48,81 +53,13 @@ pub enum BotUiUpdate {
         now_playing: String,
         queue_lines: Vec<String>,
     },
+    BanListChanged(Vec<String>),
     Progress {
         elapsed_sec: u64,
         duration_sec: Option<u64>,
         paused: bool,
     },
     BackgroundPaused(bool),
-}
-
-fn now_unix() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
-}
-
-struct InFlightGuard {
-    id: String,
-    set: Arc<Mutex<HashSet<String>>>,
-}
-
-impl Drop for InFlightGuard {
-    fn drop(&mut self) {
-        self.set.lock().unwrap().remove(&self.id);
-    }
-}
-
-/// Atomically claim a Twitch redemption so duplicate deliveries or startup recovery
-/// can never enqueue/process the same `redemption_id` twice while in-flight, queued, or playing.
-///
-/// - Returns `Some(None)` for non-redemption requests (empty `redemption_id`).
-/// - Returns `Some(Some(guard))` when claimed exclusively until `guard` drops.
-/// - Returns `None` if already queued, currently playing, or currently being resolved.
-fn try_claim_redemption(
-    redemption_id: &str,
-    queue: &Mutex<RequestQueue>,
-    active_redemption_id: &Mutex<Option<String>>,
-    in_flight: &Arc<Mutex<HashSet<String>>>,
-) -> Option<Option<InFlightGuard>> {
-    if redemption_id.is_empty() {
-        return Some(None);
-    }
-    if queue.lock().unwrap().has_redemption(redemption_id) {
-        return None;
-    }
-    if active_redemption_id.lock().unwrap().as_deref() == Some(redemption_id) {
-        return None;
-    }
-    let mut set = in_flight.lock().unwrap();
-    if !set.insert(redemption_id.to_string()) {
-        return None;
-    }
-    Some(Some(InFlightGuard {
-        id: redemption_id.to_string(),
-        set: Arc::clone(in_flight),
-    }))
-}
-
-/// Shared context passed to spawned async request-resolution tasks.
-#[derive(Clone)]
-struct RequestContext {
-    live_twitch: Arc<Mutex<TwitchConfig>>,
-    live_network: Arc<Mutex<NetworkConfig>>,
-    yt_dlp_path: Arc<String>,
-    bin_dir: Arc<PathBuf>,
-    effective_proxy: Arc<Option<String>>,
-    api: Arc<TwitchApi>,
-    auth: Arc<tokio::sync::Mutex<TwitchAuth>>,
-    broadcaster_id: Arc<String>,
-    manageable_rewards: Arc<Mutex<HashSet<String>>>,
-    queue: Arc<Mutex<RequestQueue>>,
-    queue_path: Arc<PathBuf>,
-    wake_player: Arc<Notify>,
-    overlay_state: Arc<Mutex<LiveSnapshot>>,
-    ui_tx: mpsc::UnboundedSender<BotUiUpdate>,
-    resolve_sem: Arc<Semaphore>,
 }
 
 /// Run the full Twitch Song Request bot until `stop_rx` is signaled.
@@ -133,7 +70,7 @@ pub async fn run_twitch_bot(
     auth: Arc<tokio::sync::Mutex<TwitchAuth>>,
     api: Arc<TwitchApi>,
     arbiter: Arc<BackgroundAudioArbiter>,
-    overlay_state: Arc<Mutex<LiveSnapshot>>,
+    live: Arc<SharedLiveState>,
     clip_hub: Arc<Mutex<ClipHub>>,
     mut control_rx: mpsc::UnboundedReceiver<ControlCommand>,
     ui_tx: mpsc::UnboundedSender<BotUiUpdate>,
@@ -267,7 +204,8 @@ pub async fn run_twitch_bot(
                     )
                 });
                 if !res.manageable {
-                    reward_warning = Some("аудио-награда в режиме чтения (см. вкладку «Twitch»)".to_string());
+                    reward_warning =
+                        Some("аудио-награда в режиме чтения (см. вкладку «Twitch»)".to_string());
                 }
                 let _ = ui_tx.send(BotUiUpdate::RewardInfo {
                     for_clip: false,
@@ -327,7 +265,6 @@ pub async fn run_twitch_bot(
                 }
             }
         } else if !config.twitch.clip_reward_id.is_empty() && config.twitch.auto_pause_reward {
-            // Keep clip reward paused while clip mode is disabled
             let _ = api
                 .set_reward_paused(&auth, &broadcaster_id, &config.twitch.clip_reward_id, true)
                 .await;
@@ -345,6 +282,9 @@ pub async fn run_twitch_bot(
     };
     let mut initial_queue = RequestQueue::load(&queue_path, limits);
     initial_queue.load_bans(&ban_path);
+    let _ = ui_tx.send(BotUiUpdate::BanListChanged(
+        initial_queue.banned_urls_sorted(),
+    ));
     let queue = Arc::new(Mutex::new(initial_queue));
 
     let wake_player = Arc::new(Notify::new());
@@ -357,12 +297,11 @@ pub async fn run_twitch_bot(
     }
     let mpv_ctrl_slot: Arc<Mutex<Option<mpsc::UnboundedSender<MpvControl>>>> =
         Arc::new(Mutex::new(None));
-    let (play_stop_tx, mut play_stop_rx) = oneshot::channel::<()>();
+    let (play_stop_tx, play_stop_rx) = oneshot::channel::<()>();
 
-    {
-        let mut snap = overlay_state.lock().unwrap();
+    live.update(|snap| {
         snap.bot_running = true;
-    }
+    });
 
     let live_twitch = Arc::new(Mutex::new(config.twitch.clone()));
     let live_network = Arc::new(Mutex::new(config.network.clone()));
@@ -382,12 +321,12 @@ pub async fn run_twitch_bot(
         queue: Arc::clone(&queue),
         queue_path: Arc::new(queue_path.clone()),
         wake_player: Arc::clone(&wake_player),
-        overlay_state: Arc::clone(&overlay_state),
+        live: Arc::clone(&live),
         ui_tx: ui_tx.clone(),
         resolve_sem: Arc::new(Semaphore::new(3)),
     };
 
-    sync_ui_and_overlay(&queue, &overlay_state, &ui_tx, None);
+    sync_ui_and_overlay(&queue, &live, &ui_tx, None);
 
     // Recover pending UNFULFILLED redemptions created right before bot start (both audio & clip rewards)
     for (rid_opt, with_clip) in [(reward_id.as_deref(), false), (clip_reward_id.as_deref(), true)] {
@@ -425,256 +364,30 @@ pub async fn run_twitch_bot(
         }
     }
 
-    // Spawn playback task with live mpv JSON IPC
-    let playback_task = {
-        let queue = Arc::clone(&queue);
-        let queue_path = queue_path.clone();
-        let wake_player = Arc::clone(&wake_player);
-        let mpv_ctrl_slot = Arc::clone(&mpv_ctrl_slot);
-        let live_volume = Arc::clone(&live_volume);
-        let clip_enabled = Arc::clone(&clip_enabled);
-        let clip_hub = Arc::clone(&clip_hub);
-        let arbiter = Arc::clone(&arbiter);
-        let api = Arc::clone(&api);
-        let auth = Arc::clone(&auth);
-        let manageable_rewards = Arc::clone(&manageable_rewards);
-        let active_redemption_id = Arc::clone(&active_redemption_id);
-        let overlay_state = Arc::clone(&overlay_state);
-        let ui_tx = ui_tx.clone();
-        let bdir = bin_dir(&config_dir);
-        let yt_dlp_path = yt_dlp_path.clone();
-        let effective_proxy = effective_proxy.clone();
-        let broadcaster_id = broadcaster_id.clone();
-        let live_twitch = Arc::clone(&live_twitch);
-        let live_network = Arc::clone(&live_network);
-
-        tokio::spawn(async move {
-            let mut holding_lease = false;
-
-            loop {
-                let next_track = {
-                    let mut q = queue.lock().unwrap();
-                    let next = q.pop_next();
-                    *active_redemption_id.lock().unwrap() = next
-                        .as_ref()
-                        .filter(|t| !t.redemption_id.is_empty())
-                        .map(|t| t.redemption_id.clone());
-                    next
-                };
-                let Some(track) = next_track else {
-                    if holding_lease {
-                        tokio::select! {
-                            _ = &mut play_stop_rx => {
-                                arbiter.release(AudioLease::TwitchPlayer).await;
-                                let still_paused = arbiter.is_paused_by_us().await;
-                                overlay_state.lock().unwrap().paused_by_bot = still_paused;
-                                let _ = ui_tx.send(BotUiUpdate::BackgroundPaused(still_paused));
-                                break;
-                            }
-                            _ = tokio::time::sleep(Duration::from_secs(2)) => {}
-                        }
-                        if !queue.lock().unwrap().is_empty() {
-                            continue;
-                        }
-                        arbiter.release(AudioLease::TwitchPlayer).await;
-                        holding_lease = false;
-                        let still_paused = arbiter.is_paused_by_us().await;
-                        overlay_state.lock().unwrap().paused_by_bot = still_paused;
-                        let _ = ui_tx.send(BotUiUpdate::BackgroundPaused(still_paused));
-                        sync_ui_and_overlay(&queue, &overlay_state, &ui_tx, None);
-                    }
-
-                    tokio::select! {
-                        _ = &mut play_stop_rx => break,
-                        _ = wake_player.notified() => continue,
-                    }
-                };
-
-                queue.lock().unwrap().save(&queue_path);
-
-                // Deterministically acquire background pause lease via centralized arbiter
-                if !holding_lease && arbiter.acquire(AudioLease::TwitchPlayer).await {
-                    holding_lease = true;
-                    overlay_state.lock().unwrap().paused_by_bot = true;
-                    let _ = ui_tx.send(BotUiUpdate::BackgroundPaused(true));
-                }
-
-                sync_ui_and_overlay(
-                    &queue,
-                    &overlay_state,
-                    &ui_tx,
-                    Some(TrackSummary {
-                        title: track.title.clone(),
-                        url: track.url.clone(),
-                        requester: track.requester_name.clone(),
-                        provider: track.provider.clone(),
-                        duration_seconds: track.duration_seconds,
-                        with_clip: track.with_clip,
-                    }),
-                );
-
-                let announce_start = live_twitch.lock().unwrap().announce_in_chat;
-
-                if announce_start {
-                    api.send_chat_message(
-                        &auth,
-                        &broadcaster_id,
-                        &broadcaster_id,
-                        &format!(
-                            "▶ Сейчас играет: {} (заказ от {})",
-                            track.title, track.requester_name
-                        ),
-                    )
-                    .await;
-                }
-
-                let (mpv_tx, mpv_rx) = mpsc::unbounded_channel::<MpvControl>();
-                let (prog_tx, mut prog_rx) = mpsc::unbounded_channel::<PlaybackProgress>();
-                *mpv_ctrl_slot.lock().unwrap() = Some(mpv_tx.clone());
-
-                // Forward live IPC progress to OverlayState & Slint UI
-                let prog_overlay = Arc::clone(&overlay_state);
-                let prog_ui = ui_tx.clone();
-                let fallback_dur = track.duration_seconds;
-                let prog_task = tokio::spawn(async move {
-                    while let Some(p) = prog_rx.recv().await {
-                        let dur = p.duration_seconds.or(fallback_dur);
-                        {
-                            let mut snap = prog_overlay.lock().unwrap();
-                            snap.elapsed_seconds = p.elapsed_seconds;
-                            snap.player_paused = p.paused;
-                            if let Some(ref mut np) = snap.now_playing && dur.is_some() {
-                                np.duration_seconds = dur;
-                            }
-                        }
-                        let _ = prog_ui.send(BotUiUpdate::Progress {
-                            elapsed_sec: p.elapsed_seconds,
-                            duration_sec: dur,
-                            paused: p.paused,
-                        });
-                    }
-                });
-
-                let (cookies_browser, force_ipv4) = {
-                    let net = live_network.lock().unwrap();
-                    (net.cookies_browser.clone(), net.force_ipv4)
-                };
-
-                let play_opts = PlayOptions {
-                    mpv_path: &mpv_path,
-                    yt_dlp_path: &yt_dlp_path,
-                    bin_dir: &bdir,
-                    url: &track.url,
-                    title: &track.title,
-                    requires_proxy: track.requires_proxy,
-                    proxy_url: effective_proxy.as_deref(),
-                    force_ipv4,
-                    cookies_browser: (!cookies_browser.is_empty())
-                        .then_some(cookies_browser.as_str()),
-                    volume: live_volume.load(Ordering::Relaxed),
-                };
-
-                let can_manage = !track.reward_id.is_empty()
-                    && manageable_rewards.lock().unwrap().contains(&track.reward_id);
-
-                let result = tokio::select! {
-                    _ = &mut play_stop_rx => {
-                        let _ = mpv_tx.send(MpvControl::Skip);
-                        clip_hub.lock().unwrap().clear_any();
-                        let elapsed = overlay_state.lock().unwrap().elapsed_seconds;
-                        if can_manage && !track.redemption_id.is_empty() && elapsed >= 15 {
-                            let _ = tokio::time::timeout(
-                                Duration::from_secs(2),
-                                api.update_redemption(
-                                    &auth,
-                                    &broadcaster_id,
-                                    &track.reward_id,
-                                    &track.redemption_id,
-                                    "FULFILLED",
-                                ),
-                            )
-                            .await;
-                        }
-                        if holding_lease {
-                            arbiter.release(AudioLease::TwitchPlayer).await;
-                        }
-                        let still_paused = arbiter.is_paused_by_us().await;
-                        overlay_state.lock().unwrap().paused_by_bot = still_paused;
-                        let _ = ui_tx.send(BotUiUpdate::BackgroundPaused(still_paused));
-                        *active_redemption_id.lock().unwrap() = None;
-                        prog_task.abort();
-                        break;
-                    }
-                    res = play_track_with_optional_clip(
-                        &play_opts,
-                        track.with_clip,
-                        &clip_enabled,
-                        &clip_hub,
-                        mpv_rx,
-                        prog_tx,
-                    ) => res,
-                };
-
-                *mpv_ctrl_slot.lock().unwrap() = None;
-                *active_redemption_id.lock().unwrap() = None;
-                prog_task.abort();
-
-                let _ = ui_tx.send(BotUiUpdate::Progress {
-                    elapsed_sec: 0,
-                    duration_sec: None,
-                    paused: false,
-                });
-
-                match result {
-                    Ok(PlayOutcome::Finished | PlayOutcome::Skipped) => {
-                        if can_manage && !track.redemption_id.is_empty() {
-                            let _ = api
-                                .update_redemption(
-                                    &auth,
-                                    &broadcaster_id,
-                                    &track.reward_id,
-                                    &track.redemption_id,
-                                    "FULFILLED",
-                                )
-                                .await;
-                        }
-                    }
-                    Err(err) => {
-                        warn!("Ошибка воспроизведения '{}': {err}", track.title);
-                        let (announce_err, auto_refund) = {
-                            let tc = live_twitch.lock().unwrap();
-                            (tc.announce_in_chat, tc.auto_refund_on_error)
-                        };
-                        if can_manage && auto_refund && !track.redemption_id.is_empty() {
-                            let _ = api
-                                .update_redemption(
-                                    &auth,
-                                    &broadcaster_id,
-                                    &track.reward_id,
-                                    &track.redemption_id,
-                                    "CANCELED",
-                                )
-                                .await;
-                        }
-                        if announce_err {
-                            api.send_chat_message(
-                                &auth,
-                                &broadcaster_id,
-                                &broadcaster_id,
-                                &format!(
-                                    "↩ @{}, не удалось проиграть трек: {err}",
-                                    track.requester_name
-                                ),
-                            )
-                            .await;
-                        }
-                    }
-                }
-
-                sync_ui_and_overlay(&queue, &overlay_state, &ui_tx, None);
-            }
-        })
-    };
+    let playback_task = spawn_playback_task(
+        Arc::clone(&queue),
+        queue_path.clone(),
+        Arc::clone(&wake_player),
+        Arc::clone(&mpv_ctrl_slot),
+        Arc::clone(&live_volume),
+        Arc::clone(&clip_enabled),
+        Arc::clone(&clip_hub),
+        Arc::clone(&arbiter),
+        Arc::clone(&api),
+        Arc::clone(&auth),
+        Arc::clone(&manageable_rewards),
+        Arc::clone(&active_redemption_id),
+        Arc::clone(&live),
+        ui_tx.clone(),
+        bin_dir(&config_dir),
+        yt_dlp_path,
+        mpv_path,
+        effective_proxy,
+        broadcaster_id.clone(),
+        Arc::clone(&live_twitch),
+        Arc::clone(&live_network),
+        play_stop_rx,
+    );
 
     if !queue.lock().unwrap().is_empty() {
         wake_player.notify_one();
@@ -765,8 +478,8 @@ pub async fn run_twitch_bot(
                                         .await;
                                 });
                             }
-                            let np = overlay_state.lock().unwrap().now_playing.clone();
-                            sync_ui_and_overlay(&queue, &overlay_state, &ui_tx, np);
+                            let np = live.read().now_playing;
+                            sync_ui_and_overlay(&queue, &live, &ui_tx, np);
                         }
                     }
                     ControlCommand::ClearQueue => {
@@ -793,8 +506,8 @@ pub async fn run_twitch_bot(
                                 }
                             });
                         }
-                        let np = overlay_state.lock().unwrap().now_playing.clone();
-                        sync_ui_and_overlay(&queue, &overlay_state, &ui_tx, np);
+                        let np = live.read().now_playing;
+                        sync_ui_and_overlay(&queue, &live, &ui_tx, np);
                     }
                     ControlCommand::AddManual(query) => {
                         let ctx = req_ctx.clone();
@@ -815,20 +528,51 @@ pub async fn run_twitch_bot(
                         });
                     }
                     ControlCommand::BanCurrent => {
-                        let url_opt = overlay_state
-                            .lock()
-                            .unwrap()
-                            .now_playing
-                            .as_ref()
-                            .map(|t| t.url.clone());
+                        let url_opt = live.read().now_playing.map(|t| t.url);
                         if let Some(url) = url_opt {
-                            let mut q = queue.lock().unwrap();
-                            q.ban_url(url);
-                            q.save_bans(&ban_path);
+                            let bans = {
+                                let mut q = queue.lock().unwrap();
+                                q.ban_url(url);
+                                q.save_bans(&ban_path);
+                                q.banned_urls_sorted()
+                            };
+                            let _ = ui_tx.send(BotUiUpdate::BanListChanged(bans));
                         }
                         if let Some(ref tx) = *mpv_ctrl_slot.lock().unwrap() {
                             let _ = tx.send(MpvControl::Skip);
                         }
+                    }
+                    ControlCommand::BanUrl(raw) => {
+                        let normalized = parse_request_input(&raw, false)
+                            .map(|p| p.target)
+                            .unwrap_or_else(|_| raw.trim().to_string());
+                        if !normalized.is_empty() {
+                            let bans = {
+                                let mut q = queue.lock().unwrap();
+                                q.ban_url(normalized);
+                                q.save_bans(&ban_path);
+                                q.banned_urls_sorted()
+                            };
+                            let _ = ui_tx.send(BotUiUpdate::BanListChanged(bans));
+                        }
+                    }
+                    ControlCommand::UnbanUrl(url) => {
+                        let bans = {
+                            let mut q = queue.lock().unwrap();
+                            q.unban_url(&url);
+                            q.save_bans(&ban_path);
+                            q.banned_urls_sorted()
+                        };
+                        let _ = ui_tx.send(BotUiUpdate::BanListChanged(bans));
+                    }
+                    ControlCommand::ClearBans => {
+                        let bans = {
+                            let mut q = queue.lock().unwrap();
+                            q.clear_bans();
+                            q.save_bans(&ban_path);
+                            q.banned_urls_sorted()
+                        };
+                        let _ = ui_tx.send(BotUiUpdate::BanListChanged(bans));
                     }
                     ControlCommand::SyncReward {
                         title,
@@ -987,7 +731,6 @@ pub async fn run_twitch_bot(
 
                         *target_slot = Some(new_rid.clone());
 
-                        // Ensure channel-level redemption subscription is active if enabled later
                         if !redemptions_subscribed
                             && let Some(ref sid) = current_session_id
                             && api
@@ -1270,8 +1013,6 @@ pub async fn run_twitch_bot(
                         if !is_reconnect {
                             redemptions_subscribed = false;
                             if live_twitch.lock().unwrap().enable_channel_points {
-                                // Subscribe at channel level so changing/recreating rewards in UI
-                                // never drops or requires re-registering the EventSub subscription.
                                 match api
                                     .create_eventsub_subscription(
                                         &auth,
@@ -1389,7 +1130,7 @@ pub async fn run_twitch_bot(
                                 if !live_twitch.lock().unwrap().announce_in_chat {
                                     continue;
                                 }
-                                let reply = match overlay_state.lock().unwrap().now_playing.clone() {
+                                let reply = match live.read().now_playing {
                                     Some(t) => format!("🎵 Сейчас играет: {} (заказал {})", t.title, t.requester),
                                     None => "Сейчас играет фоновая музыка.".to_string(),
                                 };
@@ -1476,426 +1217,14 @@ pub async fn run_twitch_bot(
     if let Some(p) = split_proxy {
         p.stop();
     }
-    {
-        let still_paused = arbiter.is_paused_by_us().await;
-        let mut snap = overlay_state.lock().unwrap();
+    let still_paused = arbiter.is_paused_by_us().await;
+    live.update(|snap| {
         snap.bot_running = false;
         snap.now_playing = None;
         snap.paused_by_bot = still_paused;
         snap.player_paused = false;
         snap.elapsed_seconds = 0;
-    }
+    });
     let _ = ui_tx.send(BotUiUpdate::Running(false));
     let _ = ui_tx.send(BotUiUpdate::Status("Бот остановлен (награда на паузе)".into()));
-}
-
-/// Route playback to either OBS Browser Source `/clip` (video + audio via `<video>`) when
-/// the track was ordered `with_clip`, `clip_enabled` is ON, and OBS `/clip` has an active
-/// heartbeat; otherwise play audio-only via headless `mpv`.
-/// Automatically falls back to `mpv` if no progressive stream is available or if CEF fails to start.
-async fn play_track_with_optional_clip(
-    opts: &PlayOptions<'_>,
-    with_clip: bool,
-    clip_enabled: &AtomicBool,
-    clip_hub: &Mutex<ClipHub>,
-    mut ctrl_rx: mpsc::UnboundedReceiver<MpvControl>,
-    progress_tx: mpsc::UnboundedSender<PlaybackProgress>,
-) -> Result<PlayOutcome, String> {
-    let want_clip = with_clip && clip_enabled.load(Ordering::Relaxed);
-    let obs_ready = want_clip && clip_hub.lock().unwrap().is_client_connected();
-
-    if obs_ready {
-        let resolve_opts = ResolveOptions {
-            yt_dlp_path: opts.yt_dlp_path,
-            bin_dir: opts.bin_dir,
-            proxy_url: opts.proxy_url,
-            force_ipv4: opts.force_ipv4,
-            cookies_browser: opts.cookies_browser,
-            timeout_secs: 20,
-        };
-
-        match resolve_clip_stream(opts.url, opts.requires_proxy, &resolve_opts).await {
-            Ok(stream) => {
-                match play_via_cef_clip(
-                    opts,
-                    stream,
-                    clip_enabled,
-                    clip_hub,
-                    &mut ctrl_rx,
-                    &progress_tx,
-                )
-                .await
-                {
-                    Ok(outcome) => return Ok(outcome),
-                    Err((cef_err, started_playing)) => {
-                        if started_playing {
-                            return Err(cef_err);
-                        }
-                        warn!(
-                            "OBS /clip не смог запустить '{}' ({cef_err}) — проигрываю через mpv",
-                            opts.title
-                        );
-                    }
-                }
-            }
-            Err(err) => {
-                warn!(
-                    "Видеопоток для '{}' недоступен ({err}) — проигрываю через mpv",
-                    opts.title
-                );
-            }
-        }
-    } else if want_clip {
-        info!(
-            "Режим клипа включён, но /clip в OBS не открыт — проигрываю '{}' через mpv",
-            opts.title
-        );
-    }
-
-    play_track(opts, ctrl_rx, progress_tx).await
-}
-
-/// Drive playback of a single track inside OBS Browser Source `/clip` (video + audio, no `mpv`).
-/// Returns `Err((reason, started_playing))` so startup failures can seamlessly fall back to `mpv`.
-async fn play_via_cef_clip(
-    opts: &PlayOptions<'_>,
-    stream: ResolvedClipStream,
-    clip_enabled: &AtomicBool,
-    clip_hub: &Mutex<ClipHub>,
-    ctrl_rx: &mut mpsc::UnboundedReceiver<MpvControl>,
-    progress_tx: &mpsc::UnboundedSender<PlaybackProgress>,
-) -> Result<PlayOutcome, (String, bool)> {
-    let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
-    let proxy_for_stream = opts
-        .requires_proxy
-        .then_some(opts.proxy_url)
-        .flatten()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string);
-
-    let seq = clip_hub.lock().unwrap().start_clip(
-        stream.stream_url,
-        stream.headers,
-        stream.content_type,
-        proxy_for_stream,
-        opts.volume,
-        ev_tx,
-    );
-
-    info!("OBS /clip старт (#{seq}): '{}' ({})", opts.title, opts.url);
-
-    let mut started_playing = false;
-    let mut disconnected_ticks = 0u32;
-    let mut start_wait_ticks = 0u32;
-    let mut watchdog = tokio::time::interval(Duration::from_secs(1));
-
-    let outcome = loop {
-        tokio::select! {
-            maybe_ctrl = ctrl_rx.recv() => {
-                match maybe_ctrl {
-                    Some(MpvControl::Skip) | None => {
-                        info!("OBS /clip пропущен (#{seq}): '{}'", opts.title);
-                        break Ok(PlayOutcome::Skipped);
-                    }
-                    Some(MpvControl::TogglePause) => {
-                        let mut hub = clip_hub.lock().unwrap();
-                        hub.desired_paused = !hub.desired_paused;
-                    }
-                    Some(MpvControl::SetVolume(v)) => {
-                        let mut hub = clip_hub.lock().unwrap();
-                        hub.desired_volume = v.clamp(5, 100);
-                    }
-                }
-            }
-            maybe_ev = ev_rx.recv() => {
-                let Some(ev) = maybe_ev else {
-                    break Ok(PlayOutcome::Skipped);
-                };
-                match ev {
-                    ClipEvent::Progress {
-                        seq: ev_seq,
-                        elapsed_seconds,
-                        duration_seconds,
-                        paused,
-                    } if ev_seq == seq => {
-                        if elapsed_seconds > 0 || duration_seconds.is_some() {
-                            started_playing = true;
-                        }
-                        let _ = progress_tx.send(PlaybackProgress {
-                            elapsed_seconds,
-                            duration_seconds,
-                            paused,
-                        });
-                    }
-                    ClipEvent::Ended { seq: ev_seq } if ev_seq == seq => {
-                        info!("OBS /clip завершил трек (#{seq}): '{}'", opts.title);
-                        break Ok(PlayOutcome::Finished);
-                    }
-                    ClipEvent::Error {
-                        seq: ev_seq,
-                        message,
-                    } if ev_seq == seq => {
-                        warn!("OBS /clip ошибка (#{seq}) для '{}': {message}", opts.title);
-                        break Err((message, started_playing));
-                    }
-                    _ => {}
-                }
-            }
-            _ = watchdog.tick() => {
-                if !clip_enabled.load(Ordering::Relaxed) {
-                    info!("Режим клипа выключен во время трека (#{seq}) — останавливаю клип");
-                    break Ok(PlayOutcome::Skipped);
-                }
-                let connected = clip_hub.lock().unwrap().is_client_connected();
-                if !connected {
-                    disconnected_ticks += 1;
-                    if disconnected_ticks >= 8 {
-                        warn!("OBS /clip отключился во время воспроизведения (#{seq})");
-                        break Err(("OBS Browser Source /clip был закрыт".to_string(), started_playing));
-                    }
-                } else {
-                    disconnected_ticks = 0;
-                }
-                if !started_playing {
-                    start_wait_ticks += 1;
-                    if start_wait_ticks >= 18 {
-                        warn!("OBS /clip не начал воспроизведение за 18с (#{seq})");
-                        break Err(("Таймаут старта видео в OBS /clip".to_string(), false));
-                    }
-                }
-            }
-        }
-    };
-
-    clip_hub.lock().unwrap().clear_clip(seq);
-    outcome
-}
-
-fn sync_ui_and_overlay(
-    queue: &Mutex<RequestQueue>,
-    overlay_state: &Mutex<LiveSnapshot>,
-    ui_tx: &mpsc::UnboundedSender<BotUiUpdate>,
-    now_playing: Option<TrackSummary>,
-) {
-    let items: Vec<TrackSummary> = queue
-        .lock()
-        .unwrap()
-        .items()
-        .iter()
-        .map(|t| TrackSummary {
-            title: t.title.clone(),
-            url: t.url.clone(),
-            requester: t.requester_name.clone(),
-            provider: t.provider.clone(),
-            duration_seconds: t.duration_seconds,
-            with_clip: t.with_clip,
-        })
-        .collect();
-
-    let queue_lines: Vec<String> = items
-        .iter()
-        .enumerate()
-        .map(|(i, t)| {
-            let tag = if t.with_clip { "Клип · " } else { "" };
-            format!("#{:02}  {}{} — @{}", i + 1, tag, t.title, t.requester)
-        })
-        .collect();
-
-    let np_text = now_playing
-        .as_ref()
-        .map(|t| {
-            let tag = if t.with_clip { "Клип · " } else { "" };
-            format!("{} — @{} · {}{}", t.title, t.requester, tag, t.provider)
-        })
-        .unwrap_or_else(|| "Ничего не играет".to_string());
-
-    {
-        let mut snap = overlay_state.lock().unwrap();
-        snap.now_playing = now_playing;
-        snap.queue = items;
-        if snap.now_playing.is_none() {
-            snap.elapsed_seconds = 0;
-            snap.player_paused = false;
-        }
-    }
-    let _ = ui_tx.send(BotUiUpdate::QueueChanged {
-        now_playing: np_text,
-        queue_lines,
-    });
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn handle_song_request(
-    ctx: RequestContext,
-    user_id: String,
-    user_name: String,
-    input: String,
-    redemption_id: String,
-    reward_id: String,
-    with_clip: bool,
-    is_manual_streamer: bool,
-    bypass_limits: bool,
-) {
-    let _permit = match ctx.resolve_sem.acquire().await {
-        Ok(p) => p,
-        Err(_) => return,
-    };
-
-    let refund_or_reply = |reason: String| {
-        let ctx = ctx.clone();
-        let red_id = redemption_id.clone();
-        let rew_id = reward_id.clone();
-        let uname = user_name.clone();
-        async move {
-            if is_manual_streamer {
-                let _ = ctx
-                    .ui_tx
-                    .send(BotUiUpdate::Status(format!("Не удалось добавить: {reason}")));
-                return;
-            }
-            let (auto_refund, announce) = {
-                let tc = ctx.live_twitch.lock().unwrap();
-                (tc.auto_refund_on_error, tc.announce_in_chat)
-            };
-            let can_manage = !rew_id.is_empty()
-                && ctx.manageable_rewards.lock().unwrap().contains(&rew_id);
-            if can_manage && auto_refund && !red_id.is_empty() {
-                let _ = ctx
-                    .api
-                    .update_redemption(&ctx.auth, &ctx.broadcaster_id, &rew_id, &red_id, "CANCELED")
-                    .await;
-            }
-            if announce {
-                let prefix = if can_manage && !red_id.is_empty() && auto_refund {
-                    "↩ Баллы возвращены: "
-                } else {
-                    "✗ "
-                };
-                ctx.api
-                    .send_chat_message(
-                        &ctx.auth,
-                        &ctx.broadcaster_id,
-                        &ctx.broadcaster_id,
-                        &format!("@{uname}, {prefix}{reason}"),
-                    )
-                    .await;
-            }
-        }
-    };
-
-    let (allow_search, max_secs) = {
-        let tc = ctx.live_twitch.lock().unwrap();
-        (tc.allow_text_search, tc.max_track_seconds)
-    };
-
-    let parsed = match parse_request_input(&input, allow_search || is_manual_streamer || bypass_limits) {
-        Ok(p) => p,
-        Err(reason) => {
-            refund_or_reply(reason).await;
-            return;
-        }
-    };
-
-    if !is_manual_streamer && !bypass_limits {
-        let check = ctx.queue.lock().unwrap().can_add(&user_id, &parsed.target);
-        if let Err(reason) = check {
-            refund_or_reply(reason).await;
-            return;
-        }
-    }
-
-    let (force_ipv4, cookies_browser) = {
-        let net = ctx.live_network.lock().unwrap();
-        (net.force_ipv4, net.cookies_browser.clone())
-    };
-    let opts = ResolveOptions {
-        yt_dlp_path: &ctx.yt_dlp_path,
-        bin_dir: &ctx.bin_dir,
-        proxy_url: ctx.effective_proxy.as_deref(),
-        force_ipv4,
-        cookies_browser: (!cookies_browser.is_empty()).then_some(cookies_browser.as_str()),
-        timeout_secs: 25,
-    };
-
-    let resolved = match resolve_track(&parsed, &opts).await {
-        Ok(t) => t,
-        Err(reason) => {
-            refund_or_reply(reason).await;
-            return;
-        }
-    };
-
-    // Post-resolve ban + dedup check on canonical resolved URL (catches duplicate text searches too!)
-    if !is_manual_streamer && !bypass_limits {
-        let post_check = ctx.queue.lock().unwrap().check_resolved_url(&resolved.url);
-        if let Err(reason) = post_check {
-            refund_or_reply(reason).await;
-            return;
-        }
-
-        if max_secs > 0
-            && let Some(dur) = resolved.duration_seconds
-            && dur > max_secs
-        {
-            refund_or_reply(format!(
-                "Трек слишком длинный ({} мин, лимит {} мин).",
-                dur / 60,
-                max_secs / 60
-            ))
-            .await;
-            return;
-        }
-    }
-
-    let push_res = {
-        let mut q = ctx.queue.lock().unwrap();
-        let res = q.try_push_checked(
-            QueuedTrack {
-                title: resolved.title.clone(),
-                url: resolved.url,
-                duration_seconds: resolved.duration_seconds,
-                provider: resolved.provider.label().to_string(),
-                requires_proxy: resolved.provider.requires_proxy(),
-                requester_id: user_id,
-                requester_name: user_name.clone(),
-                redemption_id: redemption_id.clone(),
-                reward_id: reward_id.clone(),
-                redeemed_at: now_unix(),
-                with_clip,
-            },
-            is_manual_streamer || bypass_limits,
-        );
-        if res.is_ok() {
-            q.save(&ctx.queue_path);
-        }
-        res
-    };
-    let pos = match push_res {
-        Ok(pos) => pos,
-        Err(reason) => {
-            refund_or_reply(reason).await;
-            return;
-        }
-    };
-
-    let np = ctx.overlay_state.lock().unwrap().now_playing.clone();
-    sync_ui_and_overlay(&ctx.queue, &ctx.overlay_state, &ctx.ui_tx, np);
-    ctx.wake_player.notify_one();
-
-    if !is_manual_streamer && ctx.live_twitch.lock().unwrap().announce_in_chat {
-        let kind_tag = if with_clip { " [клип]" } else { "" };
-        ctx.api
-            .send_chat_message(
-                &ctx.auth,
-                &ctx.broadcaster_id,
-                &ctx.broadcaster_id,
-                &format!(
-                    "✅ {user_name} заказал{kind_tag}: {} ({}, позиция #{pos})",
-                    resolved.title,
-                    resolved.provider.label()
-                ),
-            )
-            .await;
-    }
 }

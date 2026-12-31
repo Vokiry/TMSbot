@@ -2,7 +2,8 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-mod bot_runner;
+mod app;
+mod bot;
 mod config;
 mod logging;
 mod media;
@@ -12,27 +13,32 @@ mod state;
 mod triggers;
 mod web;
 
-use crate::bot_runner::{run_twitch_bot, BotUiUpdate};
+use crate::app::icon::{
+    build_tray_icon_image, cookie_browser_to_index, format_mmss, COOKIE_BROWSERS,
+};
+use crate::app::instance::{
+    focus_existing_instance, notify_already_running, SingleInstanceLock,
+};
+use crate::app::updater::{check_for_updates, RELEASES_PAGE_URL};
+use crate::bot::{run_twitch_bot, BotUiUpdate};
 use crate::config::{AppConfig, YoutubeTransportMode};
 use crate::logging::{RotatingFileWriter, DEFAULT_MAX_LOG_BYTES};
 use crate::media::arbiter::{AudioLease, BackgroundAudioArbiter};
 use crate::media::{MediaController, PlayerSession};
 use crate::player::bins::{check_engine_status, download_or_update_engine};
+use crate::player::queue::{load_ban_list, save_ban_list};
+use crate::player::resolver::parse_request_input;
 use crate::state::{PauseAction, PauseGuard};
 use crate::triggers::obs_ws::{run_obs_session, ObsEvent};
 use crate::triggers::twitch::api::{CustomReward, TwitchApi, DEFAULT_REWARD_PROMPT};
 use crate::triggers::twitch::auth::{effective_client_id, PkceAuthSession, TwitchAuth};
 use crate::triggers::twitch::{normalize_clip_command, normalize_command, normalize_login};
 use crate::web::{
-    start_web_server, ClipHub, ControlCommand, LiveSnapshot, PendingOAuthSlot, WebState,
+    start_web_server, ClipHub, ControlCommand, PendingOAuthSlot, SharedLiveState, WebState,
 };
 
-use slint::{
-    CloseRequestResponse, ComponentHandle, Image, ModelRc, Rgba8Pixel, SharedPixelBuffer,
-    SharedString, VecModel,
-};
+use slint::{CloseRequestResponse, ComponentHandle, ModelRc, SharedString, VecModel};
 use std::collections::HashMap;
-use std::fs::OpenOptions;
 use std::path::Path;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -44,13 +50,13 @@ use tracing_subscriber::fmt::writer::MakeWriterExt;
 
 slint::include_modules!();
 
-const COOKIE_BROWSERS: &[&str] = &["", "chrome", "edge", "firefox", "yandex"];
-
 struct SharedRuntime {
     config: AppConfig,
     players: Vec<PlayerSession>,
     obs_sources: Vec<String>,
     channel_rewards: Vec<CustomReward>,
+    banned_urls: Vec<String>,
+    update_release_url: Option<String>,
     obs_stop_tx: Option<oneshot::Sender<()>>,
     bot_stop_tx: Option<oneshot::Sender<()>>,
     bot_task: Option<tokio::task::JoinHandle<()>>,
@@ -80,68 +86,6 @@ fn build_reward_rows(
         .collect()
 }
 
-fn format_mmss(sec: u64) -> String {
-    format!("{:02}:{:02}", sec / 60, sec % 60)
-}
-
-/// Generate a crisp 32x32 studio graphite tray/window icon (rounded matte tile + clean play glyph).
-fn build_tray_icon_image() -> Image {
-    const SIZE: u32 = 32;
-    let mut buf = SharedPixelBuffer::<Rgba8Pixel>::new(SIZE, SIZE);
-    let pixels = buf.make_mut_slice();
-
-    let surface = Rgba8Pixel::new(0x14, 0x15, 0x18, 0xFF);
-    let border = Rgba8Pixel::new(0x2E, 0x31, 0x38, 0xFF);
-    let accent = Rgba8Pixel::new(0x67, 0xD5, 0xE8, 0xFF);
-    let transparent = Rgba8Pixel::new(0, 0, 0, 0);
-
-    for y in 0..SIZE {
-        for x in 0..SIZE {
-            let idx = (y * SIZE + x) as usize;
-            let dx = if x < 6 {
-                6.0 - x as f32
-            } else if x > SIZE - 7 {
-                x as f32 - (SIZE - 7) as f32
-            } else {
-                0.0
-            };
-            let dy = if y < 6 {
-                6.0 - y as f32
-            } else if y > SIZE - 7 {
-                y as f32 - (SIZE - 7) as f32
-            } else {
-                0.0
-            };
-            let dist = (dx * dx + dy * dy).sqrt();
-
-            if !(2..SIZE - 2).contains(&x) || !(2..SIZE - 2).contains(&y) || dist > 4.5 {
-                pixels[idx] = transparent;
-                continue;
-            }
-
-            if x == 2 || x == SIZE - 3 || y == 2 || y == SIZE - 3 || dist > 3.5 {
-                pixels[idx] = border;
-                continue;
-            }
-
-            let px = x as f32;
-            let py = y as f32;
-            let in_play =
-                (11.5..=22.5).contains(&px) && (py - 16.0).abs() <= (22.5 - px) * 0.62;
-            pixels[idx] = if in_play { accent } else { surface };
-        }
-    }
-
-    Image::from_rgba8(buf)
-}
-
-fn cookie_browser_to_index(name: &str) -> i32 {
-    COOKIE_BROWSERS
-        .iter()
-        .position(|b| b.eq_ignore_ascii_case(name.trim()))
-        .unwrap_or(0) as i32
-}
-
 /// Gracefully signal OBS & Bot tasks to stop, flush config, and wait briefly for Twitch reward auto-pause cleanup.
 fn graceful_shutdown(
     rt: &tokio::runtime::Runtime,
@@ -168,117 +112,12 @@ fn graceful_shutdown(
     }
 }
 
-/// Check whether another TMSbot instance is already listening on `127.0.0.1:port`.
-/// If found, sends `POST /api/focus` so the existing window pops back from the tray/taskbar.
-fn focus_existing_instance(rt: &tokio::runtime::Runtime, port: u16) -> bool {
-    rt.block_on(async move {
-        let client = reqwest::Client::builder()
-            .no_proxy()
-            .timeout(Duration::from_millis(450))
-            .build()
-            .ok()?;
-        let resp = client
-            .get(format!("http://127.0.0.1:{port}/api/ping"))
-            .send()
-            .await
-            .ok()?;
-        if !resp.status().is_success() {
-            return None;
-        }
-        let body: serde_json::Value = resp.json().await.ok()?;
-        if body.get("app").and_then(|v| v.as_str()) == Some("tmsbot") {
-            let _ = client
-                .post(format!("http://127.0.0.1:{port}/api/focus"))
-                .send()
-                .await;
-            Some(())
-        } else {
-            None
-        }
-    })
-    .is_some()
-}
-
-/// Notify the user that TMSbot is already open (hidden in tray or minimized) before exiting.
-fn notify_already_running() {
-    #[cfg(windows)]
-    {
-        use windows::core::PCWSTR;
-        use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONINFORMATION, MB_OK};
-
-        let title: Vec<u16> = "TMSbot\0".encode_utf16().collect();
-        let body: Vec<u16> = "TMSbot уже запущен.\n\nОкно программы восстановлено (проверьте системный трей или панель задач).\0"
-            .encode_utf16()
-            .collect();
-        unsafe {
-            MessageBoxW(
-                None,
-                PCWSTR(body.as_ptr()),
-                PCWSTR(title.as_ptr()),
-                MB_OK | MB_ICONINFORMATION,
-            );
-        }
-    }
-
-    #[cfg(not(windows))]
-    {
-        warn!("TMSbot уже запущен — отправлен сигнал восстановления окна в открытую копию.");
-        let _ = std::process::Command::new("notify-send")
-            .args([
-                "TMSbot",
-                "TMSbot уже запущен — окно восстановлено из трея/свёрнутого состояния.",
-            ])
-            .status();
-    }
-}
-
-/// Atomic OS-backed single-instance lock (`flock` on Unix, `LockFileEx` on Windows).
-/// Automatically released by the OS on normal exit or crash.
-struct SingleInstanceLock {
-    _file: Option<std::fs::File>,
-}
-
-impl SingleInstanceLock {
-    fn try_acquire(lock_path: &Path) -> Option<Self> {
-        if let Some(parent) = lock_path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        let file = match OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(lock_path)
-        {
-            Ok(f) => f,
-            Err(err) => {
-                warn!(
-                    "Не удалось открыть lock-файл ({}): {err} — продолжаю без блокировки",
-                    lock_path.display()
-                );
-                return Some(Self { _file: None });
-            }
-        };
-
-        match file.try_lock() {
-            Ok(()) => Some(Self { _file: Some(file) }),
-            Err(std::fs::TryLockError::WouldBlock) => None,
-            Err(std::fs::TryLockError::Error(err)) => {
-                warn!(
-                    "Ошибка OS lock ({}): {err} — продолжаю в fail-open режиме",
-                    lock_path.display()
-                );
-                Some(Self { _file: Some(file) })
-            }
-        }
-    }
-}
-
 fn main() -> Result<(), slint::PlatformError> {
     let config_dir = AppConfig::default_config_dir();
     let config_path = AppConfig::default_config_path();
     let state_file = config_dir.join("paused_by_us.json");
     let token_path = config_dir.join("tokens.json");
+    let ban_path = config_dir.join("banned.json");
     let lock_path = config_dir.join("tmsbot.lock");
     let log_path = config_dir.join("logs").join("tmsbot.log");
 
@@ -348,11 +187,14 @@ fn main() -> Result<(), slint::PlatformError> {
         state_file,
     );
 
+    let initial_bans = load_ban_list(&ban_path);
     let shared = Arc::new(Mutex::new(SharedRuntime {
         config: cfg.clone(),
         players: Vec::new(),
         obs_sources: Vec::new(),
         channel_rewards: Vec::new(),
+        banned_urls: initial_bans.clone(),
+        update_release_url: None,
         obs_stop_tx: None,
         bot_stop_tx: None,
         bot_task: None,
@@ -361,8 +203,8 @@ fn main() -> Result<(), slint::PlatformError> {
         last_meter_ui_update: Instant::now() - Duration::from_secs(1),
     }));
 
-    // Local HTTP server: OAuth PKCE callback + OBS Custom Dock + Now Playing Overlay + Clip Player
-    let overlay_state = Arc::new(Mutex::new(LiveSnapshot::default()));
+    // Local HTTP server: OAuth PKCE callback + OBS Custom Dock + Now Playing Overlay + Clip Player + SSE
+    let overlay_state = Arc::new(SharedLiveState::new());
     let clip_hub = Arc::new(Mutex::new(ClipHub::new(
         cfg.twitch.clip_enabled,
         cfg.twitch.player_volume,
@@ -384,7 +226,7 @@ fn main() -> Result<(), slint::PlatformError> {
     {
         let port = cfg.http_port;
         let state = WebState {
-            snapshot: Arc::clone(&overlay_state),
+            live: Arc::clone(&overlay_state),
             clip_hub: Arc::clone(&clip_hub),
             cmd_tx: web_cmd_tx.clone(),
             focus_tx,
@@ -433,6 +275,7 @@ fn main() -> Result<(), slint::PlatformError> {
     }
 
     // Hydrate UI from saved config
+    ui.set_app_version(env!("CARGO_PKG_VERSION").into());
     ui.set_smooth_fade_enabled(cfg.media.smooth_fade);
     ui.set_minimize_to_tray(cfg.minimize_to_tray);
     ui.set_obs_host(cfg.obs.host.clone().into());
@@ -453,6 +296,14 @@ fn main() -> Result<(), slint::PlatformError> {
     ui.set_clip_reward_cost(cfg.twitch.clip_reward_cost.to_string().into());
     ui.set_max_track_min(((cfg.twitch.max_track_seconds / 60).max(1)).to_string().into());
     ui.set_user_cooldown_sec(cfg.twitch.user_cooldown_seconds.to_string().into());
+    ui.set_max_queue_size(cfg.twitch.max_queue_size.to_string().into());
+    ui.set_max_per_user(cfg.twitch.max_per_user.to_string().into());
+    ui.set_banned_items(ModelRc::from(Rc::new(VecModel::from(
+        initial_bans
+            .iter()
+            .map(|u| SharedString::from(u.as_str()))
+            .collect::<Vec<_>>(),
+    ))));
     ui.set_enable_channel_points(cfg.twitch.enable_channel_points);
     ui.set_auto_pause_reward(cfg.twitch.auto_pause_reward);
     ui.set_enable_chat_commands(cfg.twitch.enable_chat_commands);
@@ -769,7 +620,7 @@ fn main() -> Result<(), slint::PlatformError> {
                 while let Some(event) = ev_rx.recv().await {
                     match event {
                         ObsEvent::Connected { inputs } => {
-                            overlay_ev.lock().unwrap().obs_connected = true;
+                            overlay_ev.update(|snap| snap.obs_connected = true);
                             let (labels, selected_idx) = {
                                 let mut st = shared_ev.lock().unwrap();
                                 st.obs_sources = inputs.clone();
@@ -813,11 +664,10 @@ fn main() -> Result<(), slint::PlatformError> {
                             shared_ev.lock().unwrap().guard.mark_resumed_in_memory();
                             arbiter_ev.release(AudioLease::ObsWidget).await;
                             let still_paused = arbiter_ev.is_paused_by_us().await;
-                            {
-                                let mut snap = overlay_ev.lock().unwrap();
+                            overlay_ev.update(|snap| {
                                 snap.obs_connected = false;
                                 snap.paused_by_bot = still_paused;
-                            }
+                            });
                             let ui_w = ui_weak_ev.clone();
                             let tray_w = tray_weak_ev.clone();
                             let _ = slint::invoke_from_event_loop(move || {
@@ -841,11 +691,10 @@ fn main() -> Result<(), slint::PlatformError> {
                             }
                             arbiter_ev.release(AudioLease::ObsWidget).await;
                             let still_paused = arbiter_ev.is_paused_by_us().await;
-                            {
-                                let mut snap = overlay_ev.lock().unwrap();
+                            overlay_ev.update(|snap| {
                                 snap.obs_connected = false;
                                 snap.paused_by_bot = still_paused;
-                            }
+                            });
                             let ui_w = ui_weak_ev.clone();
                             let tray_w = tray_weak_ev.clone();
                             let _ = slint::invoke_from_event_loop(move || {
@@ -896,7 +745,7 @@ fn main() -> Result<(), slint::PlatformError> {
                                 PauseAction::PauseBackground => {
                                     if arbiter_ev.acquire(AudioLease::ObsWidget).await {
                                         shared_ev.lock().unwrap().guard.mark_paused_in_memory();
-                                        overlay_ev.lock().unwrap().paused_by_bot = true;
+                                        overlay_ev.update(|snap| snap.paused_by_bot = true);
                                         let ui_w = ui_weak_ev.clone();
                                         let tray_w = tray_weak_ev.clone();
                                         let _ = slint::invoke_from_event_loop(move || {
@@ -918,7 +767,7 @@ fn main() -> Result<(), slint::PlatformError> {
                                     let resumed = arbiter_ev.release(AudioLease::ObsWidget).await;
                                     shared_ev.lock().unwrap().guard.mark_resumed_in_memory();
                                     let still_paused = arbiter_ev.is_paused_by_us().await;
-                                    overlay_ev.lock().unwrap().paused_by_bot = still_paused;
+                                    overlay_ev.update(|snap| snap.paused_by_bot = still_paused);
                                     let status = if still_paused {
                                         "Фоновая музыка на паузе (играет заказ Twitch)"
                                     } else if resumed {
@@ -1648,6 +1497,18 @@ fn main() -> Result<(), slint::PlatformError> {
                 .trim()
                 .parse::<u64>()
                 .ok();
+            let max_queue_size = ui
+                .get_max_queue_size()
+                .trim()
+                .parse::<usize>()
+                .ok()
+                .map(|n| n.min(500));
+            let max_per_user = ui
+                .get_max_per_user()
+                .trim()
+                .parse::<usize>()
+                .ok()
+                .map(|n| n.min(100));
             let enable_cp = ui.get_enable_channel_points();
             let auto_pause_reward = ui.get_auto_pause_reward();
             let enable_chat = ui.get_enable_chat_commands();
@@ -1701,6 +1562,12 @@ fn main() -> Result<(), slint::PlatformError> {
                 }
                 if let Some(cd) = user_cooldown_seconds {
                     st.config.twitch.user_cooldown_seconds = cd;
+                }
+                if let Some(mq) = max_queue_size {
+                    st.config.twitch.max_queue_size = mq;
+                }
+                if let Some(mpu) = max_per_user {
+                    st.config.twitch.max_per_user = mpu;
                 }
                 st.config.twitch.enable_channel_points = enable_cp;
                 st.config.twitch.auto_pause_reward = auto_pause_reward;
@@ -2094,6 +1961,18 @@ fn main() -> Result<(), slint::PlatformError> {
                                 }
                             });
                         }
+                        BotUiUpdate::BanListChanged(bans) => {
+                            shared_ev.lock().unwrap().banned_urls = bans.clone();
+                            let model_items: Vec<SharedString> =
+                                bans.into_iter().map(SharedString::from).collect();
+                            let _ = slint::invoke_from_event_loop(move || {
+                                if let Some(ui) = ui_w.upgrade() {
+                                    ui.set_banned_items(ModelRc::from(Rc::new(VecModel::from(
+                                        model_items,
+                                    ))));
+                                }
+                            });
+                        }
                         BotUiUpdate::BackgroundPaused(paused) => {
                             let _ = slint::invoke_from_event_loop(move || {
                                 if let Some(ui) = ui_w.upgrade() {
@@ -2323,6 +2202,143 @@ fn main() -> Result<(), slint::PlatformError> {
         });
     }
 
+    // Ban-list management (live-synced when bot runs, persisted directly when stopped)
+    {
+        let shared = Arc::clone(&shared);
+        let ban_path = ban_path.clone();
+        let tx = web_cmd_tx.clone();
+        let ui_weak = ui.as_weak();
+        ui.on_add_ban_url(move || {
+            let Some(ui) = ui_weak.upgrade() else { return };
+            let raw = ui.get_ban_url_input().trim().to_string();
+            if raw.is_empty() {
+                return;
+            }
+            ui.set_ban_url_input("".into());
+
+            let running = shared.lock().unwrap().bot_cmd_tx.is_some();
+            if running {
+                let _ = tx.send(ControlCommand::BanUrl(raw));
+                return;
+            }
+
+            let normalized = parse_request_input(&raw, false)
+                .map(|p| p.target)
+                .unwrap_or(raw);
+            let model_items: Vec<SharedString> = {
+                let mut st = shared.lock().unwrap();
+                if !st.banned_urls.iter().any(|u| u == &normalized) {
+                    st.banned_urls.push(normalized);
+                    st.banned_urls.sort();
+                }
+                save_ban_list(&ban_path, &st.banned_urls);
+                st.banned_urls
+                    .iter()
+                    .map(|u| SharedString::from(u.as_str()))
+                    .collect()
+            };
+            ui.set_banned_items(ModelRc::from(Rc::new(VecModel::from(model_items))));
+        });
+    }
+    {
+        let shared = Arc::clone(&shared);
+        let ban_path = ban_path.clone();
+        let tx = web_cmd_tx.clone();
+        let ui_weak = ui.as_weak();
+        ui.on_remove_ban_url(move |idx| {
+            if idx < 0 {
+                return;
+            }
+            let (running, url_opt) = {
+                let st = shared.lock().unwrap();
+                (
+                    st.bot_cmd_tx.is_some(),
+                    st.banned_urls.get(idx as usize).cloned(),
+                )
+            };
+            let Some(url) = url_opt else { return };
+            if running {
+                let _ = tx.send(ControlCommand::UnbanUrl(url));
+                return;
+            }
+
+            let model_items: Vec<SharedString> = {
+                let mut st = shared.lock().unwrap();
+                st.banned_urls.retain(|u| u != &url);
+                save_ban_list(&ban_path, &st.banned_urls);
+                st.banned_urls
+                    .iter()
+                    .map(|u| SharedString::from(u.as_str()))
+                    .collect()
+            };
+            if let Some(ui) = ui_weak.upgrade() {
+                ui.set_banned_items(ModelRc::from(Rc::new(VecModel::from(model_items))));
+            }
+        });
+    }
+    {
+        let shared = Arc::clone(&shared);
+        let ban_path = ban_path.clone();
+        let tx = web_cmd_tx.clone();
+        let ui_weak = ui.as_weak();
+        ui.on_clear_ban_list(move || {
+            let running = shared.lock().unwrap().bot_cmd_tx.is_some();
+            if running {
+                let _ = tx.send(ControlCommand::ClearBans);
+                return;
+            }
+            {
+                let mut st = shared.lock().unwrap();
+                st.banned_urls.clear();
+                save_ban_list(&ban_path, &st.banned_urls);
+            }
+            if let Some(ui) = ui_weak.upgrade() {
+                ui.set_banned_items(ModelRc::from(Rc::new(VecModel::from(
+                    Vec::<SharedString>::new(),
+                ))));
+            }
+        });
+    }
+
+    // Open GitHub Releases page when user clicks update pill
+    {
+        let shared = Arc::clone(&shared);
+        ui.on_open_update_url(move || {
+            let url = shared
+                .lock()
+                .unwrap()
+                .update_release_url
+                .clone()
+                .unwrap_or_else(|| RELEASES_PAGE_URL.to_string());
+            let _ = webbrowser::open(&url);
+        });
+    }
+
+    // Non-blocking background update check 3 seconds after startup
+    {
+        let shared = Arc::clone(&shared);
+        let ui_weak = ui.as_weak();
+        rt.spawn(async move {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            let proxy = shared.lock().unwrap().config.network.proxy_url.clone();
+            let trimmed = proxy.trim();
+            let proxy_opt = if !trimmed.is_empty() && network::is_proxy_reachable(trimmed).await {
+                Some(trimmed)
+            } else {
+                None
+            };
+            if let Some(info) = check_for_updates(env!("CARGO_PKG_VERSION"), proxy_opt).await {
+                let ver = info.latest_version.clone();
+                shared.lock().unwrap().update_release_url = Some(info.release_url);
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(ui) = ui_weak.upgrade() {
+                        ui.set_update_available_version(ver.into());
+                    }
+                });
+            }
+        });
+    }
+
     if cfg.obs.auto_connect {
         trigger_obs_toggle();
     }
@@ -2334,24 +2350,4 @@ fn main() -> Result<(), slint::PlatformError> {
     tray.show()?;
     ui.show()?;
     slint::run_event_loop()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn single_instance_lock_blocks_second_acquire_until_dropped() {
-        let lock_path = std::env::temp_dir().join("tmsbot_single_instance_test.lock");
-        let _ = std::fs::remove_file(&lock_path);
-
-        let first = SingleInstanceLock::try_acquire(&lock_path).expect("first lock succeeds");
-        assert!(SingleInstanceLock::try_acquire(&lock_path).is_none());
-        drop(first);
-
-        let second =
-            SingleInstanceLock::try_acquire(&lock_path).expect("lock succeeds after drop");
-        drop(second);
-        let _ = std::fs::remove_file(&lock_path);
-    }
 }

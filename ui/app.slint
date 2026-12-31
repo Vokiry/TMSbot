@@ -612,6 +612,8 @@ export component AppWindow inherits Window {
     in-out property <float> release-delay-sec: 3.0;
 
     // Twitch & Reward state
+    in property <string> app-version: "1.0.4";
+    in property <string> update-available-version: "";
     in-out property <string> twitch-client-id: "";
     in property <bool> twitch-logged-in: false;
     in property <string> twitch-account-text: "Не авторизован";
@@ -624,6 +626,10 @@ export component AppWindow inherits Window {
     in-out property <string> clip-reward-cost: "1000";
     in-out property <string> max-track-min: "6";
     in-out property <string> user-cooldown-sec: "60";
+    in-out property <string> max-queue-size: "20";
+    in-out property <string> max-per-user: "2";
+    in-out property <string> ban-url-input: "";
+    in property <[string]> banned-items: [];
     in property <string> reward-status-text: "Награда создастся автоматически при запуске плеера";
     in property <[RewardRow]> channel-rewards: [];
     in property <bool> rewards-loading: false;
@@ -701,6 +707,10 @@ export component AppWindow inherits Window {
     callback copy-overlay-url();
     callback copy-clip-url();
     callback update-engine();
+    callback open-update-url();
+    callback add-ban-url();
+    callback remove-ban-url(int);
+    callback clear-ban-list();
 
     VerticalLayout {
         padding: 16px;
@@ -731,6 +741,14 @@ export component AppWindow inherits Window {
                         vertical-alignment: center;
                     }
 
+                    Text {
+                        text: "v" + app-version;
+                        font-family: Theme.font-mono;
+                        font-size: 12px;
+                        color: Theme.text-muted;
+                        vertical-alignment: center;
+                    }
+
                     StatusPill {
                         text: is-paused-by-bot ? "Фон на паузе"
                             : bot-running ? (player-paused ? "На паузе" : "Плеер активен")
@@ -752,6 +770,13 @@ export component AppWindow inherits Window {
                             : (bot-running && player-paused) ? Theme.warning-border
                             : (bot-running || obs-connected) ? Theme.positive-border
                             : Theme.hairline;
+                    }
+
+                    if update-available-version != "" : StudioButton {
+                        text: "Обновление " + update-available-version;
+                        variant: "selected";
+                        compact: true;
+                        clicked => { open-update-url(); }
                     }
                 }
 
@@ -1772,6 +1797,44 @@ export component AppWindow inherits Window {
                                 }
                             }
 
+                            HorizontalLayout {
+                                spacing: 12px;
+
+                                VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    spacing: 4px;
+                                    Text {
+                                        text: "Макс. длина очереди (0 — без лимита)";
+                                        font-family: Theme.font-sans;
+                                        font-size: 12px;
+                                        color: Theme.text-secondary;
+                                    }
+                                    StudioInput {
+                                        mono: true;
+                                        text <=> max-queue-size;
+                                        placeholder-text: "20";
+                                        edited => { settings-changed(); }
+                                    }
+                                }
+
+                                VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    spacing: 4px;
+                                    Text {
+                                        text: "Треков от одного зрителя (0 — без лимита)";
+                                        font-family: Theme.font-sans;
+                                        font-size: 12px;
+                                        color: Theme.text-secondary;
+                                    }
+                                    StudioInput {
+                                        mono: true;
+                                        text <=> max-per-user;
+                                        placeholder-text: "2";
+                                        edited => { settings-changed(); }
+                                    }
+                                }
+                            }
+
                             // Rule toggles
                             HorizontalLayout {
                                 spacing: 16px;
@@ -2022,6 +2085,124 @@ export component AppWindow inherits Window {
                                                     variant: "ghost";
                                                     compact: true;
                                                     clicked => { remove-whitelist-user(idx); }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Card 4: Track Ban List
+                    StudioCard {
+                        VerticalLayout {
+                            padding: 16px;
+                            spacing: 12px;
+
+                            HorizontalLayout {
+                                alignment: space-between;
+                                spacing: 8px;
+
+                                HorizontalLayout {
+                                    spacing: 8px;
+
+                                    Text {
+                                        text: "Чёрный список треков";
+                                        font-family: Theme.font-sans;
+                                        font-size: 15px;
+                                        font-weight: 500;
+                                        color: Theme.text-primary;
+                                        vertical-alignment: center;
+                                    }
+
+                                    Text {
+                                        text: "" + banned-items.length;
+                                        font-family: Theme.font-mono;
+                                        font-size: 12px;
+                                        font-weight: 600;
+                                        color: banned-items.length > 0 ? Theme.danger : Theme.text-muted;
+                                        vertical-alignment: center;
+                                    }
+                                }
+
+                                StudioButton {
+                                    text: "Очистить";
+                                    variant: "ghost";
+                                    compact: true;
+                                    enabled: banned-items.length > 0;
+                                    clicked => { clear-ban-list(); }
+                                }
+                            }
+
+                            HorizontalLayout {
+                                spacing: 8px;
+
+                                StudioInput {
+                                    horizontal-stretch: 1;
+                                    mono: true;
+                                    text <=> ban-url-input;
+                                    placeholder-text: "Ссылка на трек (YouTube, VK, Rutube, SoundCloud)";
+                                    accepted => { add-ban-url(); }
+                                }
+
+                                StudioButton {
+                                    text: "В бан";
+                                    variant: "secondary";
+                                    clicked => { add-ban-url(); }
+                                }
+                            }
+
+                            Rectangle {
+                                border-radius: 8px;
+                                background: Theme.deep;
+                                border-width: 1px;
+                                border-color: Theme.hairline;
+
+                                VerticalLayout {
+                                    padding: 12px;
+                                    spacing: 8px;
+
+                                    if banned-items.length == 0 : Text {
+                                        text: "Чёрный список пуст — забаненные треки будут отображаться здесь";
+                                        font-family: Theme.font-sans;
+                                        font-size: 13px;
+                                        color: Theme.text-muted;
+                                        wrap: word-wrap;
+                                    }
+
+                                    if banned-items.length > 0 : VerticalLayout {
+                                        spacing: 4px;
+
+                                        for url[idx] in banned-items : Rectangle {
+                                            height: 36px;
+                                            border-radius: 6px;
+                                            background: Theme.card;
+                                            border-width: 1px;
+                                            border-color: Theme.hairline;
+
+                                            HorizontalLayout {
+                                                padding-left: 12px;
+                                                padding-right: 8px;
+                                                padding-top: 4px;
+                                                padding-bottom: 4px;
+                                                spacing: 8px;
+
+                                                Text {
+                                                    horizontal-stretch: 1;
+                                                    text: url;
+                                                    font-family: Theme.font-mono;
+                                                    font-size: 12px;
+                                                    color: Theme.text-primary;
+                                                    vertical-alignment: center;
+                                                    overflow: elide;
+                                                }
+
+                                                StudioButton {
+                                                    text: "×";
+                                                    variant: "ghost";
+                                                    compact: true;
+                                                    clicked => { remove-ban-url(idx); }
                                                 }
                                             }
                                         }

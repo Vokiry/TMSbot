@@ -1,5 +1,6 @@
 //! Managed `bin/` directory for plug-and-play `yt-dlp`, `deno`, and `mpv` detection/updating.
 
+use sha2::{Digest, Sha256};
 use std::ffi::OsString;
 use std::fs;
 use std::io::Cursor;
@@ -149,7 +150,94 @@ pub async fn check_engine_status(config_dir: &Path) -> EngineStatus {
     }
 }
 
-/// Download/update official `yt-dlp` and `deno` binaries into `<config_dir>/bin/`.
+fn is_hex_sha256(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn asset_basename(path: &str) -> &str {
+    path.trim()
+        .trim_start_matches('*')
+        .trim_start_matches("./")
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(path)
+}
+
+/// Extract the expected lowercase SHA-256 hex digest for `filename` from either:
+/// - GNU/BSD checksum manifests (`<64-hex>  <filename>` or `<64-hex> *<filename>`)
+/// - PowerShell `Get-FileHash | Format-List` (`Algorithm : SHA256`, `Hash : <64-HEX>`, `Path : ...`)
+pub fn parse_sha256_for_asset(manifest: &str, filename: &str) -> Option<String> {
+    // 1. GNU / BSD checksum format (yt-dlp SHA2-256SUMS, Linux deno .sha256sum)
+    for line in manifest.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let mut parts = trimmed.split_whitespace();
+        let Some(hash) = parts.next() else {
+            continue;
+        };
+        let Some(raw_name) = parts.next() else {
+            continue;
+        };
+        if is_hex_sha256(hash) && asset_basename(raw_name) == filename {
+            return Some(hash.to_ascii_lowercase());
+        }
+    }
+
+    // 2. PowerShell Get-FileHash Format-List format (Windows deno .sha256sum)
+    let mut ps_hash: Option<String> = None;
+    let mut ps_path: Option<String> = None;
+    for line in manifest.lines() {
+        let Some((key, val)) = line.split_once(':') else {
+            continue;
+        };
+        let key_trimmed = key.trim();
+        let val_trimmed = val.trim();
+        if key_trimmed.eq_ignore_ascii_case("Hash") && is_hex_sha256(val_trimmed) {
+            ps_hash = Some(val_trimmed.to_ascii_lowercase());
+        } else if key_trimmed.eq_ignore_ascii_case("Path") && !val_trimmed.is_empty() {
+            ps_path = Some(val_trimmed.to_string());
+        }
+    }
+    if let Some(hash) = ps_hash {
+        let path_matches = ps_path
+            .as_deref()
+            .is_none_or(|p| asset_basename(p) == filename);
+        if path_matches {
+            return Some(hash);
+        }
+    }
+
+    None
+}
+
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+pub fn verify_sha256(bytes: &[u8], expected_hex: &str, label: &str) -> Result<(), String> {
+    let expected = expected_hex.trim().to_ascii_lowercase();
+    if !is_hex_sha256(&expected) {
+        return Err(format!("Некорректная контрольная сумма SHA-256 для {label}"));
+    }
+    let actual = sha256_hex(bytes);
+    if actual != expected {
+        return Err(format!(
+            "Ошибка проверки SHA-256 для {label}: файл повреждён или подменён"
+        ));
+    }
+    Ok(())
+}
+
+/// Download/update official `yt-dlp` and `deno` binaries into `<config_dir>/bin/`
+/// with strict SHA-256 verification against upstream release checksums before writing to disk.
 /// On Windows, also attempts installing `mpv` via built-in `winget` if missing.
 pub async fn download_or_update_engine(
     config_dir: &Path,
@@ -173,12 +261,32 @@ pub async fn download_or_update_engine(
         .build()
         .map_err(|e| format!("Ошибка HTTP-клиента: {e}"))?;
 
-    // 1. Download latest yt-dlp
-    let ytdlp_url = if cfg!(windows) {
-        "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe"
+    // 1. Download latest yt-dlp + verify SHA-256 before writing
+    let (ytdlp_asset, ytdlp_url) = if cfg!(windows) {
+        (
+            "yt-dlp.exe",
+            "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe",
+        )
     } else {
-        "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp"
+        (
+            "yt-dlp",
+            "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp",
+        )
     };
+    let ytdlp_sums_url = "https://github.com/yt-dlp/yt-dlp/releases/latest/download/SHA2-256SUMS";
+    let ytdlp_sums = client
+        .get(ytdlp_sums_url)
+        .send()
+        .await
+        .map_err(|e| format!("Не удалось скачать контрольные суммы yt-dlp: {e}"))?
+        .error_for_status()
+        .map_err(|e| format!("GitHub вернул ошибку для SHA2-256SUMS yt-dlp: {e}"))?
+        .text()
+        .await
+        .map_err(|e| format!("Ошибка чтения контрольных сумм yt-dlp: {e}"))?;
+    let ytdlp_expected = parse_sha256_for_asset(&ytdlp_sums, ytdlp_asset)
+        .ok_or_else(|| format!("SHA-256 для {ytdlp_asset} не найден в манифесте yt-dlp"))?;
+
     let ytdlp_dest = dir.join(exe_name("yt-dlp"));
     info!("Скачиваю yt-dlp -> {}", ytdlp_dest.display());
     let bytes = client
@@ -191,6 +299,8 @@ pub async fn download_or_update_engine(
         .bytes()
         .await
         .map_err(|e| format!("Ошибка чтения yt-dlp: {e}"))?;
+    verify_sha256(&bytes, &ytdlp_expected, ytdlp_asset)?;
+
     let ytdlp_tmp = dir.join(format!("{}.tmp", exe_name("yt-dlp")));
     fs::write(&ytdlp_tmp, &bytes).map_err(|e| format!("Ошибка записи yt-dlp: {e}"))?;
     make_executable(&ytdlp_tmp);
@@ -199,12 +309,32 @@ pub async fn download_or_update_engine(
         format!("Ошибка замены yt-dlp: {e}")
     })?;
 
-    // 2. Download latest deno
-    let deno_url = if cfg!(windows) {
-        "https://github.com/denoland/deno/releases/latest/download/deno-x86_64-pc-windows-msvc.zip"
+    // 2. Download latest deno + verify SHA-256 before unpacking
+    let (deno_asset, deno_url) = if cfg!(windows) {
+        (
+            "deno-x86_64-pc-windows-msvc.zip",
+            "https://github.com/denoland/deno/releases/latest/download/deno-x86_64-pc-windows-msvc.zip",
+        )
     } else {
-        "https://github.com/denoland/deno/releases/latest/download/deno-x86_64-unknown-linux-gnu.zip"
+        (
+            "deno-x86_64-unknown-linux-gnu.zip",
+            "https://github.com/denoland/deno/releases/latest/download/deno-x86_64-unknown-linux-gnu.zip",
+        )
     };
+    let deno_sums_url = format!("{deno_url}.sha256sum");
+    let deno_sums = client
+        .get(&deno_sums_url)
+        .send()
+        .await
+        .map_err(|e| format!("Не удалось скачать контрольную сумму deno: {e}"))?
+        .error_for_status()
+        .map_err(|e| format!("GitHub вернул ошибку для SHA-256 deno: {e}"))?
+        .text()
+        .await
+        .map_err(|e| format!("Ошибка чтения контрольной суммы deno: {e}"))?;
+    let deno_expected = parse_sha256_for_asset(&deno_sums, deno_asset)
+        .ok_or_else(|| format!("SHA-256 для {deno_asset} не найден в манифесте deno"))?;
+
     let deno_dest = dir.join(exe_name("deno"));
     info!("Скачиваю deno -> {}", deno_dest.display());
     let zip_bytes = client
@@ -217,6 +347,7 @@ pub async fn download_or_update_engine(
         .bytes()
         .await
         .map_err(|e| format!("Ошибка чтения deno: {e}"))?;
+    verify_sha256(&zip_bytes, &deno_expected, deno_asset)?;
 
     extract_single_binary_from_zip(&zip_bytes, &exe_name("deno"), &deno_dest)?;
     make_executable(&deno_dest);
@@ -300,3 +431,51 @@ fn make_executable(path: &Path) {
 
 #[cfg(not(unix))]
 fn make_executable(_path: &Path) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_gnu_and_windows_powershell_sha256_manifests() {
+        let ytdlp_sums = "\
+57fb976d662123be366065e364f0f4a8924007c2988c7b1ca3b309201333cc7a  yt-dlp_linux
+64dc23fcd1838b1c085d20b4e60c63add7d8847f93348f58f28dc91ddf9a07cf  yt-dlp
+4ecf269cf8d492df9a1e5c8b52658a2b531bb18cb7739045229707fa3d8c76b6 *./yt-dlp.exe
+";
+        assert_eq!(
+            parse_sha256_for_asset(ytdlp_sums, "yt-dlp").as_deref(),
+            Some("64dc23fcd1838b1c085d20b4e60c63add7d8847f93348f58f28dc91ddf9a07cf")
+        );
+        assert_eq!(
+            parse_sha256_for_asset(ytdlp_sums, "yt-dlp.exe").as_deref(),
+            Some("4ecf269cf8d492df9a1e5c8b52658a2b531bb18cb7739045229707fa3d8c76b6")
+        );
+        assert_eq!(parse_sha256_for_asset(ytdlp_sums, "missing.exe"), None);
+
+        let deno_linux = "8ce63c0f2940d01c56d01c24669876398f2308ace98791f0648e882e09cb2b63  deno-x86_64-unknown-linux-gnu.zip\n";
+        assert_eq!(
+            parse_sha256_for_asset(deno_linux, "deno-x86_64-unknown-linux-gnu.zip").as_deref(),
+            Some("8ce63c0f2940d01c56d01c24669876398f2308ace98791f0648e882e09cb2b63")
+        );
+
+        let deno_win = "\r\nAlgorithm : SHA256\r\nHash      : A450F28DE01BCAD49005EB4A1963883E871C19A0A1F642292882E5D079F3482D\r\nPath      : C:\\a\\deno\\deno\\target\\release\\deno-x86_64-pc-windows-msvc.zip\r\n\r\n";
+        assert_eq!(
+            parse_sha256_for_asset(deno_win, "deno-x86_64-pc-windows-msvc.zip").as_deref(),
+            Some("a450f28de01bcad49005eb4a1963883e871c19a0a1f642292882e5d079f3482d")
+        );
+        assert_eq!(
+            parse_sha256_for_asset(deno_win, "other-archive.zip"),
+            None
+        );
+    }
+
+    #[test]
+    fn verify_sha256_accepts_exact_bytes_and_rejects_tampering() {
+        let payload = b"tmsbot-engine-check";
+        let expected = sha256_hex(payload);
+        assert!(verify_sha256(payload, &expected, "yt-dlp").is_ok());
+        assert!(verify_sha256(b"tmsbot-engine-checl", &expected, "yt-dlp").is_err());
+        assert!(verify_sha256(payload, "not-a-hash", "yt-dlp").is_err());
+    }
+}
