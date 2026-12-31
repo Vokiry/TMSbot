@@ -1,12 +1,12 @@
 //! Background playback loop routing tracks to either OBS CEF `/clip` or headless `mpv`,
 //! coordinated with `BackgroundAudioArbiter` and live SSE/UI progress updates.
 
-use crate::bot::requests::sync_ui_and_overlay;
+use crate::bot::requests::{now_unix, sync_ui_and_overlay};
 use crate::bot::BotUiUpdate;
 use crate::config::{NetworkConfig, TwitchConfig};
 use crate::media::arbiter::{AudioLease, BackgroundAudioArbiter};
 use crate::player::mpv::{play_track, MpvControl, PlayOptions, PlayOutcome, PlaybackProgress};
-use crate::player::queue::RequestQueue;
+use crate::player::queue::{append_history, save_history, HistoryEntry, RequestQueue};
 use crate::player::resolver::{resolve_clip_stream, ResolveOptions, ResolvedClipStream};
 use crate::triggers::twitch::api::TwitchApi;
 use crate::triggers::twitch::auth::TwitchAuth;
@@ -24,9 +24,12 @@ use tracing::{info, warn};
 pub(crate) fn spawn_playback_task(
     queue: Arc<Mutex<RequestQueue>>,
     queue_path: PathBuf,
+    history: Arc<Mutex<Vec<HistoryEntry>>>,
+    history_path: PathBuf,
     wake_player: Arc<Notify>,
     mpv_ctrl_slot: Arc<Mutex<Option<mpsc::UnboundedSender<MpvControl>>>>,
     live_volume: Arc<AtomicU8>,
+    live_normalize: Arc<AtomicBool>,
     clip_enabled: Arc<AtomicBool>,
     clip_hub: Arc<Mutex<ClipHub>>,
     arbiter: Arc<BackgroundAudioArbiter>,
@@ -169,6 +172,7 @@ pub(crate) fn spawn_playback_task(
                 force_ipv4,
                 cookies_browser: (!cookies_browser.is_empty()).then_some(cookies_browser.as_str()),
                 volume: live_volume.load(Ordering::Relaxed),
+                normalize_volume: live_normalize.load(Ordering::Relaxed),
             };
 
             let can_manage = !track.reward_id.is_empty()
@@ -179,6 +183,9 @@ pub(crate) fn spawn_playback_task(
                     let _ = mpv_tx.send(MpvControl::Skip);
                     clip_hub.lock().unwrap().clear_any();
                     let elapsed = live.read().elapsed_seconds;
+                    if elapsed >= 5 {
+                        record_history_entry(&history, &history_path, &ui_tx, &track);
+                    }
                     if can_manage && !track.redemption_id.is_empty() && elapsed >= 15 {
                         let _ = tokio::time::timeout(
                             Duration::from_secs(2),
@@ -224,6 +231,7 @@ pub(crate) fn spawn_playback_task(
 
             match result {
                 Ok(PlayOutcome::Finished | PlayOutcome::Skipped) => {
+                    record_history_entry(&history, &history_path, &ui_tx, &track);
                     if can_manage && !track.redemption_id.is_empty() {
                         let _ = api
                             .update_redemption(
@@ -390,6 +398,7 @@ async fn play_via_cef_clip(
                         let mut hub = clip_hub.lock().unwrap();
                         hub.desired_volume = v.clamp(5, 100);
                     }
+                    Some(MpvControl::SetNormalize(_)) => {}
                 }
             }
             maybe_ev = ev_rx.recv() => {
@@ -454,4 +463,30 @@ async fn play_via_cef_clip(
 
     clip_hub.lock().unwrap().clear_clip(seq);
     outcome
+}
+
+fn record_history_entry(
+    history: &Mutex<Vec<HistoryEntry>>,
+    history_path: &std::path::Path,
+    ui_tx: &mpsc::UnboundedSender<BotUiUpdate>,
+    track: &crate::player::queue::QueuedTrack,
+) {
+    let snapshot = {
+        let mut h = history.lock().unwrap();
+        append_history(
+            &mut h,
+            HistoryEntry {
+                title: track.title.clone(),
+                url: track.url.clone(),
+                duration_seconds: track.duration_seconds,
+                provider: track.provider.clone(),
+                requester_name: track.requester_name.clone(),
+                with_clip: track.with_clip,
+                played_at: now_unix(),
+            },
+        );
+        save_history(history_path, &h);
+        h.clone()
+    };
+    let _ = ui_tx.send(BotUiUpdate::HistoryChanged(snapshot));
 }

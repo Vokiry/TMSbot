@@ -10,6 +10,7 @@ use crate::web::{SharedLiveState, TrackSummary};
 
 use std::collections::HashSet;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::{mpsc, Notify, Semaphore};
@@ -77,6 +78,7 @@ pub(crate) struct RequestContext {
     pub(crate) manageable_rewards: Arc<Mutex<HashSet<String>>>,
     pub(crate) queue: Arc<Mutex<RequestQueue>>,
     pub(crate) queue_path: Arc<PathBuf>,
+    pub(crate) queue_closed: Arc<AtomicBool>,
     pub(crate) wake_player: Arc<Notify>,
     pub(crate) live: Arc<SharedLiveState>,
     pub(crate) ui_tx: mpsc::UnboundedSender<BotUiUpdate>,
@@ -193,6 +195,11 @@ pub(crate) async fn handle_song_request(
             }
         }
     };
+
+    if !is_manual_streamer && !bypass_limits && ctx.queue_closed.load(Ordering::Relaxed) {
+        refund_or_reply("Приём новых заказов временно закрыт.".to_string()).await;
+        return;
+    }
 
     let (allow_search, max_secs) = {
         let tc = ctx.live_twitch.lock().unwrap();

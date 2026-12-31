@@ -525,6 +525,11 @@ export struct RewardRow {
     needs-input: bool,
 }
 
+export struct HistoryRow {
+    title: string,
+    meta: string,
+}
+
 export component AppTray inherits SystemTrayIcon {
     in property <string> tray-status: "TMSbot";
     in property <image> tray-icon-image;
@@ -612,7 +617,7 @@ export component AppWindow inherits Window {
     in-out property <float> release-delay-sec: 3.0;
 
     // Twitch & Reward state
-    in property <string> app-version: "1.0.4";
+    in property <string> app-version: "1.1.0";
     in property <string> update-available-version: "";
     in-out property <string> twitch-client-id: "";
     in property <bool> twitch-logged-in: false;
@@ -653,6 +658,9 @@ export component AppWindow inherits Window {
     in property <float> track-progress: 0.0;
     in-out property <string> manual-query: "";
     in property <[string]> queue-items: [];
+    in property <bool> queue-closed: false;
+    in property <[HistoryRow]> history-items: [];
+    in-out property <bool> normalize-volume: true;
     in property <string> dock-url-text: "http://localhost:17455/dock";
     in property <string> overlay-url-text: "http://localhost:17455/overlay";
     in property <string> clip-url-text: "http://localhost:17455/clip";
@@ -701,6 +709,13 @@ export component AppWindow inherits Window {
     callback skip-track();
     callback ban-current();
     callback remove-queue-item(int);
+    callback move-queue-item-up(int);
+    callback move-queue-item-down(int);
+    callback promote-queue-item(int);
+    callback toggle-queue-closed();
+    callback replay-history-item(int);
+    callback ban-history-item(int);
+    callback clear-history();
     callback clear-queue();
     callback add-manual-track();
     callback copy-dock-url();
@@ -1151,12 +1166,24 @@ export component AppWindow inherits Window {
                                     }
                                 }
 
-                                StudioButton {
-                                    text: "Очистить";
-                                    variant: "ghost";
-                                    compact: true;
-                                    enabled: bot-running && queue-items.length > 0;
-                                    clicked => { clear-queue(); }
+                                HorizontalLayout {
+                                    spacing: 8px;
+
+                                    StudioButton {
+                                        text: queue-closed ? "Открыть приём" : "Закрыть приём";
+                                        variant: queue-closed ? "selected" : "secondary";
+                                        compact: true;
+                                        enabled: bot-running;
+                                        clicked => { toggle-queue-closed(); }
+                                    }
+
+                                    StudioButton {
+                                        text: "Очистить";
+                                        variant: "ghost";
+                                        compact: true;
+                                        enabled: bot-running && queue-items.length > 0;
+                                        clicked => { clear-queue(); }
+                                    }
                                 }
                             }
 
@@ -1173,9 +1200,11 @@ export component AppWindow inherits Window {
                                     y: 0px;
                                     width: parent.width - 32px;
                                     height: parent.height;
-                                    text: bot-running
-                                        ? "Очередь пуста — ожидание заказов за баллы или через чат"
-                                        : "Запустите плеер выше, чтобы принимать заказы с Twitch";
+                                    text: !bot-running
+                                        ? "Запустите плеер выше, чтобы принимать заказы с Twitch"
+                                        : (queue-closed
+                                            ? "Приём новых заказов временно закрыт"
+                                            : "Очередь пуста — ожидание заказов за баллы или через чат");
                                     font-family: Theme.font-sans;
                                     font-size: 13px;
                                     color: Theme.text-muted;
@@ -1206,7 +1235,7 @@ export component AppWindow inherits Window {
                                             padding-right: 8px;
                                             padding-top: 4px;
                                             padding-bottom: 4px;
-                                            spacing: 8px;
+                                            spacing: 4px;
 
                                             Text {
                                                 horizontal-stretch: 1;
@@ -1216,6 +1245,30 @@ export component AppWindow inherits Window {
                                                 color: Theme.text-primary;
                                                 vertical-alignment: center;
                                                 overflow: elide;
+                                            }
+
+                                            StudioButton {
+                                                text: "#1";
+                                                variant: "ghost";
+                                                compact: true;
+                                                enabled: bot-running && idx > 0;
+                                                clicked => { promote-queue-item(idx); }
+                                            }
+
+                                            StudioButton {
+                                                text: "↑";
+                                                variant: "ghost";
+                                                compact: true;
+                                                enabled: bot-running && idx > 0;
+                                                clicked => { move-queue-item-up(idx); }
+                                            }
+
+                                            StudioButton {
+                                                text: "↓";
+                                                variant: "ghost";
+                                                compact: true;
+                                                enabled: bot-running && idx + 1 < queue-items.length;
+                                                clicked => { move-queue-item-down(idx); }
                                             }
 
                                             StudioButton {
@@ -1232,7 +1285,140 @@ export component AppWindow inherits Window {
                         }
                     }
 
-                    // Card 3: OBS Browser Sources (Dock, Overlay, Optional Clip Player)
+                    // Card 3: Played Track History
+                    StudioCard {
+                        VerticalLayout {
+                            padding: 16px;
+                            spacing: 12px;
+
+                            HorizontalLayout {
+                                alignment: space-between;
+                                spacing: 8px;
+
+                                HorizontalLayout {
+                                    spacing: 8px;
+
+                                    Text {
+                                        text: "История треков";
+                                        font-family: Theme.font-sans;
+                                        font-size: 15px;
+                                        font-weight: 500;
+                                        color: Theme.text-primary;
+                                        vertical-alignment: center;
+                                    }
+
+                                    Text {
+                                        text: "" + history-items.length;
+                                        font-family: Theme.font-mono;
+                                        font-size: 12px;
+                                        font-weight: 600;
+                                        color: Theme.text-muted;
+                                        vertical-alignment: center;
+                                    }
+                                }
+
+                                StudioButton {
+                                    text: "Очистить";
+                                    variant: "ghost";
+                                    compact: true;
+                                    enabled: history-items.length > 0;
+                                    clicked => { clear-history(); }
+                                }
+                            }
+
+                            Rectangle {
+                                property <length> history-height: history-items.length == 0
+                                    ? 52px
+                                    : (history-items.length <= 5 ? (history-items.length * 40px + 8px) : 208px);
+                                height: self.history-height;
+                                border-radius: 8px;
+                                background: Theme.deep;
+                                border-width: 1px;
+                                border-color: Theme.hairline;
+                                clip: true;
+
+                                if history-items.length == 0 : Text {
+                                    x: 16px;
+                                    y: 0px;
+                                    width: parent.width - 32px;
+                                    height: parent.height;
+                                    text: "История пуста — сыгранные треки появятся здесь";
+                                    font-family: Theme.font-sans;
+                                    font-size: 13px;
+                                    color: Theme.text-muted;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                    wrap: word-wrap;
+                                }
+
+                                if history-items.length > 0 : ListView {
+                                    x: 0px;
+                                    y: 0px;
+                                    width: parent.width;
+                                    height: parent.height;
+
+                                    for item[idx] in history-items : Rectangle {
+                                        height: 40px;
+
+                                        Rectangle {
+                                            x: 12px;
+                                            y: parent.height - 1px;
+                                            width: parent.width - 24px;
+                                            height: 1px;
+                                            background: Theme.hairline;
+                                        }
+
+                                        HorizontalLayout {
+                                            padding-left: 12px;
+                                            padding-right: 8px;
+                                            padding-top: 4px;
+                                            padding-bottom: 4px;
+                                            spacing: 8px;
+
+                                            VerticalLayout {
+                                                horizontal-stretch: 1;
+                                                alignment: center;
+                                                spacing: 2px;
+
+                                                Text {
+                                                    text: item.title;
+                                                    font-family: Theme.font-sans;
+                                                    font-size: 13px;
+                                                    color: Theme.text-primary;
+                                                    overflow: elide;
+                                                }
+
+                                                Text {
+                                                    text: item.meta;
+                                                    font-family: Theme.font-mono;
+                                                    font-size: 11px;
+                                                    color: Theme.text-muted;
+                                                    overflow: elide;
+                                                }
+                                            }
+
+                                            StudioButton {
+                                                text: "Повторить";
+                                                variant: "secondary";
+                                                compact: true;
+                                                enabled: bot-running;
+                                                clicked => { replay-history-item(idx); }
+                                            }
+
+                                            StudioButton {
+                                                text: "В бан";
+                                                variant: "danger";
+                                                compact: true;
+                                                clicked => { ban-history-item(idx); }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Card 4: OBS Browser Sources (Dock, Overlay, Optional Clip Player)
                     StudioCard {
                         VerticalLayout {
                             padding: 16px;
@@ -2533,6 +2719,12 @@ export component AppWindow inherits Window {
                                     enabled: !engine-update-busy;
                                     clicked => { update-engine(); }
                                 }
+                            }
+
+                            StudioCheckBox {
+                                text: "Автовыравнивание громкости треков (dynaudnorm в mpv)";
+                                checked <=> normalize-volume;
+                                toggled => { settings-changed(); }
                             }
 
                             Rectangle {

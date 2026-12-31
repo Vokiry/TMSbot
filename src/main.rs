@@ -26,7 +26,7 @@ use crate::logging::{RotatingFileWriter, DEFAULT_MAX_LOG_BYTES};
 use crate::media::arbiter::{AudioLease, BackgroundAudioArbiter};
 use crate::media::{MediaController, PlayerSession};
 use crate::player::bins::{check_engine_status, download_or_update_engine};
-use crate::player::queue::{load_ban_list, save_ban_list};
+use crate::player::queue::{load_ban_list, load_history, save_ban_list, HistoryEntry};
 use crate::player::resolver::parse_request_input;
 use crate::state::{PauseAction, PauseGuard};
 use crate::triggers::obs_ws::{run_obs_session, ObsEvent};
@@ -56,6 +56,7 @@ struct SharedRuntime {
     obs_sources: Vec<String>,
     channel_rewards: Vec<CustomReward>,
     banned_urls: Vec<String>,
+    history: Vec<HistoryEntry>,
     update_release_url: Option<String>,
     obs_stop_tx: Option<oneshot::Sender<()>>,
     bot_stop_tx: Option<oneshot::Sender<()>>,
@@ -63,6 +64,23 @@ struct SharedRuntime {
     bot_cmd_tx: Option<mpsc::UnboundedSender<ControlCommand>>,
     guard: PauseGuard,
     last_meter_ui_update: Instant,
+}
+
+fn build_history_rows(entries: &[HistoryEntry]) -> Vec<HistoryRow> {
+    entries
+        .iter()
+        .map(|h| {
+            let kind = if h.with_clip { "Клип · " } else { "" };
+            let dur = h
+                .duration_seconds
+                .map(|s| format!(" · {}", format_mmss(s)))
+                .unwrap_or_default();
+            HistoryRow {
+                title: h.title.clone().into(),
+                meta: format!("@{} · {}{}{}", h.requester_name, kind, h.provider, dur).into(),
+            }
+        })
+        .collect()
 }
 
 fn build_reward_rows(
@@ -118,6 +136,7 @@ fn main() -> Result<(), slint::PlatformError> {
     let state_file = config_dir.join("paused_by_us.json");
     let token_path = config_dir.join("tokens.json");
     let ban_path = config_dir.join("banned.json");
+    let history_path = config_dir.join("history.json");
     let lock_path = config_dir.join("tmsbot.lock");
     let log_path = config_dir.join("logs").join("tmsbot.log");
 
@@ -188,12 +207,14 @@ fn main() -> Result<(), slint::PlatformError> {
     );
 
     let initial_bans = load_ban_list(&ban_path);
+    let initial_history = load_history(&history_path);
     let shared = Arc::new(Mutex::new(SharedRuntime {
         config: cfg.clone(),
         players: Vec::new(),
         obs_sources: Vec::new(),
         channel_rewards: Vec::new(),
         banned_urls: initial_bans.clone(),
+        history: initial_history.clone(),
         update_release_url: None,
         obs_stop_tx: None,
         bot_stop_tx: None,
@@ -205,6 +226,9 @@ fn main() -> Result<(), slint::PlatformError> {
 
     // Local HTTP server: OAuth PKCE callback + OBS Custom Dock + Now Playing Overlay + Clip Player + SSE
     let overlay_state = Arc::new(SharedLiveState::new());
+    overlay_state.update(|snap| {
+        snap.player_volume = cfg.twitch.player_volume.clamp(5, 100);
+    });
     let clip_hub = Arc::new(Mutex::new(ClipHub::new(
         cfg.twitch.clip_enabled,
         cfg.twitch.player_volume,
@@ -321,6 +345,10 @@ fn main() -> Result<(), slint::PlatformError> {
     ui.set_auto_refund_on_error(cfg.twitch.auto_refund_on_error);
     ui.set_non_verbose_mode(!cfg.twitch.announce_in_chat);
     ui.set_player_volume(cfg.twitch.player_volume as f32);
+    ui.set_normalize_volume(cfg.twitch.normalize_volume);
+    ui.set_history_items(ModelRc::from(Rc::new(VecModel::from(build_history_rows(
+        &initial_history,
+    )))));
     ui.set_clip_enabled(cfg.twitch.clip_enabled);
     ui.set_dock_url_text(format!("http://localhost:{}/dock", cfg.http_port).into());
     ui.set_overlay_url_text(format!("http://localhost:{}/overlay", cfg.http_port).into());
@@ -893,29 +921,120 @@ fn main() -> Result<(), slint::PlatformError> {
     }
     {
         let tx = web_cmd_tx.clone();
-        ui.on_clear_queue(move || {
-            let _ = tx.send(ControlCommand::ClearQueue);
+        ui.on_move_queue_item_up(move |idx| {
+            if idx > 0 {
+                let i = idx as usize;
+                let _ = tx.send(ControlCommand::MoveQueueItem { from: i, to: i - 1 });
+            }
         });
     }
     {
         let tx = web_cmd_tx.clone();
-        let ui_weak = ui.as_weak();
-        ui.on_add_manual_track(move || {
-            let Some(ui) = ui_weak.upgrade() else { return };
-            let query = ui.get_manual_query().trim().to_string();
-            if query.is_empty() {
+        ui.on_move_queue_item_down(move |idx| {
+            if idx >= 0 {
+                let i = idx as usize;
+                let _ = tx.send(ControlCommand::MoveQueueItem { from: i, to: i + 1 });
+            }
+        });
+    }
+    {
+        let tx = web_cmd_tx.clone();
+        ui.on_promote_queue_item(move |idx| {
+            if idx > 0 {
+                let _ = tx.send(ControlCommand::PromoteQueueItem(idx as usize));
+            }
+        });
+    }
+    {
+        let tx = web_cmd_tx.clone();
+        ui.on_toggle_queue_closed(move || {
+            let _ = tx.send(ControlCommand::ToggleQueueClosed);
+        });
+    }
+    {
+        let shared = Arc::clone(&shared);
+        let tx = web_cmd_tx.clone();
+        ui.on_replay_history_item(move |idx| {
+            if idx < 0 {
                 return;
             }
-            ui.set_manual_query("".into());
-            let _ = tx.send(ControlCommand::AddManual(query));
+            let entry = shared.lock().unwrap().history.get(idx as usize).cloned();
+            if let Some(h) = entry {
+                let _ = tx.send(ControlCommand::ReplayTrack {
+                    url: h.url,
+                    with_clip: h.with_clip,
+                });
+            }
+        });
+    }
+    {
+        let shared = Arc::clone(&shared);
+        let ban_path = ban_path.clone();
+        let tx = web_cmd_tx.clone();
+        let ui_weak = ui.as_weak();
+        ui.on_ban_history_item(move |idx| {
+            if idx < 0 {
+                return;
+            }
+            let (running, url_opt) = {
+                let st = shared.lock().unwrap();
+                (
+                    st.bot_cmd_tx.is_some(),
+                    st.history.get(idx as usize).map(|h| h.url.clone()),
+                )
+            };
+            let Some(url) = url_opt else { return };
+            if running {
+                let _ = tx.send(ControlCommand::BanUrl(url));
+                return;
+            }
+            let model_items: Vec<SharedString> = {
+                let mut st = shared.lock().unwrap();
+                if !st.banned_urls.iter().any(|u| u == &url) {
+                    st.banned_urls.push(url);
+                    st.banned_urls.sort();
+                }
+                save_ban_list(&ban_path, &st.banned_urls);
+                st.banned_urls
+                    .iter()
+                    .map(|u| SharedString::from(u.as_str()))
+                    .collect()
+            };
+            if let Some(ui) = ui_weak.upgrade() {
+                ui.set_banned_items(ModelRc::from(Rc::new(VecModel::from(model_items))));
+            }
+        });
+    }
+    {
+        let shared = Arc::clone(&shared);
+        let history_path = history_path.clone();
+        let tx = web_cmd_tx.clone();
+        let ui_weak = ui.as_weak();
+        ui.on_clear_history(move || {
+            let running = shared.lock().unwrap().bot_cmd_tx.is_some();
+            if running {
+                let _ = tx.send(ControlCommand::ClearHistory);
+                return;
+            }
+            shared.lock().unwrap().history.clear();
+            crate::player::queue::save_history(&history_path, &[]);
+            if let Some(ui) = ui_weak.upgrade() {
+                ui.set_history_items(ModelRc::from(Rc::new(VecModel::from(
+                    Vec::<HistoryRow>::new(),
+                ))));
+            }
         });
     }
     {
         let tx = web_cmd_tx.clone();
+        let overlay_vol = Arc::clone(&overlay_state);
+        let clip_vol = Arc::clone(&clip_hub);
         let ui_weak = ui.as_weak();
         ui.on_volume_changed(move || {
             let Some(ui) = ui_weak.upgrade() else { return };
             let vol = ui.get_player_volume().clamp(5.0, 100.0) as u8;
+            overlay_vol.update(|snap| snap.player_volume = vol);
+            clip_vol.lock().unwrap().desired_volume = vol;
             let _ = tx.send(ControlCommand::SetVolume(vol));
         });
     }
@@ -1520,6 +1639,7 @@ fn main() -> Result<(), slint::PlatformError> {
             let non_verbose = ui.get_non_verbose_mode();
             let clip_enabled = ui.get_clip_enabled();
             let volume = ui.get_player_volume().clamp(5.0, 100.0) as u8;
+            let normalize_volume = ui.get_normalize_volume();
 
             let (
                 clip_changed,
@@ -1580,6 +1700,7 @@ fn main() -> Result<(), slint::PlatformError> {
                 st.config.twitch.auto_refund_on_error = auto_refund;
                 st.config.twitch.clip_enabled = clip_enabled;
                 st.config.twitch.player_volume = volume;
+                st.config.twitch.normalize_volume = normalize_volume;
                 st.guard
                     .update_thresholds(trigger_db, release_db, Duration::from_secs_f32(delay_sec));
 
@@ -1849,6 +1970,8 @@ fn main() -> Result<(), slint::PlatformError> {
             let tray_weak_ev = tray_weak.clone();
             let shared_ev = Arc::clone(&shared);
             let config_path_ev = config_path.clone();
+            let save_gen_ev = Arc::clone(&settings_save_gen);
+            let rt_ev = Arc::clone(&rt);
             let refresh_ev = trigger_refresh_rewards.clone();
 
             rt.spawn(async move {
@@ -1970,6 +2093,46 @@ fn main() -> Result<(), slint::PlatformError> {
                                     ui.set_banned_items(ModelRc::from(Rc::new(VecModel::from(
                                         model_items,
                                     ))));
+                                }
+                            });
+                        }
+                        BotUiUpdate::HistoryChanged(entries) => {
+                            shared_ev.lock().unwrap().history = entries.clone();
+                            let rows = build_history_rows(&entries);
+                            let _ = slint::invoke_from_event_loop(move || {
+                                if let Some(ui) = ui_w.upgrade() {
+                                    ui.set_history_items(ModelRc::from(Rc::new(VecModel::from(
+                                        rows,
+                                    ))));
+                                }
+                            });
+                        }
+                        BotUiUpdate::QueueClosed(closed) => {
+                            let _ = slint::invoke_from_event_loop(move || {
+                                if let Some(ui) = ui_w.upgrade() {
+                                    ui.set_queue_closed(closed);
+                                }
+                            });
+                        }
+                        BotUiUpdate::VolumeChanged(vol) => {
+                            shared_ev.lock().unwrap().config.twitch.player_volume = vol;
+                            let rev = save_gen_ev.fetch_add(1, Ordering::SeqCst) + 1;
+                            let sg = Arc::clone(&save_gen_ev);
+                            let sh = Arc::clone(&shared_ev);
+                            let cp = config_path_ev.clone();
+                            rt_ev.spawn(async move {
+                                tokio::time::sleep(Duration::from_millis(300)).await;
+                                if sg.load(Ordering::SeqCst) != rev {
+                                    return;
+                                }
+                                let cfg_snap = sh.lock().unwrap().config.clone();
+                                let _ = cfg_snap.save(&cp);
+                            });
+                            let _ = slint::invoke_from_event_loop(move || {
+                                if let Some(ui) = ui_w.upgrade()
+                                    && (ui.get_player_volume() - vol as f32).abs() >= 1.0
+                                {
+                                    ui.set_player_volume(vol as f32);
                                 }
                             });
                         }

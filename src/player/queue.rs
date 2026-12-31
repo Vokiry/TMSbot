@@ -8,6 +8,19 @@ use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const DEDUP_WINDOW_SECONDS: u64 = 1800; // 30 minutes
+pub const MAX_HISTORY_ITEMS: usize = 40;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HistoryEntry {
+    pub title: String,
+    pub url: String,
+    pub duration_seconds: Option<u64>,
+    pub provider: String,
+    pub requester_name: String,
+    #[serde(default)]
+    pub with_clip: bool,
+    pub played_at: u64,
+}
 
 fn now_unix() -> u64 {
     SystemTime::now()
@@ -210,6 +223,21 @@ impl RequestQueue {
         }
     }
 
+    /// Reorder a queued item from `from` to `to` (0-based indices).
+    pub fn move_item(&mut self, from: usize, to: usize) -> bool {
+        if from >= self.items.len() || to >= self.items.len() || from == to {
+            return false;
+        }
+        let item = self.items.remove(from);
+        self.items.insert(to, item);
+        true
+    }
+
+    /// Move a queued item to the very front (index 0) so it plays next.
+    pub fn promote_to_front(&mut self, index: usize) -> bool {
+        index > 0 && self.move_item(index, 0)
+    }
+
     /// Drain all queued tracks so their Twitch redemptions can be cleanly refunded.
     pub fn drain_all(&mut self) -> Vec<QueuedTrack> {
         std::mem::take(&mut self.items)
@@ -280,6 +308,34 @@ pub fn save_ban_list(path: &Path, bans: &[String]) {
     let mut sorted: Vec<&str> = set.into_iter().collect();
     sorted.sort();
     if let Ok(json) = serde_json::to_string_pretty(&sorted) {
+        write_atomic_json(path, &json);
+    }
+}
+
+/// Load played track history from `history.json` (newest first, capped at `MAX_HISTORY_ITEMS`).
+pub fn load_history(path: &Path) -> Vec<HistoryEntry> {
+    let Ok(raw) = fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let Ok(mut entries) = serde_json::from_str::<Vec<HistoryEntry>>(&raw) else {
+        return Vec::new();
+    };
+    entries.truncate(MAX_HISTORY_ITEMS);
+    entries
+}
+
+/// Insert a played track at the front (newest first) and cap history length.
+pub fn append_history(entries: &mut Vec<HistoryEntry>, entry: HistoryEntry) {
+    entries.insert(0, entry);
+    entries.truncate(MAX_HISTORY_ITEMS);
+}
+
+/// Atomically persist played track history to `history.json`.
+pub fn save_history(path: &Path, entries: &[HistoryEntry]) {
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    if let Ok(json) = serde_json::to_string_pretty(entries) {
         write_atomic_json(path, &json);
     }
 }
@@ -481,6 +537,57 @@ mod tests {
         assert!(q.banned_urls_sorted().is_empty());
         q.save_bans(&path);
         assert!(load_ban_list(&path).is_empty());
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn reordering_queue_items_works_and_guards_bounds() {
+        let mut q = RequestQueue::new(QueueLimits::default());
+        q.push(sample_track("u1", "https://youtu.be/aaaaaaaaaaa"));
+        q.push(sample_track("u2", "https://youtu.be/bbbbbbbbbbb"));
+        q.push(sample_track("u3", "https://youtu.be/ccccccccccc"));
+
+        assert!(!q.move_item(1, 1));
+        assert!(!q.move_item(0, 5));
+        assert!(!q.move_item(5, 0));
+        assert!(!q.promote_to_front(0));
+
+        assert!(q.move_item(2, 1));
+        assert_eq!(q.items()[1].requester_id, "u3");
+        assert_eq!(q.items()[2].requester_id, "u2");
+
+        assert!(q.promote_to_front(2));
+        let ids: Vec<&str> = q.items().iter().map(|i| i.requester_id.as_str()).collect();
+        assert_eq!(ids, vec!["u2", "u1", "u3"]);
+    }
+
+    #[test]
+    fn history_persistence_orders_newest_first_and_caps_size() {
+        let path = std::env::temp_dir().join("tmsbot_history_test.json");
+        let _ = fs::remove_file(&path);
+
+        let mut hist = Vec::new();
+        for i in 0..(MAX_HISTORY_ITEMS + 5) {
+            append_history(
+                &mut hist,
+                HistoryEntry {
+                    title: format!("Track {i}"),
+                    url: format!("https://youtu.be/id{i:09}"),
+                    duration_seconds: Some(120),
+                    provider: "YouTube".into(),
+                    requester_name: "viewer".into(),
+                    with_clip: false,
+                    played_at: i as u64,
+                },
+            );
+        }
+        assert_eq!(hist.len(), MAX_HISTORY_ITEMS);
+        assert_eq!(hist[0].title, format!("Track {}", MAX_HISTORY_ITEMS + 4));
+        assert_eq!(hist[MAX_HISTORY_ITEMS - 1].title, "Track 5");
+
+        save_history(&path, &hist);
+        let loaded = load_history(&path);
+        assert_eq!(loaded, hist);
         let _ = fs::remove_file(&path);
     }
 }

@@ -121,7 +121,27 @@ pub(crate) const DOCK_HTML: &str = r#"<!doctype html>
   .btn--danger:hover { background: rgba(229, 72, 77, 0.14); border-color: var(--danger); }
   .btn--ghost { background: transparent; border-color: var(--hairline); color: var(--secondary); box-shadow: none; }
   .btn--ghost:hover { background: var(--raised); border-color: var(--hairline-strong); color: var(--text); }
+  .btn--selected { background: rgba(103, 213, 232, 0.12); border-color: rgba(103, 213, 232, 0.42); color: var(--accent); box-shadow: none; }
+  .btn--selected:hover { background: rgba(103, 213, 232, 0.18); border-color: rgba(103, 213, 232, 0.55); }
   .btn--compact { height: 28px; padding: 0 10px; border-radius: 6px; font-size: 12px; }
+
+  .vol-row { display: flex; align-items: center; gap: 10px; }
+  .vol-label { font-size: 12px; color: var(--secondary); white-space: nowrap; }
+  .vol-slider {
+    -webkit-appearance: none; appearance: none;
+    flex: 1; height: 4px; border-radius: 2px;
+    background: var(--raised); outline: none; cursor: pointer;
+  }
+  .vol-slider::-webkit-slider-thumb {
+    -webkit-appearance: none; appearance: none;
+    width: 12px; height: 16px; border-radius: 4px;
+    background: var(--text); border: 1px solid var(--bg); cursor: pointer;
+  }
+  .vol-slider::-webkit-slider-thumb:hover { background: #ffffff; }
+  .vol-slider:focus-visible { outline: 2px solid var(--accent); outline-offset: 4px; }
+  .vol-val { min-width: 36px; text-align: right; }
+
+  .head-actions { display: inline-flex; align-items: center; gap: 6px; }
 
   .section-title { display: inline-flex; align-items: center; gap: 8px; font-size: 15px; font-weight: 500; color: var(--text); }
   .count { font-family: var(--font-mono); font-size: 12px; font-weight: 600; color: var(--muted); font-variant-numeric: tabular-nums; }
@@ -140,8 +160,8 @@ pub(crate) const DOCK_HTML: &str = r#"<!doctype html>
   .queue-well { background: var(--deep); border: 1px solid var(--hairline); border-radius: 8px; max-height: 280px; overflow-y: auto; }
   .queue-list { list-style: none; }
   .queue-item {
-    display: grid; grid-template-columns: 28px minmax(0, 1fr) auto 28px;
-    align-items: center; gap: 8px; min-height: 36px; padding: 4px 8px 4px 12px;
+    display: grid; grid-template-columns: 24px minmax(0, 1fr) auto auto;
+    align-items: center; gap: 6px; min-height: 36px; padding: 4px 8px 4px 12px;
     border-bottom: 1px solid var(--hairline);
   }
   .queue-item:last-child { border-bottom: none; }
@@ -149,16 +169,20 @@ pub(crate) const DOCK_HTML: &str = r#"<!doctype html>
   .queue-item:first-child .queue-idx { color: var(--accent); }
   .queue-track { min-width: 0; font-size: 13px; color: var(--text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .queue-meta { font-family: var(--font-mono); font-size: 12px; color: var(--muted); white-space: nowrap; }
-  .queue-rm {
-    width: 24px; height: 24px; border-radius: 6px; border: 1px solid transparent;
-    background: transparent; color: var(--muted); font-size: 14px; cursor: pointer;
+  .queue-actions { display: inline-flex; align-items: center; gap: 2px; }
+  .queue-btn {
+    min-width: 24px; height: 24px; padding: 0 4px; border-radius: 6px; border: 1px solid transparent;
+    background: transparent; color: var(--muted); font-family: var(--font-mono); font-size: 12px; cursor: pointer;
     transition: color 150ms var(--ease), background-color 150ms var(--ease);
   }
-  .queue-rm:hover { color: var(--danger); background: rgba(229, 72, 77, 0.14); }
+  .queue-btn:hover:not(:disabled) { color: var(--text); background: var(--raised); }
+  .queue-btn:disabled { opacity: 0.3; cursor: default; }
+  .queue-btn--rm { font-family: var(--font-sans); font-size: 14px; }
+  .queue-btn--rm:hover:not(:disabled) { color: var(--danger); background: rgba(229, 72, 77, 0.14); }
   .queue-empty { padding: 16px 12px; font-size: 13px; color: var(--muted); text-align: center; }
 
   @media (prefers-reduced-motion: reduce) {
-    .prog-fill, .btn, .add-row input, .queue-rm { transition: none; }
+    .prog-fill, .btn, .add-row input, .queue-btn { transition: none; }
   }
 </style>
 </head>
@@ -187,12 +211,20 @@ pub(crate) const DOCK_HTML: &str = r#"<!doctype html>
         <button class="btn btn--primary" onclick="post('/api/skip')">Пропустить</button>
         <button class="btn btn--danger" onclick="post('/api/ban')">В бан</button>
       </div>
+      <div class="vol-row">
+        <label class="vol-label" for="vol-slider">Громкость</label>
+        <input id="vol-slider" class="vol-slider" type="range" min="5" max="100" value="85">
+        <span id="vol-val" class="timecode vol-val">85%</span>
+      </div>
     </section>
 
     <section class="card">
       <div class="card-head">
         <span class="section-title">Очередь заказов <span id="q-count" class="count">0</span></span>
-        <button class="btn btn--ghost btn--compact" onclick="post('/api/clear')">Очистить</button>
+        <div class="head-actions">
+          <button id="close-q-btn" class="btn btn--ghost btn--compact" onclick="post('/api/queue/toggle-accepting')">Закрыть приём</button>
+          <button class="btn btn--ghost btn--compact" onclick="post('/api/clear')">Очистить</button>
+        </div>
       </div>
       <form class="add-row" onsubmit="addManual(event)">
         <input id="manual-input" type="text" placeholder="Ссылка или название трека">
@@ -210,6 +242,36 @@ pub(crate) const DOCK_HTML: &str = r#"<!doctype html>
 async function post(url) {
   try { await fetch(url, { method: 'POST' }); if (!sseConnected) refresh(); } catch (e) {}
 }
+async function moveItem(from, to) {
+  try {
+    await fetch('/api/queue/move', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ from, to }) });
+    if (!sseConnected) refresh();
+  } catch (e) {}
+}
+let volDragging = false;
+let volLastSent = 0;
+const volSlider = document.getElementById('vol-slider');
+const volVal = document.getElementById('vol-val');
+function sendVolume(v, force) {
+  const now = Date.now();
+  if (!force && now - volLastSent < 80) return;
+  volLastSent = now;
+  fetch('/api/volume', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ volume: v }) }).catch(() => {});
+}
+volSlider.addEventListener('pointerdown', () => { volDragging = true; });
+volSlider.addEventListener('pointerup', () => { volDragging = false; sendVolume(Number(volSlider.value), true); });
+volSlider.addEventListener('blur', () => { volDragging = false; });
+volSlider.addEventListener('input', () => {
+  const v = Number(volSlider.value);
+  volVal.textContent = `${v}%`;
+  sendVolume(v, false);
+});
+volSlider.addEventListener('change', () => {
+  volDragging = false;
+  const v = Number(volSlider.value);
+  volVal.textContent = `${v}%`;
+  sendVolume(v, true);
+});
 async function addManual(e) {
   e.preventDefault();
   const inp = document.getElementById('manual-input');
@@ -277,23 +339,46 @@ function renderState(s) {
     fillEl.classList.remove('is-paused');
   }
 
+  if (!volDragging && typeof s.player_volume === 'number' && s.player_volume > 0) {
+    const v = Math.min(100, Math.max(5, Math.round(s.player_volume)));
+    volSlider.value = String(v);
+    volVal.textContent = `${v}%`;
+  }
+
+  const closeQBtn = document.getElementById('close-q-btn');
+  if (s.queue_closed) {
+    closeQBtn.textContent = 'Открыть приём';
+    closeQBtn.className = 'btn btn--selected btn--compact';
+  } else {
+    closeQBtn.textContent = 'Закрыть приём';
+    closeQBtn.className = 'btn btn--ghost btn--compact';
+  }
+
   const qCount = document.getElementById('q-count');
   qCount.textContent = String(s.queue.length);
   qCount.className = s.queue.length ? 'count has-items' : 'count';
 
   const qList = document.getElementById('q-list');
+  const lastIdx = s.queue.length - 1;
   qList.innerHTML = s.queue.length
     ? s.queue.map((t, i) => {
         const idx = String(i + 1).padStart(2, '0');
         const prefix = t.with_clip ? 'Клип · ' : '';
+        const upDis = i === 0 ? ' disabled' : '';
+        const dnDis = i === lastIdx ? ' disabled' : '';
         return `<li class="queue-item">` +
           `<span class="queue-idx">${idx}</span>` +
           `<span class="queue-track" title="${esc(t.title)}">${prefix}${esc(t.title)}</span>` +
           `<span class="queue-meta">@${esc(t.requester)}</span>` +
-          `<button class="queue-rm" title="Удалить и вернуть баллы" onclick="post('/api/remove/${i}')">&times;</button>` +
+          `<span class="queue-actions">` +
+            `<button class="queue-btn" title="Играть следующим" onclick="post('/api/queue/promote/${i}')"${upDis}>#1</button>` +
+            `<button class="queue-btn" title="Выше" onclick="moveItem(${i}, ${i - 1})"${upDis}>&uarr;</button>` +
+            `<button class="queue-btn" title="Ниже" onclick="moveItem(${i}, ${i + 1})"${dnDis}>&darr;</button>` +
+            `<button class="queue-btn queue-btn--rm" title="Удалить и вернуть баллы" onclick="post('/api/remove/${i}')">&times;</button>` +
+          `</span>` +
           `</li>`;
       }).join('')
-    : '<li class="queue-empty">Очередь пуста</li>';
+    : `<li class="queue-empty">${s.queue_closed ? 'Приём новых заказов закрыт' : 'Очередь пуста'}</li>`;
 }
 let dockBusy = false;
 async function refresh() {

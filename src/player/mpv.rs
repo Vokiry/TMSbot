@@ -29,11 +29,14 @@ pub enum PlayOutcome {
     Skipped,
 }
 
+pub const DYNAUDNORM_AF: &str = "lavfi=[dynaudnorm=f=200:g=15:p=0.90:m=6.0:s=12.0]";
+
 #[derive(Debug, Clone, Copy)]
 pub enum MpvControl {
     Skip,
     TogglePause,
     SetVolume(u8),
+    SetNormalize(bool),
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -55,6 +58,7 @@ pub struct PlayOptions<'a> {
     pub force_ipv4: bool,
     pub cookies_browser: Option<&'a str>,
     pub volume: u8,
+    pub normalize_volume: bool,
 }
 
 pub fn is_http_proxy(proxy: &str) -> bool {
@@ -244,6 +248,9 @@ async fn play_via_mpv_direct(
         &format!("--force-media-title={}", opts.title),
     ]);
 
+    if opts.normalize_volume {
+        cmd.arg(format!("--af={DYNAUDNORM_AF}"));
+    }
     if !ytdl_opts.is_empty() {
         cmd.arg(format!("--ytdl-raw-options={}", ytdl_opts.join(",")));
     }
@@ -392,18 +399,21 @@ async fn play_via_ytdlp_pipe(
     }
 
     let mut mpv_cmd = Command::new(opts.mpv_path);
+    mpv_cmd.args([
+        "--no-video",
+        "--no-terminal",
+        "--msg-level=all=error",
+        "--cache=yes",
+        "--demuxer-max-bytes=32MiB",
+        &format!("--input-ipc-server={ipc_path}"),
+        &format!("--volume={}", opts.volume.min(100)),
+        &format!("--force-media-title={}", opts.title),
+    ]);
+    if opts.normalize_volume {
+        mpv_cmd.arg(format!("--af={DYNAUDNORM_AF}"));
+    }
     mpv_cmd
-        .args([
-            "--no-video",
-            "--no-terminal",
-            "--msg-level=all=error",
-            "--cache=yes",
-            "--demuxer-max-bytes=32MiB",
-            &format!("--input-ipc-server={ipc_path}"),
-            &format!("--volume={}", opts.volume.min(100)),
-            &format!("--force-media-title={}", opts.title),
-            "-",
-        ])
+        .arg("-")
         .env("PATH", &path_env)
         .kill_on_drop(true)
         .stdin(Stdio::piped())
@@ -553,6 +563,9 @@ async fn run_ipc_loop(
             Some(ctrl) = cmd_rx.recv() => {
                 let cmd_val = match ctrl {
                     MpvControl::SetVolume(v) => json!(["set_property", "volume", v.min(100)]),
+                    MpvControl::SetNormalize(on) => {
+                        json!(["set_property", "af", if on { DYNAUDNORM_AF } else { "" }])
+                    }
                     MpvControl::TogglePause => json!(["cycle", "pause"]),
                     MpvControl::Skip => break,
                 };
@@ -674,5 +687,16 @@ mod tests {
         assert!(validate_pipe_outcome(true, false, 0).is_err());
         assert!(validate_pipe_outcome(true, true, 1024).is_err());
         assert!(validate_pipe_outcome(false, false, 1024).is_err());
+    }
+
+    #[test]
+    fn formats_dynaudnorm_af_ipc_command() {
+        assert!(DYNAUDNORM_AF.contains("dynaudnorm="));
+        let msg = format_ipc_command(json!(["set_property", "af", DYNAUDNORM_AF]), 7);
+        let parsed: Value = serde_json::from_str(msg.trim()).unwrap();
+        assert_eq!(parsed["request_id"], 7);
+        assert_eq!(parsed["command"][0], "set_property");
+        assert_eq!(parsed["command"][1], "af");
+        assert_eq!(parsed["command"][2], DYNAUDNORM_AF);
     }
 }

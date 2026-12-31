@@ -18,7 +18,7 @@ use crate::network::is_proxy_reachable;
 use crate::network::tls_split::TlsSplitProxy;
 use crate::player::bins::{bin_dir, check_engine_status};
 use crate::player::mpv::MpvControl;
-use crate::player::queue::{QueueLimits, RequestQueue};
+use crate::player::queue::{load_history, HistoryEntry, QueueLimits, RequestQueue};
 use crate::player::resolver::parse_request_input;
 use crate::triggers::twitch::api::{TwitchApi, DEFAULT_REWARD_PROMPT};
 use crate::triggers::twitch::auth::TwitchAuth;
@@ -54,6 +54,9 @@ pub enum BotUiUpdate {
         queue_lines: Vec<String>,
     },
     BanListChanged(Vec<String>),
+    HistoryChanged(Vec<HistoryEntry>),
+    QueueClosed(bool),
+    VolumeChanged(u8),
     Progress {
         elapsed_sec: u64,
         duration_sec: Option<u64>,
@@ -271,9 +274,10 @@ pub async fn run_twitch_bot(
         }
     }
 
-    // 5. Queue + ban list + playback loop
+    // 5. Queue + ban list + history + playback loop
     let queue_path = config_dir.join("queue.json");
     let ban_path = config_dir.join("banned.json");
+    let history_path = config_dir.join("history.json");
     let limits = QueueLimits {
         max_queue_size: config.twitch.max_queue_size,
         max_per_user: config.twitch.max_per_user,
@@ -287,13 +291,20 @@ pub async fn run_twitch_bot(
     ));
     let queue = Arc::new(Mutex::new(initial_queue));
 
+    let initial_history = load_history(&history_path);
+    let _ = ui_tx.send(BotUiUpdate::HistoryChanged(initial_history.clone()));
+    let history = Arc::new(Mutex::new(initial_history));
+
     let wake_player = Arc::new(Notify::new());
-    let live_volume = Arc::new(AtomicU8::new(config.twitch.player_volume.clamp(5, 100)));
+    let initial_vol = config.twitch.player_volume.clamp(5, 100);
+    let live_volume = Arc::new(AtomicU8::new(initial_vol));
+    let live_normalize = Arc::new(AtomicBool::new(config.twitch.normalize_volume));
+    let queue_closed = Arc::new(AtomicBool::new(false));
     let clip_enabled = Arc::new(AtomicBool::new(config.twitch.clip_enabled));
     {
         let mut hub = clip_hub.lock().unwrap();
         hub.clip_enabled = config.twitch.clip_enabled;
-        hub.desired_volume = config.twitch.player_volume.clamp(5, 100);
+        hub.desired_volume = initial_vol;
     }
     let mpv_ctrl_slot: Arc<Mutex<Option<mpsc::UnboundedSender<MpvControl>>>> =
         Arc::new(Mutex::new(None));
@@ -301,7 +312,10 @@ pub async fn run_twitch_bot(
 
     live.update(|snap| {
         snap.bot_running = true;
+        snap.player_volume = initial_vol;
+        snap.queue_closed = false;
     });
+    let _ = ui_tx.send(BotUiUpdate::QueueClosed(false));
 
     let live_twitch = Arc::new(Mutex::new(config.twitch.clone()));
     let live_network = Arc::new(Mutex::new(config.network.clone()));
@@ -320,6 +334,7 @@ pub async fn run_twitch_bot(
         manageable_rewards: Arc::clone(&manageable_rewards),
         queue: Arc::clone(&queue),
         queue_path: Arc::new(queue_path.clone()),
+        queue_closed: Arc::clone(&queue_closed),
         wake_player: Arc::clone(&wake_player),
         live: Arc::clone(&live),
         ui_tx: ui_tx.clone(),
@@ -367,9 +382,12 @@ pub async fn run_twitch_bot(
     let playback_task = spawn_playback_task(
         Arc::clone(&queue),
         queue_path.clone(),
+        Arc::clone(&history),
+        history_path.clone(),
         Arc::clone(&wake_player),
         Arc::clone(&mpv_ctrl_slot),
         Arc::clone(&live_volume),
+        Arc::clone(&live_normalize),
         Arc::clone(&clip_enabled),
         Arc::clone(&clip_hub),
         Arc::clone(&arbiter),
@@ -454,9 +472,93 @@ pub async fn run_twitch_bot(
                     ControlCommand::SetVolume(vol) => {
                         let clamped = vol.clamp(5, 100);
                         live_volume.store(clamped, Ordering::Relaxed);
+                        clip_hub.lock().unwrap().desired_volume = clamped;
+                        live_twitch.lock().unwrap().player_volume = clamped;
+                        live.update(|snap| snap.player_volume = clamped);
                         if let Some(ref tx) = *mpv_ctrl_slot.lock().unwrap() {
                             let _ = tx.send(MpvControl::SetVolume(clamped));
                         }
+                        let _ = ui_tx.send(BotUiUpdate::VolumeChanged(clamped));
+                    }
+                    ControlCommand::MoveQueueItem { from, to } => {
+                        let moved = {
+                            let mut q = queue.lock().unwrap();
+                            let ok = q.move_item(from, to);
+                            if ok {
+                                q.save(&queue_path);
+                            }
+                            ok
+                        };
+                        if moved {
+                            let np = live.read().now_playing;
+                            sync_ui_and_overlay(&queue, &live, &ui_tx, np);
+                        }
+                    }
+                    ControlCommand::PromoteQueueItem(idx) => {
+                        let moved = {
+                            let mut q = queue.lock().unwrap();
+                            let ok = q.promote_to_front(idx);
+                            if ok {
+                                q.save(&queue_path);
+                            }
+                            ok
+                        };
+                        if moved {
+                            let np = live.read().now_playing;
+                            sync_ui_and_overlay(&queue, &live, &ui_tx, np);
+                        }
+                    }
+                    ControlCommand::ToggleQueueClosed => {
+                        let now_closed = !queue_closed.load(Ordering::Relaxed);
+                        queue_closed.store(now_closed, Ordering::Relaxed);
+                        live.update(|snap| snap.queue_closed = now_closed);
+                        let _ = ui_tx.send(BotUiUpdate::QueueClosed(now_closed));
+                        let clip_on = clip_enabled.load(Ordering::Relaxed);
+                        for (rid_opt, is_clip_rew) in
+                            [(reward_id.as_deref(), false), (clip_reward_id.as_deref(), true)]
+                        {
+                            if let Some(rid) = rid_opt
+                                && (!is_clip_rew || clip_on)
+                                && manageable_rewards.lock().unwrap().contains(rid)
+                            {
+                                let _ = api
+                                    .set_reward_paused(&auth, &broadcaster_id, rid, now_closed)
+                                    .await;
+                            }
+                        }
+                        let status_msg = if now_closed {
+                            format!("Приём заказов закрыт (@{broadcaster_login}) — очередь доигрывает")
+                        } else {
+                            format!("Приём заказов открыт (@{broadcaster_login})")
+                        };
+                        let _ = ui_tx.send(BotUiUpdate::Status(status_msg));
+                    }
+                    ControlCommand::ReplayTrack { url, with_clip } => {
+                        let effective_clip = with_clip && clip_enabled.load(Ordering::Relaxed);
+                        let ctx = req_ctx.clone();
+                        let login = broadcaster_login.clone();
+                        tokio::spawn(async move {
+                            handle_song_request(
+                                ctx,
+                                "streamer".to_string(),
+                                login,
+                                url,
+                                String::new(),
+                                String::new(),
+                                effective_clip,
+                                true,
+                                true,
+                            )
+                            .await;
+                        });
+                    }
+                    ControlCommand::ClearHistory => {
+                        {
+                            let mut h = history.lock().unwrap();
+                            h.clear();
+                            crate::player::queue::save_history(&history_path, &h);
+                        }
+                        let _ = ui_tx.send(BotUiUpdate::HistoryChanged(Vec::new()));
                     }
                     ControlCommand::RemoveAt(idx) => {
                         let removed = {
@@ -825,6 +927,13 @@ pub async fn run_twitch_bot(
                             user_cooldown_seconds: new_tc.user_cooldown_seconds,
                             max_track_seconds: new_tc.max_track_seconds,
                         });
+                        let new_norm = new_tc.normalize_volume;
+                        let prev_norm = live_normalize.swap(new_norm, Ordering::Relaxed);
+                        if prev_norm != new_norm
+                            && let Some(ref tx) = *mpv_ctrl_slot.lock().unwrap()
+                        {
+                            let _ = tx.send(MpvControl::SetNormalize(new_norm));
+                        }
                         *live_twitch.lock().unwrap() = *new_tc;
                         info!("Конфигурация бота обновлена без перезапуска");
 
@@ -1220,11 +1329,13 @@ pub async fn run_twitch_bot(
     let still_paused = arbiter.is_paused_by_us().await;
     live.update(|snap| {
         snap.bot_running = false;
+        snap.queue_closed = false;
         snap.now_playing = None;
         snap.paused_by_bot = still_paused;
         snap.player_paused = false;
         snap.elapsed_seconds = 0;
     });
+    let _ = ui_tx.send(BotUiUpdate::QueueClosed(false));
     let _ = ui_tx.send(BotUiUpdate::Running(false));
     let _ = ui_tx.send(BotUiUpdate::Status("Бот остановлен (награда на паузе)".into()));
 }

@@ -44,6 +44,8 @@ pub struct LiveSnapshot {
     pub obs_connected: bool,
     pub paused_by_bot: bool,
     pub player_paused: bool,
+    pub player_volume: u8,
+    pub queue_closed: bool,
     pub elapsed_seconds: u64,
     pub now_playing: Option<TrackSummary>,
     pub queue: Vec<TrackSummary>,
@@ -94,6 +96,17 @@ pub enum ControlCommand {
     TogglePause,
     SetVolume(u8),
     RemoveAt(usize),
+    MoveQueueItem {
+        from: usize,
+        to: usize,
+    },
+    PromoteQueueItem(usize),
+    ToggleQueueClosed,
+    ReplayTrack {
+        url: String,
+        with_clip: bool,
+    },
+    ClearHistory,
     ClearQueue,
     AddManual(String),
     BanCurrent,
@@ -285,6 +298,17 @@ struct AddTrackBody {
 }
 
 #[derive(Deserialize)]
+struct VolumeBody {
+    volume: u8,
+}
+
+#[derive(Deserialize)]
+struct MoveQueueBody {
+    from: usize,
+    to: usize,
+}
+
+#[derive(Deserialize)]
 struct ClipStreamQuery {
     v: Option<u64>,
 }
@@ -423,9 +447,13 @@ pub fn build_router(state: WebState) -> Router {
         .route("/api/clip/error", post(api_clip_error))
         .route("/api/skip", post(api_skip))
         .route("/api/pause", post(api_pause))
+        .route("/api/volume", post(api_volume))
         .route("/api/ban", post(api_ban))
         .route("/api/clear", post(api_clear))
         .route("/api/remove/{idx}", post(api_remove))
+        .route("/api/queue/move", post(api_queue_move))
+        .route("/api/queue/promote/{idx}", post(api_queue_promote))
+        .route("/api/queue/toggle-accepting", post(api_queue_toggle_accepting))
         .route("/api/add", post(api_add))
         .layer(middleware::from_fn(local_security_guard))
         .with_state(state)
@@ -597,6 +625,39 @@ async fn api_clear(State(st): State<WebState>) -> Json<serde_json::Value> {
 
 async fn api_remove(State(st): State<WebState>, Path(idx): Path<usize>) -> Json<serde_json::Value> {
     let _ = st.cmd_tx.send(ControlCommand::RemoveAt(idx));
+    Json(serde_json::json!({ "ok": true }))
+}
+
+async fn api_volume(
+    State(st): State<WebState>,
+    Json(body): Json<VolumeBody>,
+) -> Json<serde_json::Value> {
+    let vol = body.volume.clamp(5, 100);
+    let _ = st.cmd_tx.send(ControlCommand::SetVolume(vol));
+    Json(serde_json::json!({ "ok": true, "volume": vol }))
+}
+
+async fn api_queue_move(
+    State(st): State<WebState>,
+    Json(body): Json<MoveQueueBody>,
+) -> Json<serde_json::Value> {
+    let _ = st.cmd_tx.send(ControlCommand::MoveQueueItem {
+        from: body.from,
+        to: body.to,
+    });
+    Json(serde_json::json!({ "ok": true }))
+}
+
+async fn api_queue_promote(
+    State(st): State<WebState>,
+    Path(idx): Path<usize>,
+) -> Json<serde_json::Value> {
+    let _ = st.cmd_tx.send(ControlCommand::PromoteQueueItem(idx));
+    Json(serde_json::json!({ "ok": true }))
+}
+
+async fn api_queue_toggle_accepting(State(st): State<WebState>) -> Json<serde_json::Value> {
+    let _ = st.cmd_tx.send(ControlCommand::ToggleQueueClosed);
     Json(serde_json::json!({ "ok": true }))
 }
 
@@ -1050,6 +1111,101 @@ mod tests {
         assert!(second_str.contains(r#""bot_running":true"#), "second={second_str}");
 
         drop(resp);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn dock_control_endpoints_dispatch_volume_reorder_and_close_queue() {
+        let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
+        let (focus_tx, _focus_rx) = mpsc::unbounded_channel();
+        let state = WebState {
+            live: Arc::new(SharedLiveState::new()),
+            clip_hub: Arc::new(Mutex::new(ClipHub::new(false, 80))),
+            cmd_tx,
+            focus_tx,
+            oauth_slot: Arc::new(Mutex::new(None)),
+            direct_http: WebState::build_direct_http(),
+            proxy_http_cache: Arc::new(Mutex::new(HashMap::new())),
+        };
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, build_router(state)).await;
+        });
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let base = format!("http://{addr}");
+
+        // Cross-site Origin must still be blocked on all new endpoints
+        for (path, body) in [
+            ("/api/volume", Some(serde_json::json!({ "volume": 50 }))),
+            ("/api/queue/move", Some(serde_json::json!({ "from": 2, "to": 0 }))),
+            ("/api/queue/promote/1", None),
+            ("/api/queue/toggle-accepting", None),
+        ] {
+            let mut req = client
+                .post(format!("{base}{path}"))
+                .header(header::ORIGIN, "https://evil.example");
+            if let Some(json_body) = body {
+                req = req.json(&json_body);
+            }
+            assert_eq!(req.send().await.unwrap().status(), StatusCode::FORBIDDEN);
+        }
+
+        // Valid local requests dispatch expected ControlCommands
+        assert_eq!(
+            client
+                .post(format!("{base}/api/volume"))
+                .json(&serde_json::json!({ "volume": 150 }))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        assert!(matches!(cmd_rx.recv().await, Some(ControlCommand::SetVolume(100))));
+
+        assert_eq!(
+            client
+                .post(format!("{base}/api/queue/move"))
+                .json(&serde_json::json!({ "from": 2, "to": 1 }))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        assert!(matches!(
+            cmd_rx.recv().await,
+            Some(ControlCommand::MoveQueueItem { from: 2, to: 1 })
+        ));
+
+        assert_eq!(
+            client
+                .post(format!("{base}/api/queue/promote/3"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        assert!(matches!(
+            cmd_rx.recv().await,
+            Some(ControlCommand::PromoteQueueItem(3))
+        ));
+
+        assert_eq!(
+            client
+                .post(format!("{base}/api/queue/toggle-accepting"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        assert!(matches!(cmd_rx.recv().await, Some(ControlCommand::ToggleQueueClosed)));
+
         server.abort();
     }
 }

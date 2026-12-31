@@ -143,6 +143,8 @@ pub struct TwitchConfig {
     pub max_per_user: usize,
     pub user_cooldown_seconds: u64,
     pub player_volume: u8,
+    /// Enable soft `dynaudnorm` loudness normalization inside `mpv`.
+    pub normalize_volume: bool,
 }
 
 impl Default for TwitchConfig {
@@ -172,6 +174,7 @@ impl Default for TwitchConfig {
             max_per_user: 2,
             user_cooldown_seconds: 60,
             player_volume: 85,
+            normalize_volume: true,
         }
     }
 }
@@ -301,6 +304,7 @@ mod tests {
         let def = AppConfig::load_or_default(&path);
         assert_eq!(def.obs.port, 4455);
         assert!(def.media.smooth_fade);
+        assert!(def.twitch.normalize_volume);
         assert_eq!(def.network.youtube_transport, YoutubeTransportMode::Auto);
 
         let mut custom = def;
@@ -314,6 +318,7 @@ mod tests {
         custom.twitch.clip_reward_title = "Клип на экран".into();
         custom.twitch.clip_reward_cost = 1500;
         custom.twitch.announce_in_chat = false;
+        custom.twitch.normalize_volume = false;
         custom.save(&path).expect("save config");
 
         let loaded = AppConfig::load_or_default(&path);
@@ -327,6 +332,7 @@ mod tests {
         assert_eq!(loaded.twitch.clip_reward_title, "Клип на экран");
         assert_eq!(loaded.twitch.clip_reward_cost, 1500);
         assert!(!loaded.twitch.announce_in_chat);
+        assert!(!loaded.twitch.normalize_volume);
 
         let _ = fs::remove_dir_all(&dir);
     }
