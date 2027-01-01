@@ -49,6 +49,7 @@ pub struct ParsedRequest {
     pub provider: MediaProvider,
     /// Canonical URL or `ytsearch1:...` query passed to `yt-dlp`.
     pub target: String,
+    pub is_youtube_short: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -57,10 +58,13 @@ pub struct ResolvedTrack {
     pub url: String,
     pub duration_seconds: Option<u64>,
     pub provider: MediaProvider,
+    pub uploader: Option<String>,
+    pub view_count: Option<u64>,
+    pub age_limit: Option<u64>,
 }
 
-/// Extract a valid 11-character YouTube video ID from any common YouTube URL format.
-pub fn extract_youtube_video_id(input: &str) -> Option<String> {
+/// Extract a valid 11-character YouTube video ID and whether the URL is a `/shorts/` link.
+fn extract_youtube_video_info(input: &str) -> Option<(String, bool)> {
     let trimmed = input.trim();
     if trimmed.is_empty() {
         return None;
@@ -83,13 +87,13 @@ pub fn extract_youtube_video_id(input: &str) -> Option<String> {
     let path = parsed.path();
     if host == "youtu.be" {
         let id = path.trim_start_matches('/').split('/').next()?;
-        return is_valid_yt_id(id).then(|| id.to_string());
+        return is_valid_yt_id(id).then(|| (id.to_string(), false));
     }
 
     if path == "/watch" || path == "/watch/" {
         for (k, v) in parsed.query_pairs() {
             if k == "v" && is_valid_yt_id(&v) {
-                return Some(v.into_owned());
+                return Some((v.into_owned(), false));
             }
         }
         return None;
@@ -98,7 +102,7 @@ pub fn extract_youtube_video_id(input: &str) -> Option<String> {
     for prefix in ["/shorts/", "/embed/", "/v/"] {
         if let Some(rest) = path.strip_prefix(prefix) {
             let id = rest.split('/').next()?;
-            return is_valid_yt_id(id).then(|| id.to_string());
+            return is_valid_yt_id(id).then(|| (id.to_string(), prefix == "/shorts/"));
         }
     }
 
@@ -142,10 +146,11 @@ pub fn parse_request_input(input: &str, allow_text_search: bool) -> Result<Parse
     }
 
     // 1. Try YouTube first (normalizes & strips playlists)
-    if let Some(vid) = extract_youtube_video_id(trimmed) {
+    if let Some((vid, is_short)) = extract_youtube_video_info(trimmed) {
         return Ok(ParsedRequest {
             provider: MediaProvider::YouTube,
             target: format!("https://www.youtube.com/watch?v={vid}"),
+            is_youtube_short: is_short,
         });
     }
 
@@ -169,6 +174,7 @@ pub fn parse_request_input(input: &str, allow_text_search: bool) -> Result<Parse
             return Ok(ParsedRequest {
                 provider: MediaProvider::VkVideo,
                 target: parsed.to_string(),
+                is_youtube_short: false,
             });
         }
         if host == "rutube.ru" || host.ends_with(".rutube.ru") {
@@ -176,6 +182,7 @@ pub fn parse_request_input(input: &str, allow_text_search: bool) -> Result<Parse
             return Ok(ParsedRequest {
                 provider: MediaProvider::Rutube,
                 target: parsed.to_string(),
+                is_youtube_short: false,
             });
         }
         if host == "soundcloud.com" || host.ends_with(".soundcloud.com") {
@@ -183,6 +190,7 @@ pub fn parse_request_input(input: &str, allow_text_search: bool) -> Result<Parse
             return Ok(ParsedRequest {
                 provider: MediaProvider::SoundCloud,
                 target: parsed.to_string(),
+                is_youtube_short: false,
             });
         }
         return Err("Поддерживаются ссылки: YouTube, VK Video, Rutube и SoundCloud.".into());
@@ -193,10 +201,108 @@ pub fn parse_request_input(input: &str, allow_text_search: bool) -> Result<Parse
         return Ok(ParsedRequest {
             provider: MediaProvider::TextSearch,
             target: format!("ytsearch1:{trimmed}"),
+            is_youtube_short: false,
         });
     }
 
     Err("Нужна ссылка на YouTube, VK Video, Rutube или SoundCloud.".into())
+}
+
+/// Validate a parsed request against configured platform toggles and Shorts restriction.
+pub fn check_source_policy(
+    parsed: &ParsedRequest,
+    cfg: &crate::config::TwitchConfig,
+) -> Result<(), String> {
+    match parsed.provider {
+        MediaProvider::YouTube => {
+            if !cfg.allow_youtube {
+                return Err("Заказы с YouTube отключены на этом канале.".into());
+            }
+            if cfg.block_youtube_shorts && parsed.is_youtube_short {
+                return Err("YouTube Shorts запрещены настройками канала.".into());
+            }
+        }
+        MediaProvider::TextSearch => {
+            if !cfg.allow_text_search || !cfg.allow_youtube {
+                return Err("Поиск по названию трека (YouTube) отключён на этом канале.".into());
+            }
+        }
+        MediaProvider::VkVideo if !cfg.allow_vk_video => {
+            return Err("Заказы с VK Video отключены на этом канале.".into());
+        }
+        MediaProvider::Rutube if !cfg.allow_rutube => {
+            return Err("Заказы с Rutube отключены на этом канале.".into());
+        }
+        MediaProvider::SoundCloud if !cfg.allow_soundcloud => {
+            return Err("Заказы с SoundCloud отключены на этом канале.".into());
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// Validate resolved track metadata against duration, view-count, age-limit, and stop-word rules.
+/// Matched stop-words are intentionally never echoed back in error messages.
+pub fn check_content_policy(
+    resolved: &ResolvedTrack,
+    cfg: &crate::config::TwitchConfig,
+) -> Result<(), String> {
+    if cfg.min_track_seconds > 0
+        && let Some(dur) = resolved.duration_seconds
+        && dur < cfg.min_track_seconds
+    {
+        return Err(format!(
+            "Трек слишком короткий ({dur} с, минимум {} с).",
+            cfg.min_track_seconds
+        ));
+    }
+
+    if cfg.max_track_seconds > 0
+        && let Some(dur) = resolved.duration_seconds
+        && dur > cfg.max_track_seconds
+    {
+        return Err(format!(
+            "Трек слишком длинный ({} мин, лимит {} мин).",
+            dur / 60,
+            cfg.max_track_seconds / 60
+        ));
+    }
+
+    if cfg.block_age_restricted && resolved.age_limit.is_some_and(|age| age >= 18) {
+        return Err("Треки с ограничением 18+ запрещены настройками канала.".into());
+    }
+
+    if cfg.min_youtube_views > 0
+        && matches!(
+            resolved.provider,
+            MediaProvider::YouTube | MediaProvider::TextSearch
+        )
+        && let Some(views) = resolved.view_count
+        && views < cfg.min_youtube_views
+    {
+        return Err(format!(
+            "Слишком мало просмотров на YouTube ({views}, минимум {}).",
+            cfg.min_youtube_views
+        ));
+    }
+
+    if !cfg.stop_words.is_empty() {
+        let title_lower = resolved.title.to_lowercase();
+        let uploader_lower = resolved
+            .uploader
+            .as_deref()
+            .unwrap_or("")
+            .to_lowercase();
+        let hit = cfg.stop_words.iter().any(|raw| {
+            let needle = raw.trim().to_lowercase();
+            !needle.is_empty() && (title_lower.contains(&needle) || uploader_lower.contains(&needle))
+        });
+        if hit {
+            return Err("Трек отклонён фильтром стоп-слов канала.".into());
+        }
+    }
+
+    Ok(())
 }
 
 #[derive(Debug, Clone)]
@@ -293,12 +399,28 @@ pub async fn resolve_track(
     let duration_seconds = info
         .get("duration")
         .and_then(|v| v.as_u64().or_else(|| v.as_f64().map(|f| f as u64)));
+    let uploader = info
+        .get("uploader")
+        .or_else(|| info.get("channel"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let view_count = info
+        .get("view_count")
+        .and_then(|v| v.as_u64().or_else(|| v.as_f64().map(|f| f as u64)));
+    let age_limit = info
+        .get("age_limit")
+        .and_then(|v| v.as_u64().or_else(|| v.as_f64().map(|f| f as u64)));
 
     Ok(ResolvedTrack {
         title,
         url,
         duration_seconds,
         provider: req.provider,
+        uploader,
+        view_count,
+        age_limit,
     })
 }
 
@@ -481,5 +603,87 @@ mod tests {
         )
         .unwrap();
         assert_eq!(vk.target, "https://vkvideo.ru/video-1_2?t=30");
+    }
+
+    #[test]
+    fn source_policy_blocks_disabled_platforms_and_shorts() {
+        let short = parse_request_input("https://www.youtube.com/shorts/dQw4w9WgXcQ", false).unwrap();
+        assert!(short.is_youtube_short);
+        let normal = parse_request_input("https://youtu.be/dQw4w9WgXcQ", false).unwrap();
+        assert!(!normal.is_youtube_short);
+        let vk = parse_request_input("https://vkvideo.ru/video-1_2", false).unwrap();
+        let sc = parse_request_input("https://soundcloud.com/a/b", false).unwrap();
+
+        let mut cfg = crate::config::TwitchConfig::default();
+        assert!(check_source_policy(&short, &cfg).is_ok());
+
+        cfg.block_youtube_shorts = true;
+        assert!(check_source_policy(&short, &cfg).is_err());
+        assert!(check_source_policy(&normal, &cfg).is_ok());
+
+        cfg.allow_youtube = false;
+        assert!(check_source_policy(&normal, &cfg).is_err());
+        assert!(check_source_policy(&vk, &cfg).is_ok());
+
+        cfg.allow_vk_video = false;
+        assert!(check_source_policy(&vk, &cfg).is_err());
+
+        cfg.allow_soundcloud = false;
+        assert!(check_source_policy(&sc, &cfg).is_err());
+    }
+
+    #[test]
+    fn content_policy_checks_duration_views_age_and_stopwords() {
+        let cfg = crate::config::TwitchConfig {
+            min_track_seconds: 30,
+            max_track_seconds: 300,
+            min_youtube_views: 1000,
+            block_age_restricted: true,
+            stop_words: vec!["earrape".into(), "запрещено".into()],
+            ..Default::default()
+        };
+
+        let mut track = ResolvedTrack {
+            title: "Кино — Группа крови".into(),
+            url: "https://www.youtube.com/watch?v=dQw4w9WgXcQ".into(),
+            duration_seconds: Some(200),
+            provider: MediaProvider::YouTube,
+            uploader: Some("Kino Official".into()),
+            view_count: Some(50_000),
+            age_limit: Some(0),
+        };
+        assert!(check_content_policy(&track, &cfg).is_ok());
+
+        // Too short
+        track.duration_seconds = Some(10);
+        assert!(check_content_policy(&track, &cfg).is_err());
+        // Too long
+        track.duration_seconds = Some(400);
+        assert!(check_content_policy(&track, &cfg).is_err());
+        track.duration_seconds = Some(200);
+
+        // Age limit
+        track.age_limit = Some(18);
+        assert!(check_content_policy(&track, &cfg).is_err());
+        track.age_limit = Some(0);
+
+        // Low YouTube views rejected, VK Video unaffected
+        track.view_count = Some(50);
+        assert!(check_content_policy(&track, &cfg).is_err());
+        track.provider = MediaProvider::VkVideo;
+        assert!(check_content_policy(&track, &cfg).is_ok());
+        track.provider = MediaProvider::YouTube;
+        track.view_count = Some(50_000);
+
+        // Stop-word in title (case-insensitive) — must NOT echo matched word
+        track.title = "Track EARRAPE mix".into();
+        let err = check_content_policy(&track, &cfg).unwrap_err();
+        assert!(!err.to_lowercase().contains("earrape"));
+
+        // Stop-word in uploader (Cyrillic case-insensitive)
+        track.title = "Normal song".into();
+        track.uploader = Some("Канал ЗАПРЕЩЕНО".into());
+        let err2 = check_content_policy(&track, &cfg).unwrap_err();
+        assert!(!err2.to_lowercase().contains("запрещено"));
     }
 }

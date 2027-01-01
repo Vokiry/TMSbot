@@ -139,9 +139,36 @@ pub struct TwitchConfig {
     pub clip_reward_title: String,
     pub clip_reward_cost: u32,
     pub max_track_seconds: u64,
+    pub min_track_seconds: u64,
     pub max_queue_size: usize,
     pub max_per_user: usize,
+    /// When true, the viewer's currently playing track counts toward `max_per_user`.
+    pub count_active_track_in_user_limit: bool,
+    /// Maximum tracks per viewer inside a rolling window (`0` = disabled).
+    pub max_per_user_window: usize,
+    /// Rolling window duration in minutes for `max_per_user_window`.
+    pub user_limit_window_minutes: u64,
     pub user_cooldown_seconds: u64,
+    /// Minimum pause between any two viewer requests (`0` = disabled).
+    pub global_cooldown_seconds: u64,
+    /// Window in minutes during which duplicate URLs are rejected (`0` = disabled).
+    pub dedup_window_minutes: u64,
+    /// When true, users in `sr_whitelist` bypass queue/cooldown/window limits.
+    pub whitelist_bypasses_limits: bool,
+    /// When true, channel moderators bypass queue/cooldown/window limits for chat requests.
+    pub mods_bypass_limits: bool,
+    /// Minimum YouTube view count (`0` = disabled; does not affect VK Video / Rutube).
+    pub min_youtube_views: u64,
+    pub block_age_restricted: bool,
+    pub block_youtube_shorts: bool,
+    pub allow_youtube: bool,
+    pub allow_vk_video: bool,
+    pub allow_rutube: bool,
+    pub allow_soundcloud: bool,
+    /// Case-insensitive substrings rejected in resolved track title or uploader/channel.
+    pub stop_words: Vec<String>,
+    /// Lowercase Twitch logins banned from requesting music on this channel.
+    pub banned_users: Vec<String>,
     pub player_volume: u8,
     /// Enable soft `dynaudnorm` loudness normalization inside `mpv`.
     pub normalize_volume: bool,
@@ -170,9 +197,26 @@ impl Default for TwitchConfig {
             clip_reward_title: "Заказ музыки с клипом".to_string(),
             clip_reward_cost: 1000,
             max_track_seconds: 360,
+            min_track_seconds: 0,
             max_queue_size: 20,
             max_per_user: 2,
+            count_active_track_in_user_limit: true,
+            max_per_user_window: 0,
+            user_limit_window_minutes: 60,
             user_cooldown_seconds: 60,
+            global_cooldown_seconds: 0,
+            dedup_window_minutes: 30,
+            whitelist_bypasses_limits: false,
+            mods_bypass_limits: true,
+            min_youtube_views: 0,
+            block_age_restricted: true,
+            block_youtube_shorts: false,
+            allow_youtube: true,
+            allow_vk_video: true,
+            allow_rutube: true,
+            allow_soundcloud: true,
+            stop_words: Vec::new(),
+            banned_users: Vec::new(),
             player_volume: 85,
             normalize_volume: true,
         }
@@ -305,6 +349,23 @@ mod tests {
         assert_eq!(def.obs.port, 4455);
         assert!(def.media.smooth_fade);
         assert!(def.twitch.normalize_volume);
+        assert!(def.twitch.count_active_track_in_user_limit);
+        assert_eq!(def.twitch.max_per_user_window, 0);
+        assert_eq!(def.twitch.user_limit_window_minutes, 60);
+        assert_eq!(def.twitch.global_cooldown_seconds, 0);
+        assert_eq!(def.twitch.dedup_window_minutes, 30);
+        assert!(!def.twitch.whitelist_bypasses_limits);
+        assert!(def.twitch.mods_bypass_limits);
+        assert_eq!(def.twitch.min_track_seconds, 0);
+        assert_eq!(def.twitch.min_youtube_views, 0);
+        assert!(def.twitch.block_age_restricted);
+        assert!(!def.twitch.block_youtube_shorts);
+        assert!(def.twitch.allow_youtube);
+        assert!(def.twitch.allow_vk_video);
+        assert!(def.twitch.allow_rutube);
+        assert!(def.twitch.allow_soundcloud);
+        assert!(def.twitch.stop_words.is_empty());
+        assert!(def.twitch.banned_users.is_empty());
         assert_eq!(def.network.youtube_transport, YoutubeTransportMode::Auto);
 
         let mut custom = def;
@@ -319,6 +380,20 @@ mod tests {
         custom.twitch.clip_reward_cost = 1500;
         custom.twitch.announce_in_chat = false;
         custom.twitch.normalize_volume = false;
+        custom.twitch.count_active_track_in_user_limit = false;
+        custom.twitch.max_per_user_window = 5;
+        custom.twitch.user_limit_window_minutes = 90;
+        custom.twitch.global_cooldown_seconds = 15;
+        custom.twitch.dedup_window_minutes = 45;
+        custom.twitch.whitelist_bypasses_limits = true;
+        custom.twitch.mods_bypass_limits = false;
+        custom.twitch.min_track_seconds = 20;
+        custom.twitch.min_youtube_views = 1000;
+        custom.twitch.block_age_restricted = false;
+        custom.twitch.block_youtube_shorts = true;
+        custom.twitch.allow_soundcloud = false;
+        custom.twitch.stop_words = vec!["earrape".into()];
+        custom.twitch.banned_users = vec!["troll_user".into()];
         custom.save(&path).expect("save config");
 
         let loaded = AppConfig::load_or_default(&path);
@@ -333,6 +408,30 @@ mod tests {
         assert_eq!(loaded.twitch.clip_reward_cost, 1500);
         assert!(!loaded.twitch.announce_in_chat);
         assert!(!loaded.twitch.normalize_volume);
+        assert!(!loaded.twitch.count_active_track_in_user_limit);
+        assert_eq!(loaded.twitch.max_per_user_window, 5);
+        assert_eq!(loaded.twitch.user_limit_window_minutes, 90);
+        assert_eq!(loaded.twitch.global_cooldown_seconds, 15);
+        assert_eq!(loaded.twitch.dedup_window_minutes, 45);
+        assert!(loaded.twitch.whitelist_bypasses_limits);
+        assert!(!loaded.twitch.mods_bypass_limits);
+        assert_eq!(loaded.twitch.min_track_seconds, 20);
+        assert_eq!(loaded.twitch.min_youtube_views, 1000);
+        assert!(!loaded.twitch.block_age_restricted);
+        assert!(loaded.twitch.block_youtube_shorts);
+        assert!(!loaded.twitch.allow_soundcloud);
+        assert_eq!(loaded.twitch.stop_words, vec!["earrape"]);
+        assert_eq!(loaded.twitch.banned_users, vec!["troll_user"]);
+
+        // Legacy minimal config deserializes with safe defaults
+        let legacy_path = dir.join("legacy_config.json");
+        fs::write(&legacy_path, r#"{"twitch":{"max_per_user":3}}"#).unwrap();
+        let legacy = AppConfig::load_or_default(&legacy_path);
+        assert_eq!(legacy.twitch.max_per_user, 3);
+        assert!(legacy.twitch.count_active_track_in_user_limit);
+        assert_eq!(legacy.twitch.dedup_window_minutes, 30);
+        assert!(legacy.twitch.block_age_restricted);
+        assert!(legacy.twitch.allow_youtube);
 
         let _ = fs::remove_dir_all(&dir);
     }

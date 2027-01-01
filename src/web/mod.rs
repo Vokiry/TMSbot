@@ -113,6 +113,7 @@ pub enum ControlCommand {
     BanUrl(String),
     UnbanUrl(String),
     ClearBans,
+    ResetUserLimits,
     SyncReward {
         title: String,
         cost: u32,

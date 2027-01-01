@@ -500,8 +500,8 @@ component SwissTab inherits Rectangle {
     }
 
     HorizontalLayout {
-        padding-left: 12px;
-        padding-right: 12px;
+        padding-left: 8px;
+        padding-right: 8px;
         alignment: center;
 
         Text {
@@ -511,6 +511,7 @@ component SwissTab inherits Rectangle {
             font-weight: active ? 600 : 500;
             color: active ? Theme.accent : (ta.has-hover ? Theme.text-primary : Theme.text-secondary);
             vertical-alignment: center;
+            overflow: elide;
         }
     }
 
@@ -660,7 +661,7 @@ export component AppWindow inherits Window {
     in-out property <float> release-delay-sec: 3.0;
 
     // Twitch & Reward state
-    in property <string> app-version: "1.1.1";
+    in property <string> app-version: "1.2.0";
     in property <string> update-available-version: "";
     in-out property <string> twitch-client-id: "";
     in property <bool> twitch-logged-in: false;
@@ -673,9 +674,29 @@ export component AppWindow inherits Window {
     in-out property <string> clip-reward-title: "Заказ музыки с клипом";
     in-out property <string> clip-reward-cost: "1000";
     in-out property <string> max-track-min: "6";
+    in-out property <string> min-track-sec: "0";
     in-out property <string> user-cooldown-sec: "60";
+    in-out property <string> global-cooldown-sec: "0";
+    in-out property <string> dedup-window-min: "30";
     in-out property <string> max-queue-size: "20";
     in-out property <string> max-per-user: "2";
+    in-out property <bool> count-active-track-in-user-limit: true;
+    in-out property <string> max-per-user-window: "0";
+    in-out property <string> user-limit-window-min: "60";
+    in-out property <bool> whitelist-bypasses-limits: false;
+    in-out property <bool> mods-bypass-limits: true;
+    in-out property <string> min-youtube-views: "0";
+    in-out property <bool> block-age-restricted: true;
+    in-out property <bool> block-youtube-shorts: false;
+    in-out property <bool> allow-youtube: true;
+    in-out property <bool> allow-vk-video: true;
+    in-out property <bool> allow-rutube: true;
+    in-out property <bool> allow-soundcloud: true;
+    in-out property <string> stop-word-input: "";
+    in property <[string]> stop-word-items: [];
+    in-out property <string> ban-user-input: "";
+    in property <[string]> banned-user-items: [];
+    in property <string> moderation-feedback-text: "";
     in-out property <string> ban-url-input: "";
     in property <[string]> banned-items: [];
     in property <string> reward-status-text: "Награда создастся автоматически при запуске плеера";
@@ -769,6 +790,13 @@ export component AppWindow inherits Window {
     callback add-ban-url();
     callback remove-ban-url(int);
     callback clear-ban-list();
+    callback reset-user-limits();
+    callback add-stop-word();
+    callback remove-stop-word(int);
+    callback clear-stop-words();
+    callback add-ban-user();
+    callback remove-ban-user(int);
+    callback clear-ban-users();
 
     VerticalLayout {
         padding: 16px;
@@ -941,9 +969,16 @@ export component AppWindow inherits Window {
 
                 SwissTab {
                     horizontal-stretch: 1;
-                    label: "Фон, OBS и сеть";
+                    label: "Модерация";
                     active: active-tab == 2;
                     clicked => { active-tab = 2; }
+                }
+
+                SwissTab {
+                    horizontal-stretch: 1;
+                    label: "Фон, OBS и сеть";
+                    active: active-tab == 3;
+                    clicked => { active-tab = 3; }
                 }
             }
         }
@@ -2019,83 +2054,6 @@ export component AppWindow inherits Window {
                                         }
                                     }
 
-                                    // Limits
-                                    HorizontalLayout {
-                                        spacing: 12px;
-
-                                        VerticalLayout {
-                                            horizontal-stretch: 1;
-                                            spacing: 4px;
-                                            Text {
-                                                text: "Макс. длительность трека (мин)";
-                                                font-family: Theme.font-sans;
-                                                font-size: 12px;
-                                                color: Theme.text-secondary;
-                                            }
-                                            SwissInput {
-                                                mono: true;
-                                                text <=> max-track-min;
-                                                placeholder-text: "6";
-                                                edited => { settings-changed(); }
-                                            }
-                                        }
-
-                                        VerticalLayout {
-                                            horizontal-stretch: 1;
-                                            spacing: 4px;
-                                            Text {
-                                                text: "Кулдаун на зрителя (сек)";
-                                                font-family: Theme.font-sans;
-                                                font-size: 12px;
-                                                color: Theme.text-secondary;
-                                            }
-                                            SwissInput {
-                                                mono: true;
-                                                text <=> user-cooldown-sec;
-                                                placeholder-text: "60";
-                                                edited => { settings-changed(); }
-                                            }
-                                        }
-                                    }
-
-                                    HorizontalLayout {
-                                        spacing: 12px;
-
-                                        VerticalLayout {
-                                            horizontal-stretch: 1;
-                                            spacing: 4px;
-                                            Text {
-                                                text: "Макс. длина очереди (0: без лимита)";
-                                                font-family: Theme.font-sans;
-                                                font-size: 12px;
-                                                color: Theme.text-secondary;
-                                            }
-                                            SwissInput {
-                                                mono: true;
-                                                text <=> max-queue-size;
-                                                placeholder-text: "20";
-                                                edited => { settings-changed(); }
-                                            }
-                                        }
-
-                                        VerticalLayout {
-                                            horizontal-stretch: 1;
-                                            spacing: 4px;
-                                            Text {
-                                                text: "Треков от зрителя (0: без лимита)";
-                                                font-family: Theme.font-sans;
-                                                font-size: 12px;
-                                                color: Theme.text-secondary;
-                                            }
-                                            SwissInput {
-                                                mono: true;
-                                                text <=> max-per-user;
-                                                placeholder-text: "2";
-                                                edited => { settings-changed(); }
-                                            }
-                                        }
-                                    }
-
                                     // Rule toggles
                                     HorizontalLayout {
                                         spacing: 16px;
@@ -2124,16 +2082,10 @@ export component AppWindow inherits Window {
                                             toggled => { settings-changed(); }
                                         }
                                         SwissCheckBox {
-                                            text: "Поиск по названию трека";
-                                            checked <=> allow-text-search;
+                                            text: "Тихий режим (без сообщений в чат)";
+                                            checked <=> non-verbose-mode;
                                             toggled => { settings-changed(); }
                                         }
-                                    }
-
-                                    SwissCheckBox {
-                                        text: "Тихий режим (без сообщений в чат)";
-                                        checked <=> non-verbose-mode;
-                                        toggled => { settings-changed(); }
                                     }
 
                                     // Recessed OLED Status Readout
@@ -2382,8 +2334,620 @@ export component AppWindow inherits Window {
                                     }
                                 }
                             }
+                        }
+                    }
+                }
+            }
+        }
 
-                            // Cell 4: Track Ban List
+        // ====================================================================
+        // TAB 3: MODERATION, LIMITS & SECURITY
+        // ====================================================================
+        if active-tab == 2 : ScrollView {
+            vertical-stretch: 1;
+            content-width: self.visible-width;
+            content-height: max(self.visible-height, tab2-mod-layout.preferred-height);
+            horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
+            vertical-scrollbar-policy: ScrollBarPolicy.always-on;
+
+            Rectangle {
+                height: max(parent.visible-height, tab2-mod-layout.preferred-height);
+                background: transparent;
+
+                tab2-mod-layout := VerticalLayout {
+                    padding-right: 12px;
+                    spacing: 0px;
+
+                    SwissFrame {
+                        VerticalLayout {
+                            padding: 1px;
+                            spacing: 1px;
+
+                            // Cell 1: Limits & Anti-Spam
+                            SwissCell {
+                                VerticalLayout {
+                                    padding: 16px;
+                                    spacing: 12px;
+
+                                    HorizontalLayout {
+                                        alignment: space-between;
+                                        spacing: 8px;
+
+                                        Text {
+                                            text: "Лимиты и антиспам";
+                                            font-family: Theme.font-sans;
+                                            font-size: 16px;
+                                            font-weight: 600;
+                                            color: Theme.text-primary;
+                                            vertical-alignment: center;
+                                        }
+
+                                        HorizontalLayout {
+                                            spacing: 12px;
+
+                                            if moderation-feedback-text != "" : Text {
+                                                text: moderation-feedback-text;
+                                                font-family: Theme.font-sans;
+                                                font-size: 12px;
+                                                color: Theme.accent;
+                                                vertical-alignment: center;
+                                            }
+
+                                            SwissButton {
+                                                text: "Сбросить лимиты";
+                                                variant: "ghost";
+                                                compact: true;
+                                                clicked => { reset-user-limits(); }
+                                            }
+                                        }
+                                    }
+
+                                    // Row 1: simultaneous per-user & max queue
+                                    HorizontalLayout {
+                                        spacing: 12px;
+
+                                        VerticalLayout {
+                                            horizontal-stretch: 1;
+                                            spacing: 4px;
+                                            Text {
+                                                text: "Треков от зрителя (0: без лимита)";
+                                                font-family: Theme.font-sans;
+                                                font-size: 12px;
+                                                color: Theme.text-secondary;
+                                            }
+                                            SwissInput {
+                                                mono: true;
+                                                text <=> max-per-user;
+                                                placeholder-text: "2";
+                                                edited => { settings-changed(); }
+                                            }
+                                        }
+
+                                        VerticalLayout {
+                                            horizontal-stretch: 1;
+                                            spacing: 4px;
+                                            Text {
+                                                text: "Макс. длина очереди (0: без лимита)";
+                                                font-family: Theme.font-sans;
+                                                font-size: 12px;
+                                                color: Theme.text-secondary;
+                                            }
+                                            SwissInput {
+                                                mono: true;
+                                                text <=> max-queue-size;
+                                                placeholder-text: "20";
+                                                edited => { settings-changed(); }
+                                            }
+                                        }
+                                    }
+
+                                    // Row 2: rolling window per user
+                                    HorizontalLayout {
+                                        spacing: 12px;
+
+                                        VerticalLayout {
+                                            horizontal-stretch: 1;
+                                            spacing: 4px;
+                                            Text {
+                                                text: "Лимит зрителя за период (0: выкл)";
+                                                font-family: Theme.font-sans;
+                                                font-size: 12px;
+                                                color: Theme.text-secondary;
+                                            }
+                                            SwissInput {
+                                                mono: true;
+                                                text <=> max-per-user-window;
+                                                placeholder-text: "0";
+                                                edited => { settings-changed(); }
+                                            }
+                                        }
+
+                                        VerticalLayout {
+                                            horizontal-stretch: 1;
+                                            spacing: 4px;
+                                            Text {
+                                                text: "Период лимита (мин)";
+                                                font-family: Theme.font-sans;
+                                                font-size: 12px;
+                                                color: Theme.text-secondary;
+                                            }
+                                            SwissInput {
+                                                mono: true;
+                                                text <=> user-limit-window-min;
+                                                placeholder-text: "60";
+                                                edited => { settings-changed(); }
+                                            }
+                                        }
+                                    }
+
+                                    // Row 3: cooldowns & dedup
+                                    HorizontalLayout {
+                                        spacing: 12px;
+
+                                        VerticalLayout {
+                                            horizontal-stretch: 1;
+                                            spacing: 4px;
+                                            Text {
+                                                text: "Кулдаун зрителя (сек)";
+                                                font-family: Theme.font-sans;
+                                                font-size: 12px;
+                                                color: Theme.text-secondary;
+                                            }
+                                            SwissInput {
+                                                mono: true;
+                                                text <=> user-cooldown-sec;
+                                                placeholder-text: "60";
+                                                edited => { settings-changed(); }
+                                            }
+                                        }
+
+                                        VerticalLayout {
+                                            horizontal-stretch: 1;
+                                            spacing: 4px;
+                                            Text {
+                                                text: "Глобальный кулдаун (сек)";
+                                                font-family: Theme.font-sans;
+                                                font-size: 12px;
+                                                color: Theme.text-secondary;
+                                            }
+                                            SwissInput {
+                                                mono: true;
+                                                text <=> global-cooldown-sec;
+                                                placeholder-text: "0";
+                                                edited => { settings-changed(); }
+                                            }
+                                        }
+
+                                        VerticalLayout {
+                                            horizontal-stretch: 1;
+                                            spacing: 4px;
+                                            Text {
+                                                text: "Антидубль (мин, 0: выкл)";
+                                                font-family: Theme.font-sans;
+                                                font-size: 12px;
+                                                color: Theme.text-secondary;
+                                            }
+                                            SwissInput {
+                                                mono: true;
+                                                text <=> dedup-window-min;
+                                                placeholder-text: "30";
+                                                edited => { settings-changed(); }
+                                            }
+                                        }
+                                    }
+
+                                    SwissCheckBox {
+                                        text: "Учитывать текущий играющий трек в лимите зрителя";
+                                        checked <=> count-active-track-in-user-limit;
+                                        toggled => { settings-changed(); }
+                                    }
+
+                                    HorizontalLayout {
+                                        spacing: 16px;
+                                        SwissCheckBox {
+                                            text: "Снимать лимиты для избранных (вайтлист)";
+                                            checked <=> whitelist-bypasses-limits;
+                                            toggled => { settings-changed(); }
+                                        }
+                                        SwissCheckBox {
+                                            text: "Модераторы без лимитов (чат)";
+                                            checked <=> mods-bypass-limits;
+                                            toggled => { settings-changed(); }
+                                        }
+                                    }
+                                }
+                            }
+
+                            // Cell 2: Content & Platform Filters
+                            SwissCell {
+                                VerticalLayout {
+                                    padding: 16px;
+                                    spacing: 12px;
+
+                                    Text {
+                                        text: "Фильтр контента и площадок";
+                                        font-family: Theme.font-sans;
+                                        font-size: 16px;
+                                        font-weight: 600;
+                                        color: Theme.text-primary;
+                                    }
+
+                                    HorizontalLayout {
+                                        spacing: 12px;
+
+                                        VerticalLayout {
+                                            horizontal-stretch: 1;
+                                            spacing: 4px;
+                                            Text {
+                                                text: "Мин. длительность (сек, 0: выкл)";
+                                                font-family: Theme.font-sans;
+                                                font-size: 12px;
+                                                color: Theme.text-secondary;
+                                            }
+                                            SwissInput {
+                                                mono: true;
+                                                text <=> min-track-sec;
+                                                placeholder-text: "0";
+                                                edited => { settings-changed(); }
+                                            }
+                                        }
+
+                                        VerticalLayout {
+                                            horizontal-stretch: 1;
+                                            spacing: 4px;
+                                            Text {
+                                                text: "Макс. длительность (мин, 0: без лимита)";
+                                                font-family: Theme.font-sans;
+                                                font-size: 12px;
+                                                color: Theme.text-secondary;
+                                            }
+                                            SwissInput {
+                                                mono: true;
+                                                text <=> max-track-min;
+                                                placeholder-text: "6";
+                                                edited => { settings-changed(); }
+                                            }
+                                        }
+
+                                        VerticalLayout {
+                                            horizontal-stretch: 1;
+                                            spacing: 4px;
+                                            Text {
+                                                text: "Мин. просмотров YouTube (0: выкл)";
+                                                font-family: Theme.font-sans;
+                                                font-size: 12px;
+                                                color: Theme.text-secondary;
+                                            }
+                                            SwissInput {
+                                                mono: true;
+                                                text <=> min-youtube-views;
+                                                placeholder-text: "0";
+                                                edited => { settings-changed(); }
+                                            }
+                                        }
+                                    }
+
+                                    HorizontalLayout {
+                                        spacing: 16px;
+                                        SwissCheckBox {
+                                            text: "Блокировать 18+";
+                                            checked <=> block-age-restricted;
+                                            toggled => { settings-changed(); }
+                                        }
+                                        SwissCheckBox {
+                                            text: "Блокировать YouTube Shorts";
+                                            checked <=> block-youtube-shorts;
+                                            toggled => { settings-changed(); }
+                                        }
+                                        SwissCheckBox {
+                                            text: "Поиск по названию трека";
+                                            checked <=> allow-text-search;
+                                            toggled => { settings-changed(); }
+                                        }
+                                    }
+
+                                    Rectangle {
+                                        height: 1px;
+                                        background: Theme.seam;
+                                    }
+
+                                    HorizontalLayout {
+                                        spacing: 16px;
+                                        alignment: start;
+
+                                        Text {
+                                            text: "Площадки";
+                                            font-family: Theme.font-sans;
+                                            font-size: 12px;
+                                            font-weight: 500;
+                                            color: Theme.text-muted;
+                                            vertical-alignment: center;
+                                        }
+
+                                        SwissCheckBox {
+                                            text: "YouTube";
+                                            checked <=> allow-youtube;
+                                            toggled => { settings-changed(); }
+                                        }
+                                        SwissCheckBox {
+                                            text: "VK Video";
+                                            checked <=> allow-vk-video;
+                                            toggled => { settings-changed(); }
+                                        }
+                                        SwissCheckBox {
+                                            text: "Rutube";
+                                            checked <=> allow-rutube;
+                                            toggled => { settings-changed(); }
+                                        }
+                                        SwissCheckBox {
+                                            text: "SoundCloud";
+                                            checked <=> allow-soundcloud;
+                                            toggled => { settings-changed(); }
+                                        }
+                                    }
+                                }
+                            }
+
+                            // Cell 3: Stop-words (title & uploader)
+                            SwissCell {
+                                VerticalLayout {
+                                    padding: 16px;
+                                    spacing: 12px;
+
+                                    HorizontalLayout {
+                                        alignment: space-between;
+                                        spacing: 8px;
+
+                                        HorizontalLayout {
+                                            spacing: 8px;
+
+                                            Text {
+                                                text: "Стоп-слова (название и автор)";
+                                                font-family: Theme.font-sans;
+                                                font-size: 16px;
+                                                font-weight: 600;
+                                                color: Theme.text-primary;
+                                                vertical-alignment: center;
+                                            }
+
+                                            Text {
+                                                text: "" + stop-word-items.length;
+                                                font-family: Theme.font-mono;
+                                                font-size: 12px;
+                                                font-weight: 600;
+                                                color: stop-word-items.length > 0 ? Theme.warning : Theme.text-muted;
+                                                vertical-alignment: center;
+                                            }
+                                        }
+
+                                        SwissButton {
+                                            text: "Очистить";
+                                            variant: "ghost";
+                                            compact: true;
+                                            enabled: stop-word-items.length > 0;
+                                            clicked => { clear-stop-words(); }
+                                        }
+                                    }
+
+                                    HorizontalLayout {
+                                        spacing: 8px;
+
+                                        SwissInput {
+                                            horizontal-stretch: 1;
+                                            text <=> stop-word-input;
+                                            placeholder-text: "Слово или фраза (несколько через запятую)";
+                                            accepted => { add-stop-word(); }
+                                        }
+
+                                        SwissButton {
+                                            text: "Добавить";
+                                            variant: "secondary";
+                                            clicked => { add-stop-word(); }
+                                        }
+                                    }
+
+                                    Rectangle {
+                                        border-radius: 0px;
+                                        background: Theme.oled;
+                                        border-width: 1px;
+                                        border-color: Theme.seam;
+
+                                        VerticalLayout {
+                                            padding: 0px;
+                                            spacing: 0px;
+
+                                            if stop-word-items.length == 0 : Rectangle {
+                                                min-height: 44px;
+                                                Text {
+                                                    x: 12px;
+                                                    y: 0px;
+                                                    width: parent.width - 24px;
+                                                    height: parent.height;
+                                                    text: "Список стоп-слов пуст. Треки с совпадением будут отклонены без упоминания слова в чате";
+                                                    font-family: Theme.font-sans;
+                                                    font-size: 14px;
+                                                    color: Theme.text-muted;
+                                                    vertical-alignment: center;
+                                                    wrap: word-wrap;
+                                                }
+                                            }
+
+                                            if stop-word-items.length > 0 : VerticalLayout {
+                                                spacing: 0px;
+
+                                                for word[idx] in stop-word-items : Rectangle {
+                                                    height: 36px;
+
+                                                    if idx + 1 < stop-word-items.length : Rectangle {
+                                                        x: 0px;
+                                                        y: parent.height - 1px;
+                                                        width: parent.width;
+                                                        height: 1px;
+                                                        background: Theme.seam;
+                                                    }
+
+                                                    HorizontalLayout {
+                                                        padding-left: 12px;
+                                                        padding-right: 8px;
+                                                        padding-top: 4px;
+                                                        padding-bottom: 4px;
+                                                        spacing: 8px;
+
+                                                        Text {
+                                                            horizontal-stretch: 1;
+                                                            text: word;
+                                                            font-family: Theme.font-mono;
+                                                            font-size: 12px;
+                                                            color: Theme.text-primary;
+                                                            vertical-alignment: center;
+                                                            overflow: elide;
+                                                        }
+
+                                                        SwissButton {
+                                                            text: "×";
+                                                            variant: "ghost";
+                                                            compact: true;
+                                                            clicked => { remove-stop-word(idx); }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            // Cell 4: Viewer Ban List
+                            SwissCell {
+                                VerticalLayout {
+                                    padding: 16px;
+                                    spacing: 12px;
+
+                                    HorizontalLayout {
+                                        alignment: space-between;
+                                        spacing: 8px;
+
+                                        HorizontalLayout {
+                                            spacing: 8px;
+
+                                            Text {
+                                                text: "Чёрный список зрителей";
+                                                font-family: Theme.font-sans;
+                                                font-size: 16px;
+                                                font-weight: 600;
+                                                color: Theme.text-primary;
+                                                vertical-alignment: center;
+                                            }
+
+                                            Text {
+                                                text: "" + banned-user-items.length;
+                                                font-family: Theme.font-mono;
+                                                font-size: 12px;
+                                                font-weight: 600;
+                                                color: banned-user-items.length > 0 ? Theme.danger : Theme.text-muted;
+                                                vertical-alignment: center;
+                                            }
+                                        }
+
+                                        SwissButton {
+                                            text: "Очистить";
+                                            variant: "ghost";
+                                            compact: true;
+                                            enabled: banned-user-items.length > 0;
+                                            clicked => { clear-ban-users(); }
+                                        }
+                                    }
+
+                                    HorizontalLayout {
+                                        spacing: 8px;
+
+                                        SwissInput {
+                                            horizontal-stretch: 1;
+                                            mono: true;
+                                            text <=> ban-user-input;
+                                            placeholder-text: "Ник на Twitch (несколько через запятую)";
+                                            accepted => { add-ban-user(); }
+                                        }
+
+                                        SwissButton {
+                                            text: "В ЧС";
+                                            variant: "secondary";
+                                            clicked => { add-ban-user(); }
+                                        }
+                                    }
+
+                                    Rectangle {
+                                        border-radius: 0px;
+                                        background: Theme.oled;
+                                        border-width: 1px;
+                                        border-color: Theme.seam;
+
+                                        VerticalLayout {
+                                            padding: 0px;
+                                            spacing: 0px;
+
+                                            if banned-user-items.length == 0 : Rectangle {
+                                                min-height: 44px;
+                                                Text {
+                                                    x: 12px;
+                                                    y: 0px;
+                                                    width: parent.width - 24px;
+                                                    height: parent.height;
+                                                    text: "Чёрный список зрителей пуст";
+                                                    font-family: Theme.font-sans;
+                                                    font-size: 14px;
+                                                    color: Theme.text-muted;
+                                                    vertical-alignment: center;
+                                                    wrap: word-wrap;
+                                                }
+                                            }
+
+                                            if banned-user-items.length > 0 : VerticalLayout {
+                                                spacing: 0px;
+
+                                                for user[idx] in banned-user-items : Rectangle {
+                                                    height: 36px;
+
+                                                    if idx + 1 < banned-user-items.length : Rectangle {
+                                                        x: 0px;
+                                                        y: parent.height - 1px;
+                                                        width: parent.width;
+                                                        height: 1px;
+                                                        background: Theme.seam;
+                                                    }
+
+                                                    HorizontalLayout {
+                                                        padding-left: 12px;
+                                                        padding-right: 8px;
+                                                        padding-top: 4px;
+                                                        padding-bottom: 4px;
+                                                        spacing: 8px;
+
+                                                        Text {
+                                                            horizontal-stretch: 1;
+                                                            text: "@" + user;
+                                                            font-family: Theme.font-mono;
+                                                            font-size: 12px;
+                                                            color: Theme.text-primary;
+                                                            vertical-alignment: center;
+                                                            overflow: elide;
+                                                        }
+
+                                                        SwissButton {
+                                                            text: "×";
+                                                            variant: "ghost";
+                                                            compact: true;
+                                                            clicked => { remove-ban-user(idx); }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            // Cell 5: Track Ban List (moved from Twitch tab)
                             SwissCell {
                                 VerticalLayout {
                                     padding: 16px;
@@ -2520,9 +3084,9 @@ export component AppWindow inherits Window {
         }
 
         // ====================================================================
-        // TAB 3: BACKGROUND PLAYER, OBS & RU NETWORK
+        // TAB 4: BACKGROUND PLAYER, OBS & RU NETWORK
         // ====================================================================
-        if active-tab == 2 : ScrollView {
+        if active-tab == 3 : ScrollView {
             vertical-stretch: 1;
             content-width: self.visible-width;
             content-height: max(self.visible-height, tab2-layout.preferred-height);

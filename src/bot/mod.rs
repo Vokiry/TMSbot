@@ -278,12 +278,7 @@ pub async fn run_twitch_bot(
     let queue_path = config_dir.join("queue.json");
     let ban_path = config_dir.join("banned.json");
     let history_path = config_dir.join("history.json");
-    let limits = QueueLimits {
-        max_queue_size: config.twitch.max_queue_size,
-        max_per_user: config.twitch.max_per_user,
-        user_cooldown_seconds: config.twitch.user_cooldown_seconds,
-        max_track_seconds: config.twitch.max_track_seconds,
-    };
+    let limits = QueueLimits::from_twitch_config(&config.twitch);
     let mut initial_queue = RequestQueue::load(&queue_path, limits);
     initial_queue.load_bans(&ban_path);
     let _ = ui_tx.send(BotUiUpdate::BanListChanged(
@@ -331,6 +326,7 @@ pub async fn run_twitch_bot(
         api: Arc::clone(&api),
         auth: Arc::clone(&auth),
         broadcaster_id: Arc::new(broadcaster_id.clone()),
+        broadcaster_login: Arc::new(broadcaster_login.clone()),
         manageable_rewards: Arc::clone(&manageable_rewards),
         queue: Arc::clone(&queue),
         queue_path: Arc::new(queue_path.clone()),
@@ -364,11 +360,13 @@ pub async fn run_twitch_bot(
                         handle_song_request(
                             ctx,
                             red.user_id,
+                            red.user_login,
                             red.user_name,
                             red.user_input,
                             red.id,
                             red.reward_id,
                             with_clip,
+                            false,
                             false,
                             false,
                         )
@@ -541,11 +539,13 @@ pub async fn run_twitch_bot(
                             handle_song_request(
                                 ctx,
                                 "streamer".to_string(),
+                                login.clone(),
                                 login,
                                 url,
                                 String::new(),
                                 String::new(),
                                 effective_clip,
+                                true,
                                 true,
                                 true,
                             )
@@ -618,11 +618,13 @@ pub async fn run_twitch_bot(
                             handle_song_request(
                                 ctx,
                                 "streamer".to_string(),
+                                login.clone(),
                                 login,
                                 query,
                                 String::new(),
                                 String::new(),
                                 false,
+                                true,
                                 true,
                                 true,
                             )
@@ -675,6 +677,12 @@ pub async fn run_twitch_bot(
                             q.banned_urls_sorted()
                         };
                         let _ = ui_tx.send(BotUiUpdate::BanListChanged(bans));
+                    }
+                    ControlCommand::ResetUserLimits => {
+                        queue.lock().unwrap().reset_user_limits();
+                        let _ = ui_tx.send(BotUiUpdate::Status(
+                            "Счётчики лимитов и кулдауны сброшены".into(),
+                        ));
                     }
                     ControlCommand::SyncReward {
                         title,
@@ -921,12 +929,10 @@ pub async fn run_twitch_bot(
                         sr_clip_command = normalize_clip_command(&new_tc.sr_clip_command);
                         sr_whitelist_only = new_tc.sr_whitelist_only;
                         sr_whitelist = new_tc.sr_whitelist.clone();
-                        queue.lock().unwrap().update_limits(QueueLimits {
-                            max_queue_size: new_tc.max_queue_size,
-                            max_per_user: new_tc.max_per_user,
-                            user_cooldown_seconds: new_tc.user_cooldown_seconds,
-                            max_track_seconds: new_tc.max_track_seconds,
-                        });
+                        queue
+                            .lock()
+                            .unwrap()
+                            .update_limits(QueueLimits::from_twitch_config(&new_tc));
                         let new_norm = new_tc.normalize_volume;
                         let prev_norm = live_normalize.swap(new_norm, Ordering::Relaxed);
                         if prev_norm != new_norm
@@ -1182,11 +1188,13 @@ pub async fn run_twitch_bot(
                             handle_song_request(
                                 ctx,
                                 red.user_id,
+                                red.user_login,
                                 red.user_name,
                                 red.user_input,
                                 red.redemption_id,
                                 red.reward_id,
                                 with_clip,
+                                false,
                                 false,
                                 false,
                             )
@@ -1219,12 +1227,14 @@ pub async fn run_twitch_bot(
                                     handle_song_request(
                                         ctx,
                                         msg.user_id,
+                                        msg.user_login,
                                         msg.user_name,
                                         query,
                                         String::new(),
                                         String::new(),
                                         effective_clip,
                                         false,
+                                        msg.is_mod_or_broadcaster,
                                         tester,
                                     )
                                     .await;

@@ -55,6 +55,7 @@ pub(crate) fn spawn_playback_task(
             let next_track = {
                 let mut q = queue.lock().unwrap();
                 let next = q.pop_next();
+                q.set_active_requester(next.as_ref().map(|t| t.requester_id.clone()));
                 *active_redemption_id.lock().unwrap() = next
                     .as_ref()
                     .filter(|t| !t.redemption_id.is_empty())
@@ -205,6 +206,7 @@ pub(crate) fn spawn_playback_task(
                     let still_paused = arbiter.is_paused_by_us().await;
                     live.update(|snap| snap.paused_by_bot = still_paused);
                     let _ = ui_tx.send(BotUiUpdate::BackgroundPaused(still_paused));
+                    queue.lock().unwrap().set_active_requester(None);
                     *active_redemption_id.lock().unwrap() = None;
                     prog_task.abort();
                     break;
@@ -220,6 +222,7 @@ pub(crate) fn spawn_playback_task(
             };
 
             *mpv_ctrl_slot.lock().unwrap() = None;
+            queue.lock().unwrap().set_active_requester(None);
             *active_redemption_id.lock().unwrap() = None;
             prog_task.abort();
 

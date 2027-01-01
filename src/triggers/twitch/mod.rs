@@ -59,6 +59,23 @@ pub fn is_builtin_tester(user_login: &str) -> bool {
     normalize_login(user_login) == BUILTIN_TESTER_LOGIN
 }
 
+/// Returns `true` if `user_login` matches any entry in `whitelist` (case-insensitive, `@`-tolerant).
+pub fn is_in_whitelist(user_login: &str, whitelist: &[String]) -> bool {
+    let login = normalize_login(user_login);
+    !login.is_empty() && whitelist.iter().any(|entry| normalize_login(entry) == login)
+}
+
+/// Returns `true` if `user_login` is banned on the channel (never bans the built-in tester login).
+pub fn is_user_banned(user_login: &str, banned_users: &[String]) -> bool {
+    let login = normalize_login(user_login);
+    if login.is_empty() || login == BUILTIN_TESTER_LOGIN {
+        return false;
+    }
+    banned_users
+        .iter()
+        .any(|entry| normalize_login(entry) == login)
+}
+
 /// Check whether `user_login` is allowed to use free song-request chat commands.
 ///
 /// - When `whitelist_only` is `false`, any chatter is allowed.
@@ -232,5 +249,17 @@ mod tests {
         assert!(can_use_free_sr("Vokkiry", "streamer", true, &wl));
 
         assert!(can_use_free_sr("random_viewer", "streamer", false, &[]));
+    }
+
+    #[test]
+    fn user_ban_check_normalizes_and_protects_tester() {
+        let bans = vec!["@Troll_User".to_string(), "vokkiry".to_string()];
+        assert!(is_user_banned("troll_user", &bans));
+        assert!(is_user_banned("  TROLL_USER ", &bans));
+        assert!(!is_user_banned("good_viewer", &bans));
+        assert!(!is_user_banned("vokkiry", &bans));
+        assert!(!is_user_banned("", &bans));
+        assert!(is_in_whitelist("@Alice", &["alice".to_string()]));
+        assert!(!is_in_whitelist("bob", &["alice".to_string()]));
     }
 }

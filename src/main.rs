@@ -32,7 +32,9 @@ use crate::state::{PauseAction, PauseGuard};
 use crate::triggers::obs_ws::{run_obs_session, ObsEvent};
 use crate::triggers::twitch::api::{CustomReward, TwitchApi, DEFAULT_REWARD_PROMPT};
 use crate::triggers::twitch::auth::{effective_client_id, PkceAuthSession, TwitchAuth};
-use crate::triggers::twitch::{normalize_clip_command, normalize_command, normalize_login};
+use crate::triggers::twitch::{
+    is_builtin_tester, normalize_clip_command, normalize_command, normalize_login,
+};
 use crate::web::{
     start_web_server, ClipHub, ControlCommand, PendingOAuthSlot, SharedLiveState, WebState,
 };
@@ -318,10 +320,39 @@ fn main() -> Result<(), slint::PlatformError> {
     ui.set_reward_cost(cfg.twitch.reward_cost.to_string().into());
     ui.set_clip_reward_title(cfg.twitch.clip_reward_title.clone().into());
     ui.set_clip_reward_cost(cfg.twitch.clip_reward_cost.to_string().into());
-    ui.set_max_track_min(((cfg.twitch.max_track_seconds / 60).max(1)).to_string().into());
+    ui.set_max_track_min((cfg.twitch.max_track_seconds / 60).to_string().into());
+    ui.set_min_track_sec(cfg.twitch.min_track_seconds.to_string().into());
     ui.set_user_cooldown_sec(cfg.twitch.user_cooldown_seconds.to_string().into());
+    ui.set_global_cooldown_sec(cfg.twitch.global_cooldown_seconds.to_string().into());
+    ui.set_dedup_window_min(cfg.twitch.dedup_window_minutes.to_string().into());
     ui.set_max_queue_size(cfg.twitch.max_queue_size.to_string().into());
     ui.set_max_per_user(cfg.twitch.max_per_user.to_string().into());
+    ui.set_count_active_track_in_user_limit(cfg.twitch.count_active_track_in_user_limit);
+    ui.set_max_per_user_window(cfg.twitch.max_per_user_window.to_string().into());
+    ui.set_user_limit_window_min(cfg.twitch.user_limit_window_minutes.to_string().into());
+    ui.set_whitelist_bypasses_limits(cfg.twitch.whitelist_bypasses_limits);
+    ui.set_mods_bypass_limits(cfg.twitch.mods_bypass_limits);
+    ui.set_min_youtube_views(cfg.twitch.min_youtube_views.to_string().into());
+    ui.set_block_age_restricted(cfg.twitch.block_age_restricted);
+    ui.set_block_youtube_shorts(cfg.twitch.block_youtube_shorts);
+    ui.set_allow_youtube(cfg.twitch.allow_youtube);
+    ui.set_allow_vk_video(cfg.twitch.allow_vk_video);
+    ui.set_allow_rutube(cfg.twitch.allow_rutube);
+    ui.set_allow_soundcloud(cfg.twitch.allow_soundcloud);
+    ui.set_stop_word_items(ModelRc::from(Rc::new(VecModel::from(
+        cfg.twitch
+            .stop_words
+            .iter()
+            .map(|w| SharedString::from(w.as_str()))
+            .collect::<Vec<_>>(),
+    ))));
+    ui.set_banned_user_items(ModelRc::from(Rc::new(VecModel::from(
+        cfg.twitch
+            .banned_users
+            .iter()
+            .map(|u| SharedString::from(u.as_str()))
+            .collect::<Vec<_>>(),
+    ))));
     ui.set_banned_items(ModelRc::from(Rc::new(VecModel::from(
         initial_bans
             .iter()
@@ -1609,13 +1640,31 @@ fn main() -> Result<(), slint::PlatformError> {
                 .trim()
                 .parse::<u64>()
                 .ok()
-                .filter(|&m| m > 0)
                 .map(|m| m.min(60) * 60);
+            let min_track_seconds = ui
+                .get_min_track_sec()
+                .trim()
+                .parse::<u64>()
+                .ok()
+                .map(|s| s.min(3600));
             let user_cooldown_seconds = ui
                 .get_user_cooldown_sec()
                 .trim()
                 .parse::<u64>()
-                .ok();
+                .ok()
+                .map(|s| s.min(3600));
+            let global_cooldown_seconds = ui
+                .get_global_cooldown_sec()
+                .trim()
+                .parse::<u64>()
+                .ok()
+                .map(|s| s.min(600));
+            let dedup_window_minutes = ui
+                .get_dedup_window_min()
+                .trim()
+                .parse::<u64>()
+                .ok()
+                .map(|m| m.min(1440));
             let max_queue_size = ui
                 .get_max_queue_size()
                 .trim()
@@ -1628,6 +1677,34 @@ fn main() -> Result<(), slint::PlatformError> {
                 .parse::<usize>()
                 .ok()
                 .map(|n| n.min(100));
+            let count_active_track_in_user_limit = ui.get_count_active_track_in_user_limit();
+            let max_per_user_window = ui
+                .get_max_per_user_window()
+                .trim()
+                .parse::<usize>()
+                .ok()
+                .map(|n| n.min(500));
+            let user_limit_window_minutes = ui
+                .get_user_limit_window_min()
+                .trim()
+                .parse::<u64>()
+                .ok()
+                .filter(|&m| m > 0)
+                .map(|m| m.min(1440));
+            let whitelist_bypasses_limits = ui.get_whitelist_bypasses_limits();
+            let mods_bypass_limits = ui.get_mods_bypass_limits();
+            let min_youtube_views = ui
+                .get_min_youtube_views()
+                .trim()
+                .parse::<u64>()
+                .ok()
+                .map(|v| v.min(1_000_000_000));
+            let block_age_restricted = ui.get_block_age_restricted();
+            let block_youtube_shorts = ui.get_block_youtube_shorts();
+            let allow_youtube = ui.get_allow_youtube();
+            let allow_vk_video = ui.get_allow_vk_video();
+            let allow_rutube = ui.get_allow_rutube();
+            let allow_soundcloud = ui.get_allow_soundcloud();
             let enable_cp = ui.get_enable_channel_points();
             let auto_pause_reward = ui.get_auto_pause_reward();
             let enable_chat = ui.get_enable_chat_commands();
@@ -1680,8 +1757,17 @@ fn main() -> Result<(), slint::PlatformError> {
                 if let Some(secs) = max_track_seconds {
                     st.config.twitch.max_track_seconds = secs;
                 }
+                if let Some(secs) = min_track_seconds {
+                    st.config.twitch.min_track_seconds = secs;
+                }
                 if let Some(cd) = user_cooldown_seconds {
                     st.config.twitch.user_cooldown_seconds = cd;
+                }
+                if let Some(gcd) = global_cooldown_seconds {
+                    st.config.twitch.global_cooldown_seconds = gcd;
+                }
+                if let Some(dw) = dedup_window_minutes {
+                    st.config.twitch.dedup_window_minutes = dw;
                 }
                 if let Some(mq) = max_queue_size {
                     st.config.twitch.max_queue_size = mq;
@@ -1689,6 +1775,25 @@ fn main() -> Result<(), slint::PlatformError> {
                 if let Some(mpu) = max_per_user {
                     st.config.twitch.max_per_user = mpu;
                 }
+                st.config.twitch.count_active_track_in_user_limit =
+                    count_active_track_in_user_limit;
+                if let Some(mpuw) = max_per_user_window {
+                    st.config.twitch.max_per_user_window = mpuw;
+                }
+                if let Some(wm) = user_limit_window_minutes {
+                    st.config.twitch.user_limit_window_minutes = wm;
+                }
+                st.config.twitch.whitelist_bypasses_limits = whitelist_bypasses_limits;
+                st.config.twitch.mods_bypass_limits = mods_bypass_limits;
+                if let Some(mv) = min_youtube_views {
+                    st.config.twitch.min_youtube_views = mv;
+                }
+                st.config.twitch.block_age_restricted = block_age_restricted;
+                st.config.twitch.block_youtube_shorts = block_youtube_shorts;
+                st.config.twitch.allow_youtube = allow_youtube;
+                st.config.twitch.allow_vk_video = allow_vk_video;
+                st.config.twitch.allow_rutube = allow_rutube;
+                st.config.twitch.allow_soundcloud = allow_soundcloud;
                 st.config.twitch.enable_channel_points = enable_cp;
                 st.config.twitch.auto_pause_reward = auto_pause_reward;
                 st.config.twitch.enable_chat_commands = enable_chat;
@@ -2460,6 +2565,222 @@ fn main() -> Result<(), slint::PlatformError> {
                     Vec::<SharedString>::new(),
                 ))));
             }
+        });
+    }
+
+    // Moderation: reset session limit counters & cooldowns
+    {
+        let rt = Arc::clone(&rt);
+        let shared = Arc::clone(&shared);
+        let tx = web_cmd_tx.clone();
+        let ui_weak = ui.as_weak();
+        ui.on_reset_user_limits(move || {
+            let running = shared.lock().unwrap().bot_cmd_tx.is_some();
+            if running {
+                let _ = tx.send(ControlCommand::ResetUserLimits);
+            }
+            if let Some(ui) = ui_weak.upgrade() {
+                ui.set_moderation_feedback_text(if running {
+                    "Лимиты сброшены".into()
+                } else {
+                    "Бот остановлен".into()
+                });
+            }
+            let ui_clear = ui_weak.clone();
+            rt.spawn(async move {
+                tokio::time::sleep(Duration::from_secs(3)).await;
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(ui) = ui_clear.upgrade() {
+                        ui.set_moderation_feedback_text("".into());
+                    }
+                });
+            });
+        });
+    }
+
+    // Moderation: stop-words list (title & uploader)
+    {
+        let shared = Arc::clone(&shared);
+        let config_path = config_path.clone();
+        let tx = web_cmd_tx.clone();
+        let ui_weak = ui.as_weak();
+        ui.on_add_stop_word(move || {
+            let Some(ui) = ui_weak.upgrade() else { return };
+            let raw = ui.get_stop_word_input().to_string();
+            let candidates: Vec<String> = raw
+                .split([',', ';'])
+                .map(|s| s.trim().to_lowercase())
+                .filter(|s| !s.is_empty())
+                .collect();
+            if candidates.is_empty() {
+                return;
+            }
+            ui.set_stop_word_input("".into());
+
+            let (items, tc_snap) = {
+                let mut st = shared.lock().unwrap();
+                for word in candidates {
+                    if !st.config.twitch.stop_words.iter().any(|w| w == &word) {
+                        st.config.twitch.stop_words.push(word);
+                    }
+                }
+                st.config.twitch.stop_words.sort();
+                let _ = st.config.save(&config_path);
+                let items: Vec<SharedString> = st
+                    .config
+                    .twitch
+                    .stop_words
+                    .iter()
+                    .map(|w| SharedString::from(w.as_str()))
+                    .collect();
+                (items, st.config.twitch.clone())
+            };
+            ui.set_stop_word_items(ModelRc::from(Rc::new(VecModel::from(items))));
+            let _ = tx.send(ControlCommand::UpdateBotConfig(Box::new(tc_snap)));
+        });
+    }
+    {
+        let shared = Arc::clone(&shared);
+        let config_path = config_path.clone();
+        let tx = web_cmd_tx.clone();
+        let ui_weak = ui.as_weak();
+        ui.on_remove_stop_word(move |idx| {
+            if idx < 0 {
+                return;
+            }
+            let (items, tc_snap) = {
+                let mut st = shared.lock().unwrap();
+                let i = idx as usize;
+                if i < st.config.twitch.stop_words.len() {
+                    st.config.twitch.stop_words.remove(i);
+                    let _ = st.config.save(&config_path);
+                }
+                let items: Vec<SharedString> = st
+                    .config
+                    .twitch
+                    .stop_words
+                    .iter()
+                    .map(|w| SharedString::from(w.as_str()))
+                    .collect();
+                (items, st.config.twitch.clone())
+            };
+            if let Some(ui) = ui_weak.upgrade() {
+                ui.set_stop_word_items(ModelRc::from(Rc::new(VecModel::from(items))));
+            }
+            let _ = tx.send(ControlCommand::UpdateBotConfig(Box::new(tc_snap)));
+        });
+    }
+    {
+        let shared = Arc::clone(&shared);
+        let config_path = config_path.clone();
+        let tx = web_cmd_tx.clone();
+        let ui_weak = ui.as_weak();
+        ui.on_clear_stop_words(move || {
+            let tc_snap = {
+                let mut st = shared.lock().unwrap();
+                st.config.twitch.stop_words.clear();
+                let _ = st.config.save(&config_path);
+                st.config.twitch.clone()
+            };
+            if let Some(ui) = ui_weak.upgrade() {
+                ui.set_stop_word_items(ModelRc::from(Rc::new(VecModel::from(
+                    Vec::<SharedString>::new(),
+                ))));
+            }
+            let _ = tx.send(ControlCommand::UpdateBotConfig(Box::new(tc_snap)));
+        });
+    }
+
+    // Moderation: viewer ban list (never bans built-in tester login)
+    {
+        let shared = Arc::clone(&shared);
+        let config_path = config_path.clone();
+        let tx = web_cmd_tx.clone();
+        let ui_weak = ui.as_weak();
+        ui.on_add_ban_user(move || {
+            let Some(ui) = ui_weak.upgrade() else { return };
+            let raw = ui.get_ban_user_input().to_string();
+            let candidates: Vec<String> = raw
+                .split(|c: char| c == ',' || c == ';' || c.is_whitespace())
+                .map(normalize_login)
+                .filter(|s| !s.is_empty() && !is_builtin_tester(s))
+                .collect();
+            ui.set_ban_user_input("".into());
+            if candidates.is_empty() {
+                return;
+            }
+
+            let (items, tc_snap) = {
+                let mut st = shared.lock().unwrap();
+                for login in candidates {
+                    if !st.config.twitch.banned_users.iter().any(|u| u == &login) {
+                        st.config.twitch.banned_users.push(login);
+                    }
+                }
+                st.config.twitch.banned_users.sort();
+                let _ = st.config.save(&config_path);
+                let items: Vec<SharedString> = st
+                    .config
+                    .twitch
+                    .banned_users
+                    .iter()
+                    .map(|u| SharedString::from(u.as_str()))
+                    .collect();
+                (items, st.config.twitch.clone())
+            };
+            ui.set_banned_user_items(ModelRc::from(Rc::new(VecModel::from(items))));
+            let _ = tx.send(ControlCommand::UpdateBotConfig(Box::new(tc_snap)));
+        });
+    }
+    {
+        let shared = Arc::clone(&shared);
+        let config_path = config_path.clone();
+        let tx = web_cmd_tx.clone();
+        let ui_weak = ui.as_weak();
+        ui.on_remove_ban_user(move |idx| {
+            if idx < 0 {
+                return;
+            }
+            let (items, tc_snap) = {
+                let mut st = shared.lock().unwrap();
+                let i = idx as usize;
+                if i < st.config.twitch.banned_users.len() {
+                    st.config.twitch.banned_users.remove(i);
+                    let _ = st.config.save(&config_path);
+                }
+                let items: Vec<SharedString> = st
+                    .config
+                    .twitch
+                    .banned_users
+                    .iter()
+                    .map(|u| SharedString::from(u.as_str()))
+                    .collect();
+                (items, st.config.twitch.clone())
+            };
+            if let Some(ui) = ui_weak.upgrade() {
+                ui.set_banned_user_items(ModelRc::from(Rc::new(VecModel::from(items))));
+            }
+            let _ = tx.send(ControlCommand::UpdateBotConfig(Box::new(tc_snap)));
+        });
+    }
+    {
+        let shared = Arc::clone(&shared);
+        let config_path = config_path.clone();
+        let tx = web_cmd_tx.clone();
+        let ui_weak = ui.as_weak();
+        ui.on_clear_ban_users(move || {
+            let tc_snap = {
+                let mut st = shared.lock().unwrap();
+                st.config.twitch.banned_users.clear();
+                let _ = st.config.save(&config_path);
+                st.config.twitch.clone()
+            };
+            if let Some(ui) = ui_weak.upgrade() {
+                ui.set_banned_user_items(ModelRc::from(Rc::new(VecModel::from(
+                    Vec::<SharedString>::new(),
+                ))));
+            }
+            let _ = tx.send(ControlCommand::UpdateBotConfig(Box::new(tc_snap)));
         });
     }
 

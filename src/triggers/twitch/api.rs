@@ -48,6 +48,7 @@ pub struct PendingRedemption {
     pub id: String,
     pub reward_id: String,
     pub user_id: String,
+    pub user_login: String,
     pub user_name: String,
     pub user_input: String,
 }
@@ -692,6 +693,11 @@ impl TwitchApi {
                             id: item.get("id")?.as_str()?.to_string(),
                             reward_id: item.pointer("/reward/id")?.as_str()?.to_string(),
                             user_id: item.get("user_id")?.as_str()?.to_string(),
+                            user_login: item
+                                .get("user_login")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_string(),
                             user_name: item.get("user_name")?.as_str()?.to_string(),
                             user_input: item
                                 .get("user_input")

@@ -30,10 +30,17 @@ fn now_unix() -> u64 {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct QueueLimits {
     pub max_queue_size: usize,
     pub max_per_user: usize,
+    pub count_active_track_in_user_limit: bool,
+    pub max_per_user_window: usize,
+    pub user_limit_window_seconds: u64,
     pub user_cooldown_seconds: u64,
+    pub global_cooldown_seconds: u64,
+    pub dedup_window_seconds: u64,
+    pub min_track_seconds: u64,
     pub max_track_seconds: u64,
 }
 
@@ -42,8 +49,31 @@ impl Default for QueueLimits {
         Self {
             max_queue_size: 20,
             max_per_user: 2,
+            count_active_track_in_user_limit: true,
+            max_per_user_window: 0,
+            user_limit_window_seconds: 3600,
             user_cooldown_seconds: 60,
+            global_cooldown_seconds: 0,
+            dedup_window_seconds: DEDUP_WINDOW_SECONDS,
+            min_track_seconds: 0,
             max_track_seconds: 360,
+        }
+    }
+}
+
+impl QueueLimits {
+    pub fn from_twitch_config(tc: &crate::config::TwitchConfig) -> Self {
+        Self {
+            max_queue_size: tc.max_queue_size,
+            max_per_user: tc.max_per_user,
+            count_active_track_in_user_limit: tc.count_active_track_in_user_limit,
+            max_per_user_window: tc.max_per_user_window,
+            user_limit_window_seconds: tc.user_limit_window_minutes.saturating_mul(60),
+            user_cooldown_seconds: tc.user_cooldown_seconds,
+            global_cooldown_seconds: tc.global_cooldown_seconds,
+            dedup_window_seconds: tc.dedup_window_minutes.saturating_mul(60),
+            min_track_seconds: tc.min_track_seconds,
+            max_track_seconds: tc.max_track_seconds,
         }
     }
 }
@@ -69,7 +99,10 @@ pub struct QueuedTrack {
 pub struct RequestQueue {
     limits: QueueLimits,
     items: Vec<QueuedTrack>,
+    active_requester_id: Option<String>,
     user_last_redeem: HashMap<String, u64>,
+    user_request_timestamps: HashMap<String, Vec<u64>>,
+    last_global_request_at: Option<u64>,
     recent_urls: HashMap<String, u64>,
     banned_urls: HashSet<String>,
 }
@@ -79,7 +112,10 @@ impl RequestQueue {
         Self {
             limits,
             items: Vec::new(),
+            active_requester_id: None,
             user_last_redeem: HashMap::new(),
+            user_request_timestamps: HashMap::new(),
+            last_global_request_at: None,
             recent_urls: HashMap::new(),
             banned_urls: HashSet::new(),
         }
@@ -87,6 +123,17 @@ impl RequestQueue {
 
     pub fn update_limits(&mut self, limits: QueueLimits) {
         self.limits = limits;
+    }
+
+    pub fn set_active_requester(&mut self, requester_id: Option<String>) {
+        self.active_requester_id = requester_id.filter(|id| !id.is_empty());
+    }
+
+    pub fn reset_user_limits(&mut self) {
+        self.user_last_redeem.clear();
+        self.user_request_timestamps.clear();
+        self.last_global_request_at = None;
+        self.recent_urls.clear();
     }
 
     pub fn load_bans(&mut self, path: &Path) {
@@ -135,11 +182,14 @@ impl RequestQueue {
         if self.is_banned(resolved_url) {
             return Err("Этот трек находится в чёрном списке канала.".to_string());
         }
-        let now = now_unix();
-        self.recent_urls
-            .retain(|_, ts| now.saturating_sub(*ts) <= DEDUP_WINDOW_SECONDS);
-        if self.recent_urls.contains_key(resolved_url) {
-            return Err("Этот трек уже был заказан недавно.".to_string());
+        if self.limits.dedup_window_seconds > 0 {
+            let now = now_unix();
+            let window = self.limits.dedup_window_seconds;
+            self.recent_urls
+                .retain(|_, ts| now.saturating_sub(*ts) <= window);
+            if self.recent_urls.contains_key(resolved_url) {
+                return Err("Этот трек уже был заказан недавно.".to_string());
+            }
         }
         Ok(())
     }
@@ -148,20 +198,56 @@ impl RequestQueue {
         self.check_resolved_url(canonical_url)?;
 
         if self.limits.max_per_user > 0 {
-            let count = self
+            let mut count = self
                 .items
                 .iter()
                 .filter(|it| it.requester_id == requester_id)
                 .count();
+            let active_matches = self.limits.count_active_track_in_user_limit
+                && !requester_id.is_empty()
+                && self.active_requester_id.as_deref() == Some(requester_id);
+            if active_matches {
+                count += 1;
+            }
             if count >= self.limits.max_per_user {
-                return Err(format!(
-                    "У вас уже {count} треков в очереди (лимит {}).",
-                    self.limits.max_per_user
-                ));
+                return Err(if active_matches {
+                    format!(
+                        "У вас уже {count} трек(а) в очереди/эфире (лимит {}).",
+                        self.limits.max_per_user
+                    )
+                } else {
+                    format!(
+                        "У вас уже {count} треков в очереди (лимит {}).",
+                        self.limits.max_per_user
+                    )
+                });
             }
         }
 
         let now = now_unix();
+        if self.limits.max_per_user_window > 0 && self.limits.user_limit_window_seconds > 0 {
+            let window = self.limits.user_limit_window_seconds;
+            let entries = self
+                .user_request_timestamps
+                .entry(requester_id.to_string())
+                .or_default();
+            entries.retain(|ts| now.saturating_sub(*ts) <= window);
+            if entries.len() >= self.limits.max_per_user_window {
+                let oldest = entries.iter().copied().min().unwrap_or(now);
+                let rem_secs = window.saturating_sub(now.saturating_sub(oldest));
+                let wait_label = if rem_secs >= 60 {
+                    format!("{} мин", rem_secs.div_ceil(60))
+                } else {
+                    format!("{rem_secs} с")
+                };
+                return Err(format!(
+                    "Достигнут лимит: {} треков за {} мин (следующий через {wait_label}).",
+                    self.limits.max_per_user_window,
+                    (window / 60).max(1)
+                ));
+            }
+        }
+
         if self.limits.user_cooldown_seconds > 0
             && let Some(&last) = self.user_last_redeem.get(requester_id)
         {
@@ -169,6 +255,18 @@ impl RequestQueue {
             if elapsed < self.limits.user_cooldown_seconds {
                 let rem = self.limits.user_cooldown_seconds - elapsed;
                 return Err(format!("Повторный заказ возможен через {rem} с."));
+            }
+        }
+
+        if self.limits.global_cooldown_seconds > 0
+            && let Some(last_global) = self.last_global_request_at
+        {
+            let elapsed = now.saturating_sub(last_global);
+            if elapsed < self.limits.global_cooldown_seconds {
+                let rem = self.limits.global_cooldown_seconds - elapsed;
+                return Err(format!(
+                    "Слишком много заказов подряд. Попробуйте через {rem} с."
+                ));
             }
         }
 
@@ -187,6 +285,21 @@ impl RequestQueue {
         if !item.requester_id.is_empty() && item.requester_id != "streamer" {
             self.user_last_redeem
                 .insert(item.requester_id.clone(), item.redeemed_at);
+            self.last_global_request_at = Some(item.redeemed_at);
+            let entries = self
+                .user_request_timestamps
+                .entry(item.requester_id.clone())
+                .or_default();
+            entries.push(item.redeemed_at);
+            if self.limits.user_limit_window_seconds > 0 {
+                let window = self.limits.user_limit_window_seconds;
+                let now = item.redeemed_at;
+                entries.retain(|ts| now.saturating_sub(*ts) <= window);
+            }
+            if entries.len() > 256 {
+                let drain = entries.len() - 256;
+                entries.drain(0..drain);
+            }
         }
         self.recent_urls
             .insert(item.url.clone(), item.redeemed_at);
@@ -269,8 +382,10 @@ impl RequestQueue {
         if let Ok(raw) = fs::read_to_string(path)
             && let Ok(items) = serde_json::from_str::<Vec<QueuedTrack>>(&raw)
         {
+            // Restore queued tracks without polluting live cooldowns or global anti-flood timestamps
             for item in items {
-                q.push(item);
+                q.recent_urls.insert(item.url.clone(), item.redeemed_at);
+                q.items.push(item);
             }
         }
         q
@@ -379,6 +494,7 @@ mod tests {
             max_per_user: 1,
             user_cooldown_seconds: 60,
             max_track_seconds: 360,
+            ..QueueLimits::default()
         });
 
         assert!(q
@@ -448,6 +564,7 @@ mod tests {
             max_per_user: 1,
             user_cooldown_seconds: 60,
             max_track_seconds: 300,
+            ..QueueLimits::default()
         });
         q.push(sample_track("u1", "https://youtu.be/11111111111"));
         assert!(q.can_add("u2", "https://youtu.be/22222222222").is_err());
@@ -457,6 +574,7 @@ mod tests {
             max_per_user: 2,
             user_cooldown_seconds: 0,
             max_track_seconds: 600,
+            ..QueueLimits::default()
         });
         assert!(q.can_add("u2", "https://youtu.be/22222222222").is_ok());
         assert!(q.can_add("u1", "https://youtu.be/33333333333").is_ok());
@@ -469,6 +587,7 @@ mod tests {
             max_per_user: 1,
             user_cooldown_seconds: 0,
             max_track_seconds: 300,
+            ..QueueLimits::default()
         });
 
         assert_eq!(
@@ -589,5 +708,86 @@ mod tests {
         let loaded = load_history(&path);
         assert_eq!(loaded, hist);
         let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn active_track_counts_toward_per_user_limit_when_enabled() {
+        let mut q = RequestQueue::new(QueueLimits {
+            max_per_user: 1,
+            count_active_track_in_user_limit: true,
+            user_cooldown_seconds: 0,
+            ..QueueLimits::default()
+        });
+        q.set_active_requester(Some("u1".into()));
+        assert!(q.can_add("u1", "https://youtu.be/11111111111").is_err());
+        assert!(q.can_add("u2", "https://youtu.be/11111111111").is_ok());
+
+        q.update_limits(QueueLimits {
+            max_per_user: 1,
+            count_active_track_in_user_limit: false,
+            user_cooldown_seconds: 0,
+            ..QueueLimits::default()
+        });
+        assert!(q.can_add("u1", "https://youtu.be/11111111111").is_ok());
+
+        q.set_active_requester(None);
+        q.update_limits(QueueLimits {
+            max_per_user: 1,
+            count_active_track_in_user_limit: true,
+            user_cooldown_seconds: 0,
+            ..QueueLimits::default()
+        });
+        assert!(q.can_add("u1", "https://youtu.be/11111111111").is_ok());
+    }
+
+    #[test]
+    fn rolling_window_limit_and_reset_work() {
+        let mut q = RequestQueue::new(QueueLimits {
+            max_per_user: 0,
+            max_per_user_window: 2,
+            user_limit_window_seconds: 3600,
+            user_cooldown_seconds: 0,
+            dedup_window_seconds: 0,
+            ..QueueLimits::default()
+        });
+        q.push(sample_track("u1", "https://youtu.be/11111111111"));
+        q.pop_next();
+        q.push(sample_track("u1", "https://youtu.be/22222222222"));
+        q.pop_next();
+        assert!(q.can_add("u1", "https://youtu.be/33333333333").is_err());
+        assert!(q.can_add("u2", "https://youtu.be/33333333333").is_ok());
+
+        q.reset_user_limits();
+        assert!(q.can_add("u1", "https://youtu.be/33333333333").is_ok());
+    }
+
+    #[test]
+    fn global_cooldown_and_configurable_dedup_work() {
+        let mut q = RequestQueue::new(QueueLimits {
+            user_cooldown_seconds: 0,
+            global_cooldown_seconds: 30,
+            dedup_window_seconds: 0,
+            ..QueueLimits::default()
+        });
+        q.push(sample_track("u1", "https://youtu.be/11111111111"));
+        assert!(q.can_add("u2", "https://youtu.be/22222222222").is_err());
+
+        // Disabling global cooldown allows immediate duplicate when dedup_window_seconds == 0
+        q.update_limits(QueueLimits {
+            user_cooldown_seconds: 0,
+            global_cooldown_seconds: 0,
+            dedup_window_seconds: 0,
+            ..QueueLimits::default()
+        });
+        assert!(q.can_add("u2", "https://youtu.be/11111111111").is_ok());
+
+        // Re-enabling dedup blocks the duplicate URL
+        q.update_limits(QueueLimits {
+            user_cooldown_seconds: 0,
+            global_cooldown_seconds: 0,
+            dedup_window_seconds: 1800,
+            ..QueueLimits::default()
+        });
+        assert!(q.can_add("u2", "https://youtu.be/11111111111").is_err());
     }
 }

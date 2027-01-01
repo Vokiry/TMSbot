@@ -3,9 +3,12 @@
 use crate::bot::BotUiUpdate;
 use crate::config::{NetworkConfig, TwitchConfig};
 use crate::player::queue::{QueuedTrack, RequestQueue};
-use crate::player::resolver::{parse_request_input, resolve_track, ResolveOptions};
+use crate::player::resolver::{
+    check_content_policy, check_source_policy, parse_request_input, resolve_track, ResolveOptions,
+};
 use crate::triggers::twitch::api::TwitchApi;
 use crate::triggers::twitch::auth::TwitchAuth;
+use crate::triggers::twitch::{is_builtin_tester, is_in_whitelist, is_user_banned, normalize_login};
 use crate::web::{SharedLiveState, TrackSummary};
 
 use std::collections::HashSet;
@@ -75,6 +78,7 @@ pub(crate) struct RequestContext {
     pub(crate) api: Arc<TwitchApi>,
     pub(crate) auth: Arc<tokio::sync::Mutex<TwitchAuth>>,
     pub(crate) broadcaster_id: Arc<String>,
+    pub(crate) broadcaster_login: Arc<String>,
     pub(crate) manageable_rewards: Arc<Mutex<HashSet<String>>>,
     pub(crate) queue: Arc<Mutex<RequestQueue>>,
     pub(crate) queue_path: Arc<PathBuf>,
@@ -141,12 +145,14 @@ pub(crate) fn sync_ui_and_overlay(
 pub(crate) async fn handle_song_request(
     ctx: RequestContext,
     user_id: String,
+    user_login: String,
     user_name: String,
     input: String,
     redemption_id: String,
     reward_id: String,
     with_clip: bool,
     is_manual_streamer: bool,
+    is_mod: bool,
     bypass_limits: bool,
 ) {
     let _permit = match ctx.resolve_sem.acquire().await {
@@ -196,17 +202,30 @@ pub(crate) async fn handle_song_request(
         }
     };
 
-    if !is_manual_streamer && !bypass_limits && ctx.queue_closed.load(Ordering::Relaxed) {
+    let is_broadcaster = is_manual_streamer
+        || (!ctx.broadcaster_login.is_empty()
+            && !user_login.is_empty()
+            && normalize_login(&user_login) == normalize_login(&ctx.broadcaster_login));
+    let is_tester = is_builtin_tester(&user_login);
+    let full_bypass = bypass_limits || is_manual_streamer || is_broadcaster || is_tester;
+
+    let tc = ctx.live_twitch.lock().unwrap().clone();
+
+    if !full_bypass && is_user_banned(&user_login, &tc.banned_users) {
+        refund_or_reply("Вам ограничен доступ к заказу музыки на этом канале.".to_string()).await;
+        return;
+    }
+
+    let limit_bypass = full_bypass
+        || (tc.whitelist_bypasses_limits && is_in_whitelist(&user_login, &tc.sr_whitelist))
+        || (tc.mods_bypass_limits && is_mod);
+
+    if !limit_bypass && ctx.queue_closed.load(Ordering::Relaxed) {
         refund_or_reply("Приём новых заказов временно закрыт.".to_string()).await;
         return;
     }
 
-    let (allow_search, max_secs) = {
-        let tc = ctx.live_twitch.lock().unwrap();
-        (tc.allow_text_search, tc.max_track_seconds)
-    };
-
-    let parsed = match parse_request_input(&input, allow_search || is_manual_streamer || bypass_limits) {
+    let parsed = match parse_request_input(&input, tc.allow_text_search || full_bypass) {
         Ok(p) => p,
         Err(reason) => {
             refund_or_reply(reason).await;
@@ -214,12 +233,22 @@ pub(crate) async fn handle_song_request(
         }
     };
 
-    if !is_manual_streamer && !bypass_limits {
+    if !full_bypass
+        && let Err(reason) = check_source_policy(&parsed, &tc)
+    {
+        refund_or_reply(reason).await;
+        return;
+    }
+
+    if !limit_bypass {
         let check = ctx.queue.lock().unwrap().can_add(&user_id, &parsed.target);
         if let Err(reason) = check {
             refund_or_reply(reason).await;
             return;
         }
+    } else if !full_bypass && ctx.queue.lock().unwrap().is_banned(&parsed.target) {
+        refund_or_reply("Этот трек находится в чёрном списке канала.".to_string()).await;
+        return;
     }
 
     let (force_ipv4, cookies_browser) = {
@@ -243,26 +272,23 @@ pub(crate) async fn handle_song_request(
         }
     };
 
-    // Post-resolve ban + dedup check on canonical resolved URL (catches duplicate text searches too!)
-    if !is_manual_streamer && !bypass_limits {
+    // Post-resolve content policy, ban list, and dedup check on canonical resolved URL
+    if !full_bypass
+        && let Err(reason) = check_content_policy(&resolved, &tc)
+    {
+        refund_or_reply(reason).await;
+        return;
+    }
+
+    if !limit_bypass {
         let post_check = ctx.queue.lock().unwrap().check_resolved_url(&resolved.url);
         if let Err(reason) = post_check {
             refund_or_reply(reason).await;
             return;
         }
-
-        if max_secs > 0
-            && let Some(dur) = resolved.duration_seconds
-            && dur > max_secs
-        {
-            refund_or_reply(format!(
-                "Трек слишком длинный ({} мин, лимит {} мин).",
-                dur / 60,
-                max_secs / 60
-            ))
-            .await;
-            return;
-        }
+    } else if !full_bypass && ctx.queue.lock().unwrap().is_banned(&resolved.url) {
+        refund_or_reply("Этот трек находится в чёрном списке канала.".to_string()).await;
+        return;
     }
 
     let push_res = {
@@ -281,7 +307,7 @@ pub(crate) async fn handle_song_request(
                 redeemed_at: now_unix(),
                 with_clip,
             },
-            is_manual_streamer || bypass_limits,
+            limit_bypass,
         );
         if res.is_ok() {
             q.save(&ctx.queue_path);
