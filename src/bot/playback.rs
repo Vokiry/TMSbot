@@ -7,18 +7,28 @@ use crate::config::{NetworkConfig, TwitchConfig};
 use crate::media::arbiter::{AudioLease, BackgroundAudioArbiter};
 use crate::player::mpv::{play_track, MpvControl, PlayOptions, PlayOutcome, PlaybackProgress};
 use crate::player::queue::{append_history, save_history, HistoryEntry, RequestQueue};
-use crate::player::resolver::{resolve_clip_stream, ResolveOptions, ResolvedClipStream};
+use crate::player::resolver::{download_clip_file, resolve_clip_stream, ResolveOptions};
 use crate::triggers::twitch::api::TwitchApi;
 use crate::triggers::twitch::auth::TwitchAuth;
-use crate::web::{ClipEvent, ClipHub, SharedLiveState, TrackSummary};
+use crate::web::{ClipEvent, ClipHub, ClipStreamSource, SharedLiveState, TrackSummary};
 
 use std::collections::HashSet;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, oneshot, Notify};
 use tracing::{info, warn};
+
+static CLIP_FILE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+struct TempFileGuard(PathBuf);
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn spawn_playback_task(
@@ -42,6 +52,7 @@ pub(crate) fn spawn_playback_task(
     bdir: PathBuf,
     yt_dlp_path: String,
     mpv_path: String,
+    ffmpeg_path: Option<String>,
     effective_proxy: Option<String>,
     broadcaster_id: String,
     live_twitch: Arc<Mutex<TwitchConfig>>,
@@ -157,9 +168,13 @@ pub(crate) fn spawn_playback_task(
                 }
             });
 
-            let (cookies_browser, force_ipv4) = {
+            let (cookies_browser, cookies_file, force_ipv4) = {
                 let net = live_network.lock().unwrap();
-                (net.cookies_browser.clone(), net.force_ipv4)
+                (
+                    net.cookies_browser.clone(),
+                    net.cookies_file.clone(),
+                    net.force_ipv4,
+                )
             };
 
             let play_opts = PlayOptions {
@@ -172,6 +187,7 @@ pub(crate) fn spawn_playback_task(
                 proxy_url: effective_proxy.as_deref(),
                 force_ipv4,
                 cookies_browser: (!cookies_browser.is_empty()).then_some(cookies_browser.as_str()),
+                cookies_file: (!cookies_file.is_empty()).then_some(cookies_file.as_str()),
                 volume: live_volume.load(Ordering::Relaxed),
                 normalize_volume: live_normalize.load(Ordering::Relaxed),
             };
@@ -213,6 +229,7 @@ pub(crate) fn spawn_playback_task(
                 }
                 res = play_track_with_optional_clip(
                     &play_opts,
+                    ffmpeg_path.as_deref(),
                     track.with_clip,
                     &clip_enabled,
                     &clip_hub,
@@ -284,12 +301,14 @@ pub(crate) fn spawn_playback_task(
     })
 }
 
-/// Route playback to either OBS Browser Source `/clip` (video + audio via `<video>`) when
-/// the track was ordered `with_clip`, `clip_enabled` is ON, and OBS `/clip` has an active
-/// heartbeat; otherwise play audio-only via headless `mpv`.
-/// Automatically falls back to `mpv` if no progressive stream is available or if CEF fails to start.
+/// Hybrid clip playback router for OBS Browser Source `/clip`:
+/// 1. Primary: download a temporary local MP4/WebM (720p H.264+AAC when `ffmpeg` is available;
+///    supports YouTube adaptive streams and VK Video / Rutube HLS reliably, instant Skip on cancel).
+/// 2. Secondary: hardened IPv4-consistent streaming proxy (`resolve_clip_stream`, video+audio only).
+/// 3. Seamless fallback to headless `mpv` audio if OBS `/clip` is unavailable or fails before 5s.
 async fn play_track_with_optional_clip(
     opts: &PlayOptions<'_>,
+    ffmpeg_path: Option<&str>,
     with_clip: bool,
     clip_enabled: &AtomicBool,
     clip_hub: &Mutex<ClipHub>,
@@ -306,38 +325,149 @@ async fn play_track_with_optional_clip(
             proxy_url: opts.proxy_url,
             force_ipv4: opts.force_ipv4,
             cookies_browser: opts.cookies_browser,
-            timeout_secs: 20,
+            cookies_file: opts.cookies_file,
+            timeout_secs: 60,
         };
 
-        match resolve_clip_stream(opts.url, opts.requires_proxy, &resolve_opts).await {
-            Ok(stream) => {
-                match play_via_cef_clip(
-                    opts,
-                    stream,
-                    clip_enabled,
-                    clip_hub,
-                    &mut ctrl_rx,
-                    &progress_tx,
-                )
-                .await
-                {
-                    Ok(outcome) => return Ok(outcome),
-                    Err((cef_err, started_playing)) => {
-                        if started_playing {
-                            return Err(cef_err);
+        let stem = format!(
+            "clip-{}-{}",
+            std::process::id(),
+            CLIP_FILE_SEQ.fetch_add(1, Ordering::Relaxed)
+        );
+        let mut temp_guard: Option<TempFileGuard> = None;
+
+        // Track volume/pause changes arriving while downloading/resolving
+        let mut desired_volume = opts.volume;
+        let mut skipped_early = false;
+
+        let dl_fut = download_clip_file(
+            opts.url,
+            opts.requires_proxy,
+            ffmpeg_path,
+            &resolve_opts,
+            &stem,
+        );
+        tokio::pin!(dl_fut);
+        let dl_res = loop {
+            tokio::select! {
+                res = &mut dl_fut => break res,
+                maybe_ctrl = ctrl_rx.recv() => {
+                    match maybe_ctrl {
+                        Some(MpvControl::Skip) | None => {
+                            info!("Клип пропущен во время загрузки: '{}'", opts.title);
+                            skipped_early = true;
+                            break Err("skipped".to_string());
                         }
-                        warn!(
-                            "OBS /clip не смог запустить '{}' ({cef_err}) — проигрываю через mpv",
-                            opts.title
-                        );
+                        Some(MpvControl::SetVolume(v)) => {
+                            desired_volume = v.clamp(5, 100);
+                            clip_hub.lock().unwrap().desired_volume = desired_volume;
+                        }
+                        Some(MpvControl::TogglePause) | Some(MpvControl::SetNormalize(_)) => {}
                     }
                 }
             }
-            Err(err) => {
-                warn!(
-                    "Видеопоток для '{}' недоступен ({err}) — проигрываю через mpv",
-                    opts.title
+        };
+        if skipped_early {
+            return Ok(PlayOutcome::Skipped);
+        }
+
+        let source_opt = match dl_res {
+            Ok(downloaded) => {
+                info!(
+                    "Локальный клип загружен для '{}': {}",
+                    opts.title,
+                    downloaded.path.display()
                 );
+                let src = ClipStreamSource::LocalFile {
+                    path: downloaded.path.clone(),
+                    content_type: downloaded.content_type,
+                };
+                temp_guard = Some(TempFileGuard(downloaded.path));
+                Some(src)
+            }
+            Err(dl_err) => {
+                warn!("Гибридная загрузка клипа не удалась ({dl_err}) — пробую потоковый прокси");
+                let stream_opts = ResolveOptions {
+                    timeout_secs: 20,
+                    ..resolve_opts.clone()
+                };
+                let st_fut = resolve_clip_stream(opts.url, opts.requires_proxy, &stream_opts);
+                tokio::pin!(st_fut);
+                let st_res = loop {
+                    tokio::select! {
+                        res = &mut st_fut => break res,
+                        maybe_ctrl = ctrl_rx.recv() => {
+                            match maybe_ctrl {
+                                Some(MpvControl::Skip) | None => {
+                                    skipped_early = true;
+                                    break Err("skipped".to_string());
+                                }
+                                Some(MpvControl::SetVolume(v)) => {
+                                    desired_volume = v.clamp(5, 100);
+                                    clip_hub.lock().unwrap().desired_volume = desired_volume;
+                                }
+                                Some(MpvControl::TogglePause) | Some(MpvControl::SetNormalize(_)) => {}
+                            }
+                        }
+                    }
+                };
+                if skipped_early {
+                    return Ok(PlayOutcome::Skipped);
+                }
+                match st_res {
+                    Ok(stream) => {
+                        let proxy_for_stream = opts
+                            .requires_proxy
+                            .then_some(opts.proxy_url)
+                            .flatten()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToString::to_string);
+                        Some(ClipStreamSource::RemoteProxy {
+                            stream_url: stream.stream_url,
+                            headers: stream.headers,
+                            content_type: stream.content_type,
+                            proxy_url: proxy_for_stream,
+                            force_ipv4: opts.force_ipv4,
+                        })
+                    }
+                    Err(st_err) => {
+                        warn!("Видеопоток для '{}' недоступен ({st_err}) — проигрываю через mpv", opts.title);
+                        None
+                    }
+                }
+            }
+        };
+
+        if let Some(source) = source_opt {
+            let cef_res = play_via_cef_clip(
+                opts,
+                desired_volume,
+                source,
+                clip_enabled,
+                clip_hub,
+                &mut ctrl_rx,
+                &progress_tx,
+            )
+            .await;
+            // Explicitly drop temp file AFTER clip_hub.clear_clip(seq) completes inside play_via_cef_clip
+            drop(temp_guard);
+
+            match cef_res {
+                Ok(outcome) => return Ok(outcome),
+                Err((cef_err, max_elapsed)) => {
+                    if max_elapsed >= 5 {
+                        warn!(
+                            "OBS /clip прервался после {max_elapsed}с для '{}' ({cef_err}) — завершаю трек без возврата",
+                            opts.title
+                        );
+                        return Ok(PlayOutcome::Finished);
+                    }
+                    warn!(
+                        "OBS /clip не смог запустить '{}' ({cef_err}) — переключаюсь на mpv",
+                        opts.title
+                    );
+                }
             }
         }
     } else if want_clip {
@@ -351,36 +481,26 @@ async fn play_track_with_optional_clip(
 }
 
 /// Drive playback of a single track inside OBS Browser Source `/clip` (video + audio, no `mpv`).
-/// Returns `Err((reason, started_playing))` so startup failures can seamlessly fall back to `mpv`.
+/// Returns `Err((reason, max_elapsed_seconds))` so early failures (<5s) seamlessly fall back to `mpv`,
+/// and includes a 20s stall watchdog so a frozen video never blocks the queue forever.
 async fn play_via_cef_clip(
     opts: &PlayOptions<'_>,
-    stream: ResolvedClipStream,
+    initial_volume: u8,
+    source: ClipStreamSource,
     clip_enabled: &AtomicBool,
     clip_hub: &Mutex<ClipHub>,
     ctrl_rx: &mut mpsc::UnboundedReceiver<MpvControl>,
     progress_tx: &mpsc::UnboundedSender<PlaybackProgress>,
-) -> Result<PlayOutcome, (String, bool)> {
+) -> Result<PlayOutcome, (String, u64)> {
     let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
-    let proxy_for_stream = opts
-        .requires_proxy
-        .then_some(opts.proxy_url)
-        .flatten()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string);
-
-    let seq = clip_hub.lock().unwrap().start_clip(
-        stream.stream_url,
-        stream.headers,
-        stream.content_type,
-        proxy_for_stream,
-        opts.volume,
-        ev_tx,
-    );
+    let seq = clip_hub.lock().unwrap().start_clip(source, initial_volume, ev_tx);
 
     info!("OBS /clip старт (#{seq}): '{}' ({})", opts.title, opts.url);
 
     let mut started_playing = false;
+    let mut max_elapsed = 0u64;
+    let mut client_paused = false;
+    let mut last_progress_at = Instant::now();
     let mut disconnected_ticks = 0u32;
     let mut start_wait_ticks = 0u32;
     let mut watchdog = tokio::time::interval(Duration::from_secs(1));
@@ -396,6 +516,7 @@ async fn play_via_cef_clip(
                     Some(MpvControl::TogglePause) => {
                         let mut hub = clip_hub.lock().unwrap();
                         hub.desired_paused = !hub.desired_paused;
+                        last_progress_at = Instant::now();
                     }
                     Some(MpvControl::SetVolume(v)) => {
                         let mut hub = clip_hub.lock().unwrap();
@@ -415,9 +536,14 @@ async fn play_via_cef_clip(
                         duration_seconds,
                         paused,
                     } if ev_seq == seq => {
-                        if elapsed_seconds > 0 || duration_seconds.is_some() {
+                        if elapsed_seconds > 0 {
                             started_playing = true;
                         }
+                        if elapsed_seconds > max_elapsed || paused != client_paused {
+                            max_elapsed = max_elapsed.max(elapsed_seconds);
+                            last_progress_at = Instant::now();
+                        }
+                        client_paused = paused;
                         let _ = progress_tx.send(PlaybackProgress {
                             elapsed_seconds,
                             duration_seconds,
@@ -433,7 +559,7 @@ async fn play_via_cef_clip(
                         message,
                     } if ev_seq == seq => {
                         warn!("OBS /clip ошибка (#{seq}) для '{}': {message}", opts.title);
-                        break Err((message, started_playing));
+                        break Err((message, max_elapsed));
                     }
                     _ => {}
                 }
@@ -448,17 +574,23 @@ async fn play_via_cef_clip(
                     disconnected_ticks += 1;
                     if disconnected_ticks >= 8 {
                         warn!("OBS /clip отключился во время воспроизведения (#{seq})");
-                        break Err(("OBS Browser Source /clip был закрыт".to_string(), started_playing));
+                        if max_elapsed >= 10 {
+                            break Ok(PlayOutcome::Skipped);
+                        }
+                        break Err(("OBS Browser Source /clip был закрыт".to_string(), max_elapsed));
                     }
                 } else {
                     disconnected_ticks = 0;
                 }
                 if !started_playing {
                     start_wait_ticks += 1;
-                    if start_wait_ticks >= 18 {
-                        warn!("OBS /clip не начал воспроизведение за 18с (#{seq})");
-                        break Err(("Таймаут старта видео в OBS /clip".to_string(), false));
+                    if start_wait_ticks >= 20 {
+                        warn!("OBS /clip не начал воспроизведение за 20с (#{seq})");
+                        break Err(("Таймаут старта видео в OBS /clip".to_string(), max_elapsed));
                     }
+                } else if !client_paused && last_progress_at.elapsed() >= Duration::from_secs(20) {
+                    warn!("OBS /clip завис на {max_elapsed}с (#{seq}) — завершаю трек");
+                    break Err(("Видеопоток в OBS /clip завис".to_string(), max_elapsed));
                 }
             }
         }

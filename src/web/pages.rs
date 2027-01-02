@@ -1042,6 +1042,9 @@ const video = document.getElementById('player');
 let currentSeq = 0;
 let lastProgressSent = 0;
 let reportedEndSeq = 0;
+let lastDesiredPaused = false;
+let retryCount = 0;
+let pendingResumeAt = 0;
 
 function postJson(url, payload) {
   fetch(url, {
@@ -1053,11 +1056,43 @@ function postJson(url, payload) {
 
 function unloadVideo() {
   currentSeq = 0;
+  lastDesiredPaused = false;
+  retryCount = 0;
+  pendingResumeAt = 0;
   video.classList.remove('visible');
   video.pause();
   video.removeAttribute('src');
   video.load();
 }
+
+function reportError(message) {
+  if (currentSeq > 0 && reportedEndSeq !== currentSeq) {
+    reportedEndSeq = currentSeq;
+    const seq = currentSeq;
+    unloadVideo();
+    postJson('/api/clip/error', { seq, message });
+  }
+}
+
+function startPlayback(seq, attempt) {
+  video.muted = false;
+  video.src = `/api/clip/stream?v=${seq}&r=${attempt}`;
+  video.classList.add('visible');
+  const p = video.play();
+  if (p && typeof p.catch === 'function') {
+    p.catch((err) => {
+      if (err && err.name === 'AbortError') return;
+      reportError(`OBS video play failed (${err ? err.name : 'unknown'})`);
+    });
+  }
+}
+
+video.addEventListener('loadedmetadata', () => {
+  if (pendingResumeAt > 0 && Number.isFinite(video.duration) && pendingResumeAt < video.duration) {
+    try { video.currentTime = pendingResumeAt; } catch (e) {}
+  }
+  pendingResumeAt = 0;
+});
 
 video.addEventListener('ended', () => {
   if (currentSeq > 0 && reportedEndSeq !== currentSeq) {
@@ -1069,13 +1104,21 @@ video.addEventListener('ended', () => {
 });
 
 video.addEventListener('error', () => {
-  if (currentSeq > 0 && reportedEndSeq !== currentSeq) {
-    reportedEndSeq = currentSeq;
+  if (currentSeq <= 0 || reportedEndSeq === currentSeq) return;
+  const code = video.error ? video.error.code : 0;
+  // Single automatic retry for transient network errors (MEDIA_ERR_NETWORK = 2)
+  if (code === 2 && retryCount < 1) {
+    retryCount += 1;
+    pendingResumeAt = Math.max(0, video.currentTime || 0);
     const seq = currentSeq;
-    const code = video.error ? video.error.code : 0;
-    unloadVideo();
-    postJson('/api/clip/error', { seq, message: `OBS video error (code ${code})` });
+    setTimeout(() => {
+      if (currentSeq === seq && reportedEndSeq !== seq) {
+        startPlayback(seq, retryCount);
+      }
+    }, 600);
+    return;
   }
+  reportError(`OBS video error (code ${code})`);
 });
 
 video.addEventListener('timeupdate', () => {
@@ -1112,26 +1155,27 @@ async function poll() {
       currentSeq = s.active_seq;
       reportedEndSeq = 0;
       lastProgressSent = 0;
-      video.muted = false;
+      lastDesiredPaused = Boolean(s.paused);
+      retryCount = 0;
+      pendingResumeAt = 0;
       video.volume = vol;
-      video.src = `/api/clip/stream?v=${currentSeq}`;
-      video.classList.add('visible');
-      const p = video.play();
-      if (p && typeof p.catch === 'function') {
-        p.catch(() => {
-          // Fallback only if previewed in a strict browser requiring muted autoplay
-          video.muted = true;
-          video.play().catch(() => {});
-        });
-      }
+      startPlayback(currentSeq, 0);
       return;
     }
 
-    if (s.paused && !video.paused) {
+    const wantPaused = Boolean(s.paused);
+    if (wantPaused && !video.paused) {
       video.pause();
-    } else if (!s.paused && video.paused && !video.ended) {
-      video.play().catch(() => {});
+    } else if (lastDesiredPaused && !wantPaused && !video.ended) {
+      const p = video.play();
+      if (p && typeof p.catch === 'function') {
+        p.catch((err) => {
+          if (err && err.name === 'AbortError') return;
+          reportError(`OBS video resume failed (${err ? err.name : 'unknown'})`);
+        });
+      }
     }
+    lastDesiredPaused = wantPaused;
   } catch (e) {}
   finally { clipPollBusy = false; }
 }

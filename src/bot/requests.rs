@@ -251,9 +251,13 @@ pub(crate) async fn handle_song_request(
         return;
     }
 
-    let (force_ipv4, cookies_browser) = {
+    let (force_ipv4, cookies_browser, cookies_file) = {
         let net = ctx.live_network.lock().unwrap();
-        (net.force_ipv4, net.cookies_browser.clone())
+        (
+            net.force_ipv4,
+            net.cookies_browser.clone(),
+            net.cookies_file.clone(),
+        )
     };
     let opts = ResolveOptions {
         yt_dlp_path: &ctx.yt_dlp_path,
@@ -261,6 +265,7 @@ pub(crate) async fn handle_song_request(
         proxy_url: ctx.effective_proxy.as_deref(),
         force_ipv4,
         cookies_browser: (!cookies_browser.is_empty()).then_some(cookies_browser.as_str()),
+        cookies_file: (!cookies_file.is_empty()).then_some(cookies_file.as_str()),
         timeout_secs: 25,
     };
 

@@ -94,6 +94,8 @@ pub struct NetworkConfig {
     pub proxy_url: String,
     pub force_ipv4: bool,
     pub cookies_browser: String,
+    /// Optional path to Netscape-format `cookies.txt` (preferred on Windows / DPAPI Chrome).
+    pub cookies_file: String,
 }
 
 impl Default for NetworkConfig {
@@ -103,6 +105,7 @@ impl Default for NetworkConfig {
             proxy_url: String::new(),
             force_ipv4: true,
             cookies_browser: String::new(),
+            cookies_file: String::new(),
         }
     }
 }
@@ -364,6 +367,7 @@ mod tests {
         assert!(def.twitch.allow_vk_video);
         assert!(def.twitch.allow_rutube);
         assert!(def.twitch.allow_soundcloud);
+        assert!(def.network.cookies_file.is_empty());
         assert!(def.twitch.stop_words.is_empty());
         assert!(def.twitch.banned_users.is_empty());
         assert_eq!(def.network.youtube_transport, YoutubeTransportMode::Auto);
@@ -371,6 +375,7 @@ mod tests {
         let mut custom = def;
         custom.obs.watched_source = "DonatePay".into();
         custom.network.proxy_url = "socks5://127.0.0.1:10808".into();
+        custom.network.cookies_file = "/tmp/cookies.txt".into();
         custom.twitch.sr_command = "!free".into();
         custom.twitch.sr_clip_command = "!clip".into();
         custom.twitch.sr_whitelist_only = true;
@@ -399,6 +404,7 @@ mod tests {
         let loaded = AppConfig::load_or_default(&path);
         assert_eq!(loaded.obs.watched_source, "DonatePay");
         assert_eq!(loaded.network.proxy_url, "socks5://127.0.0.1:10808");
+        assert_eq!(loaded.network.cookies_file, "/tmp/cookies.txt");
         assert_eq!(loaded.twitch.sr_command, "!free");
         assert_eq!(loaded.twitch.sr_clip_command, "!clip");
         assert!(loaded.twitch.sr_whitelist_only);
@@ -432,6 +438,7 @@ mod tests {
         assert_eq!(legacy.twitch.dedup_window_minutes, 30);
         assert!(legacy.twitch.block_age_restricted);
         assert!(legacy.twitch.allow_youtube);
+        assert!(legacy.network.cookies_file.is_empty());
 
         let _ = fs::remove_dir_all(&dir);
     }

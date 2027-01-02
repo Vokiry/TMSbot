@@ -18,17 +18,22 @@ pub struct EngineStatus {
     pub yt_dlp_path: Option<String>,
     pub deno_path: Option<String>,
     pub mpv_path: Option<String>,
+    pub ffmpeg_path: Option<String>,
 }
 
 impl EngineStatus {
     pub fn summary(&self) -> String {
         let state = |p: &Option<String>| if p.is_some() { "OK" } else { "нет" };
-        format!(
+        let mut s = format!(
             "yt-dlp: {} · deno: {} · mpv: {}",
             state(&self.yt_dlp_path),
             state(&self.deno_path),
             state(&self.mpv_path)
-        )
+        );
+        if self.ffmpeg_path.is_some() {
+            s.push_str(" · ffmpeg: OK");
+        }
+        s
     }
 
     pub fn is_ready(&self) -> bool {
@@ -96,22 +101,22 @@ async fn probe_tool(bin_dir: &Path, name: &str) -> Option<String> {
         }
     }
 
-    // Check common Windows install locations for mpv (WinGet / Scoop / C:\tools)
+    // Check common Windows install locations for mpv / ffmpeg (WinGet / Scoop / C:\tools)
     #[cfg(windows)]
-    if name == "mpv" {
+    if name == "mpv" || name == "ffmpeg" {
         if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
             let winget = PathBuf::from(&local_app)
                 .join("Microsoft")
                 .join("WinGet")
                 .join("Links")
-                .join("mpv.exe");
+                .join(&exe);
             if winget.exists() {
                 return Some(winget.to_string_lossy().into_owned());
             }
         }
-        let tools_mpv = PathBuf::from(r"C:\tools\mpv.exe");
-        if tools_mpv.exists() {
-            return Some(tools_mpv.to_string_lossy().into_owned());
+        let tools_bin = PathBuf::from(r"C:\tools").join(&exe);
+        if tools_bin.exists() {
+            return Some(tools_bin.to_string_lossy().into_owned());
         }
     }
 
@@ -138,15 +143,17 @@ async fn probe_tool(bin_dir: &Path, name: &str) -> Option<String> {
 
 pub async fn check_engine_status(config_dir: &Path) -> EngineStatus {
     let dir = bin_dir(config_dir);
-    let (yt_dlp_path, deno_path, mpv_path) = tokio::join!(
+    let (yt_dlp_path, deno_path, mpv_path, ffmpeg_path) = tokio::join!(
         probe_tool(&dir, "yt-dlp"),
         probe_tool(&dir, "deno"),
         probe_tool(&dir, "mpv"),
+        probe_tool(&dir, "ffmpeg"),
     );
     EngineStatus {
         yt_dlp_path,
         deno_path,
         mpv_path,
+        ffmpeg_path,
     }
 }
 

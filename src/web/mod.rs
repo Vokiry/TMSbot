@@ -20,10 +20,13 @@ use futures_util::stream::{self, Stream};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::convert::Infallible;
+use std::net::{IpAddr, Ipv4Addr};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio::sync::{mpsc, oneshot, watch};
-use tracing::{debug, info, warn};
+use tracing::{info, warn};
 use url::Url;
 
 pub const DEFAULT_HTTP_PORT: u16 = 17455;
@@ -139,12 +142,24 @@ pub enum ControlCommand {
 }
 
 #[derive(Debug, Clone)]
+pub enum ClipStreamSource {
+    LocalFile {
+        path: PathBuf,
+        content_type: String,
+    },
+    RemoteProxy {
+        stream_url: String,
+        headers: HashMap<String, String>,
+        content_type: String,
+        proxy_url: Option<String>,
+        force_ipv4: bool,
+    },
+}
+
+#[derive(Debug, Clone)]
 pub struct ActiveClipStream {
     pub seq: u64,
-    pub stream_url: String,
-    pub headers: HashMap<String, String>,
-    pub content_type: String,
-    pub proxy_url: Option<String>,
+    pub source: ClipStreamSource,
 }
 
 #[derive(Debug, Clone)]
@@ -191,10 +206,7 @@ impl ClipHub {
 
     pub fn start_clip(
         &mut self,
-        stream_url: String,
-        headers: HashMap<String, String>,
-        content_type: String,
-        proxy_url: Option<String>,
+        source: ClipStreamSource,
         volume: u8,
         event_tx: mpsc::UnboundedSender<ClipEvent>,
     ) -> u64 {
@@ -202,13 +214,7 @@ impl ClipHub {
         let seq = self.seq_counter;
         self.desired_paused = false;
         self.desired_volume = volume.clamp(5, 100);
-        self.active = Some(ActiveClipStream {
-            seq,
-            stream_url,
-            headers,
-            content_type,
-            proxy_url,
-        });
+        self.active = Some(ActiveClipStream { seq, source });
         self.event_tx = Some(event_tx);
         seq
     }
@@ -245,7 +251,8 @@ pub struct WebState {
     pub focus_tx: mpsc::UnboundedSender<()>,
     pub oauth_slot: PendingOAuthSlot,
     pub direct_http: reqwest::Client,
-    pub proxy_http_cache: Arc<Mutex<HashMap<String, reqwest::Client>>>,
+    pub direct_http_v4: reqwest::Client,
+    pub proxy_http_cache: Arc<Mutex<HashMap<(String, bool), reqwest::Client>>>,
 }
 
 impl WebState {
@@ -257,30 +264,53 @@ impl WebState {
             .unwrap_or_default()
     }
 
-    pub fn http_client_for_proxy(&self, proxy_url: Option<&str>) -> Option<reqwest::Client> {
-        let Some(proxy) = proxy_url.map(str::trim).filter(|p| !p.is_empty()) else {
-            return Some(self.direct_http.clone());
+    pub fn build_direct_http_v4() -> reqwest::Client {
+        reqwest::Client::builder()
+            .no_proxy()
+            .local_address(IpAddr::V4(Ipv4Addr::UNSPECIFIED))
+            .connect_timeout(Duration::from_secs(12))
+            .build()
+            .unwrap_or_default()
+    }
+
+    pub fn http_client_for_proxy(
+        &self,
+        proxy_url: Option<&str>,
+        force_ipv4: bool,
+    ) -> Option<reqwest::Client> {
+        let fallback = || {
+            if force_ipv4 {
+                self.direct_http_v4.clone()
+            } else {
+                self.direct_http.clone()
+            }
         };
-        if let Some(existing) = self.proxy_http_cache.lock().unwrap().get(proxy) {
+        let Some(proxy) = proxy_url.map(str::trim).filter(|p| !p.is_empty()) else {
+            return Some(fallback());
+        };
+        let key = (proxy.to_string(), force_ipv4);
+        if let Some(existing) = self.proxy_http_cache.lock().unwrap().get(&key) {
             return Some(existing.clone());
         }
         let p = match reqwest::Proxy::all(proxy) {
             Ok(p) => p,
             Err(err) => {
                 warn!("Невалидный прокси для /api/clip/stream ({proxy}): {err}");
-                return Some(self.direct_http.clone());
+                return Some(fallback());
             }
         };
-        let built = reqwest::Client::builder()
+        let mut builder = reqwest::Client::builder()
             .proxy(p)
-            .connect_timeout(Duration::from_secs(12))
-            .build()
-            .ok()?;
+            .connect_timeout(Duration::from_secs(12));
+        if force_ipv4 {
+            builder = builder.local_address(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+        }
+        let built = builder.build().ok()?;
         let mut cache = self.proxy_http_cache.lock().unwrap();
         if cache.len() >= 8 {
             cache.clear();
         }
-        cache.insert(proxy.to_string(), built.clone());
+        cache.insert(key, built.clone());
         Some(built)
     }
 }
@@ -442,7 +472,7 @@ pub fn build_router(state: WebState) -> Router {
         .route("/api/state", get(api_state))
         .route("/api/events", get(api_events))
         .route("/api/clip/state", get(api_clip_state))
-        .route("/api/clip/stream", get(api_clip_stream))
+        .route("/api/clip/stream", get(api_clip_stream).head(api_clip_stream))
         .route("/api/clip/progress", post(api_clip_progress))
         .route("/api/clip/ended", post(api_clip_ended))
         .route("/api/clip/error", post(api_clip_error))
@@ -760,9 +790,49 @@ async fn api_clip_error(
     StatusCode::NO_CONTENT
 }
 
-/// Range-capable HTTP stream proxy feeding `<video>` in OBS CEF through our RU proxy/TLS-Split.
+/// Parse a single HTTP `Range: bytes=...` header into an inclusive `(start, end)` byte window.
+fn parse_byte_range(raw: &str, total: u64) -> Option<(u64, u64)> {
+    if total == 0 {
+        return None;
+    }
+    let spec = raw.trim().strip_prefix("bytes=")?.trim();
+    if spec.contains(',') {
+        return None;
+    }
+    let (start_s, end_s) = spec.split_once('-')?;
+    let start_s = start_s.trim();
+    let end_s = end_s.trim();
+
+    if start_s.is_empty() {
+        let suffix: u64 = end_s.parse().ok()?;
+        if suffix == 0 {
+            return None;
+        }
+        let start = total.saturating_sub(suffix);
+        Some((start, total - 1))
+    } else {
+        let start: u64 = start_s.parse().ok()?;
+        if start >= total {
+            return None;
+        }
+        let end = if end_s.is_empty() {
+            total - 1
+        } else {
+            let parsed_end: u64 = end_s.parse().ok()?;
+            if parsed_end < start {
+                return None;
+            }
+            parsed_end.min(total - 1)
+        };
+        Some((start, end))
+    }
+}
+
+/// Range- and HEAD-capable media handler feeding `<video>` in OBS CEF either from a local
+/// temporary MP4/WebM file (primary hybrid mode) or through our IPv4-consistent RU proxy.
 async fn api_clip_stream(
     State(st): State<WebState>,
+    method: Method,
     Query(q): Query<ClipStreamQuery>,
     req_headers: HeaderMap,
 ) -> Response {
@@ -777,60 +847,155 @@ async fn api_clip_stream(
         }
     };
 
-    let Some(client) = st.http_client_for_proxy(active.proxy_url.as_deref()) else {
-        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-    };
+    match active.source {
+        ClipStreamSource::LocalFile { path, content_type } => {
+            let Ok(meta) = tokio::fs::metadata(&path).await else {
+                warn!("Локальный файл клипа не найден: {}", path.display());
+                return StatusCode::NOT_FOUND.into_response();
+            };
+            let total = meta.len();
+            if total == 0 {
+                return StatusCode::NOT_FOUND.into_response();
+            }
 
-    let mut upstream = client.get(&active.stream_url);
-    for (k, v) in &active.headers {
-        let lower = k.to_ascii_lowercase();
-        if matches!(
-            lower.as_str(),
-            "host" | "range" | "accept-encoding" | "connection" | "content-length"
-        ) {
-            continue;
+            let range_hdr = req_headers.get(header::RANGE).and_then(|v| v.to_str().ok());
+            let (status, start, end) = if let Some(raw_range) = range_hdr {
+                match parse_byte_range(raw_range, total) {
+                    Some((s, e)) => (StatusCode::PARTIAL_CONTENT, s, e),
+                    None => {
+                        let mut h = HeaderMap::new();
+                        if let Ok(val) = HeaderValue::from_str(&format!("bytes */{total}")) {
+                            h.insert(header::CONTENT_RANGE, val);
+                        }
+                        return (StatusCode::RANGE_NOT_SATISFIABLE, h).into_response();
+                    }
+                }
+            } else {
+                (StatusCode::OK, 0, total - 1)
+            };
+
+            let len = end - start + 1;
+            let mut out_headers = HeaderMap::new();
+            if let Ok(val) = HeaderValue::from_str(&content_type) {
+                out_headers.insert(header::CONTENT_TYPE, val);
+            }
+            if let Ok(val) = HeaderValue::from_str(&len.to_string()) {
+                out_headers.insert(header::CONTENT_LENGTH, val);
+            }
+            out_headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+            out_headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+            if status == StatusCode::PARTIAL_CONTENT
+                && let Ok(val) = HeaderValue::from_str(&format!("bytes {start}-{end}/{total}"))
+            {
+                out_headers.insert(header::CONTENT_RANGE, val);
+            }
+
+            if method == Method::HEAD {
+                return (status, out_headers, Body::empty()).into_response();
+            }
+
+            let mut file = match tokio::fs::File::open(&path).await {
+                Ok(f) => f,
+                Err(err) => {
+                    warn!("Не удалось открыть локальный файл клипа ({}): {err}", path.display());
+                    return StatusCode::NOT_FOUND.into_response();
+                }
+            };
+            if start > 0 && file.seek(std::io::SeekFrom::Start(start)).await.is_err() {
+                return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+            }
+
+            let file_stream = stream::unfold((file, len), |(mut f, remaining)| async move {
+                if remaining == 0 {
+                    return None;
+                }
+                let to_read = remaining.min(64 * 1024) as usize;
+                let mut buf = vec![0u8; to_read];
+                match f.read(&mut buf).await {
+                    Ok(0) | Err(_) => None,
+                    Ok(n) => {
+                        buf.truncate(n);
+                        Some((Ok::<_, std::io::Error>(axum::body::Bytes::from(buf)), (f, remaining - n as u64)))
+                    }
+                }
+            });
+
+            (status, out_headers, Body::from_stream(file_stream)).into_response()
         }
-        upstream = upstream.header(k.as_str(), v.as_str());
-    }
-    if let Some(range) = req_headers.get(header::RANGE).and_then(|v| v.to_str().ok()) {
-        upstream = upstream.header(header::RANGE, range);
-    }
+        ClipStreamSource::RemoteProxy {
+            stream_url,
+            headers,
+            content_type,
+            proxy_url,
+            force_ipv4,
+        } => {
+            let Some(client) = st.http_client_for_proxy(proxy_url.as_deref(), force_ipv4) else {
+                return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+            };
 
-    let resp = match upstream.send().await {
-        Ok(r) => r,
-        Err(err) => {
-            debug!("Ошибка upstream /api/clip/stream: {err}");
-            return StatusCode::BAD_GATEWAY.into_response();
+            let mut upstream = if method == Method::HEAD {
+                client.head(&stream_url)
+            } else {
+                client.get(&stream_url)
+            };
+            for (k, v) in &headers {
+                let lower = k.to_ascii_lowercase();
+                if matches!(
+                    lower.as_str(),
+                    "host" | "range" | "accept-encoding" | "connection" | "content-length"
+                ) {
+                    continue;
+                }
+                upstream = upstream.header(k.as_str(), v.as_str());
+            }
+            if let Some(range) = req_headers.get(header::RANGE).and_then(|v| v.to_str().ok()) {
+                upstream = upstream.header(header::RANGE, range);
+            }
+
+            let resp = match upstream.send().await {
+                Ok(r) => r,
+                Err(err) => {
+                    warn!("Ошибка upstream /api/clip/stream: {err}");
+                    return StatusCode::BAD_GATEWAY.into_response();
+                }
+            };
+
+            let status = StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::OK);
+            if !status.is_success() && status != StatusCode::PARTIAL_CONTENT {
+                warn!("Upstream /api/clip/stream вернул статус {status}");
+            }
+            let mut out_headers = HeaderMap::new();
+
+            if let Some(ct) = resp.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok())
+                && let Ok(val) = HeaderValue::from_str(ct)
+            {
+                out_headers.insert(header::CONTENT_TYPE, val);
+            } else if let Ok(val) = HeaderValue::from_str(&content_type) {
+                out_headers.insert(header::CONTENT_TYPE, val);
+            }
+
+            for name in [
+                header::CONTENT_LENGTH,
+                header::CONTENT_RANGE,
+                header::ACCEPT_RANGES,
+            ] {
+                if let Some(v) = resp.headers().get(&name).and_then(|v| v.to_str().ok())
+                    && let Ok(val) = HeaderValue::from_str(v)
+                    && let Ok(hname) = HeaderName::from_bytes(name.as_str().as_bytes())
+                {
+                    out_headers.insert(hname, val);
+                }
+            }
+            out_headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+
+            let body = if method == Method::HEAD {
+                Body::empty()
+            } else {
+                Body::from_stream(resp.bytes_stream())
+            };
+            (status, out_headers, body).into_response()
         }
-    };
-
-    let status = StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::OK);
-    let mut out_headers = HeaderMap::new();
-
-    if let Some(ct) = resp.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok())
-        && let Ok(val) = HeaderValue::from_str(ct)
-    {
-        out_headers.insert(header::CONTENT_TYPE, val);
-    } else if let Ok(val) = HeaderValue::from_str(&active.content_type) {
-        out_headers.insert(header::CONTENT_TYPE, val);
     }
-
-    for name in [
-        header::CONTENT_LENGTH,
-        header::CONTENT_RANGE,
-        header::ACCEPT_RANGES,
-    ] {
-        if let Some(v) = resp.headers().get(&name).and_then(|v| v.to_str().ok())
-            && let Ok(val) = HeaderValue::from_str(v)
-            && let Ok(hname) = HeaderName::from_bytes(name.as_str().as_bytes())
-        {
-            out_headers.insert(hname, val);
-        }
-    }
-    out_headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-
-    let body = Body::from_stream(resp.bytes_stream());
-    (status, out_headers, body).into_response()
 }
 
 async fn fonts_css() -> Response {
@@ -967,6 +1132,7 @@ mod tests {
             focus_tx,
             oauth_slot: Arc::new(Mutex::new(None)),
             direct_http: WebState::build_direct_http(),
+            direct_http_v4: WebState::build_direct_http_v4(),
             proxy_http_cache: Arc::new(Mutex::new(HashMap::new())),
         };
 
@@ -1060,10 +1226,13 @@ mod tests {
 
         let (tx, _rx) = mpsc::unbounded_channel();
         let seq = hub.start_clip(
-            "https://example.com/v.mp4".into(),
-            HashMap::new(),
-            "video/mp4".into(),
-            None,
+            ClipStreamSource::RemoteProxy {
+                stream_url: "https://example.com/v.mp4".into(),
+                headers: HashMap::new(),
+                content_type: "video/mp4".into(),
+                proxy_url: None,
+                force_ipv4: true,
+            },
             75,
             tx,
         );
@@ -1072,6 +1241,107 @@ mod tests {
         assert!(hub.active.is_some());
         hub.clear_clip(seq);
         assert!(hub.active.is_none());
+    }
+
+    #[test]
+    fn parse_byte_range_handles_standard_and_invalid_ranges() {
+        assert_eq!(parse_byte_range("bytes=0-", 100), Some((0, 99)));
+        assert_eq!(parse_byte_range("bytes=0-9", 100), Some((0, 9)));
+        assert_eq!(parse_byte_range("bytes=50-500", 100), Some((50, 99)));
+        assert_eq!(parse_byte_range("bytes=-10", 100), Some((90, 99)));
+        assert_eq!(parse_byte_range("bytes=-200", 100), Some((0, 99)));
+        assert_eq!(parse_byte_range("bytes=100-", 100), None);
+        assert_eq!(parse_byte_range("bytes=10-5", 100), None);
+        assert_eq!(parse_byte_range("bytes=-0", 100), None);
+        assert_eq!(parse_byte_range("items=0-5", 100), None);
+        assert_eq!(parse_byte_range("bytes=0-1, 2-3", 100), None);
+        assert_eq!(parse_byte_range("bytes=0-", 0), None);
+    }
+
+    #[tokio::test]
+    async fn local_clip_stream_supports_head_full_get_and_byte_ranges() {
+        let tmp_path = std::env::temp_dir().join("tmsbot_local_clip_test.mp4");
+        let payload = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+        std::fs::write(&tmp_path, payload).unwrap();
+
+        let hub = Arc::new(Mutex::new(ClipHub::new(true, 80)));
+        let (ev_tx, _ev_rx) = mpsc::unbounded_channel();
+        let seq = hub.lock().unwrap().start_clip(
+            ClipStreamSource::LocalFile {
+                path: tmp_path.clone(),
+                content_type: "video/mp4".into(),
+            },
+            80,
+            ev_tx,
+        );
+
+        let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
+        let (focus_tx, _focus_rx) = mpsc::unbounded_channel();
+        let state = WebState {
+            live: Arc::new(SharedLiveState::new()),
+            clip_hub: Arc::clone(&hub),
+            cmd_tx,
+            focus_tx,
+            oauth_slot: Arc::new(Mutex::new(None)),
+            direct_http: WebState::build_direct_http(),
+            direct_http_v4: WebState::build_direct_http_v4(),
+            proxy_http_cache: Arc::new(Mutex::new(HashMap::new())),
+        };
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, build_router(state)).await;
+        });
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let url = format!("http://{addr}/api/clip/stream?v={seq}");
+
+        // HEAD returns 200 with Content-Length and empty body
+        let head_resp = client.head(&url).send().await.unwrap();
+        assert_eq!(head_resp.status(), StatusCode::OK);
+        assert_eq!(
+            head_resp
+                .headers()
+                .get(header::CONTENT_LENGTH)
+                .and_then(|v| v.to_str().ok()),
+            Some("36")
+        );
+        assert_eq!(head_resp.bytes().await.unwrap().len(), 0);
+
+        // Full GET returns entire payload
+        let full_resp = client.get(&url).send().await.unwrap();
+        assert_eq!(full_resp.status(), StatusCode::OK);
+        assert_eq!(full_resp.bytes().await.unwrap().as_ref(), payload);
+
+        // Range GET returns 206 Partial Content with exact slice
+        let range_resp = client
+            .get(&url)
+            .header(header::RANGE, "bytes=10-15")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(range_resp.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(
+            range_resp
+                .headers()
+                .get(header::CONTENT_RANGE)
+                .and_then(|v| v.to_str().ok()),
+            Some("bytes 10-15/36")
+        );
+        assert_eq!(range_resp.bytes().await.unwrap().as_ref(), b"ABCDEF");
+
+        // Out-of-range returns 416
+        let bad_resp = client
+            .get(&url)
+            .header(header::RANGE, "bytes=999-")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_resp.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+
+        server.abort();
+        let _ = std::fs::remove_file(&tmp_path);
     }
 
     #[tokio::test]
@@ -1086,6 +1356,7 @@ mod tests {
             focus_tx,
             oauth_slot: Arc::new(Mutex::new(None)),
             direct_http: WebState::build_direct_http(),
+            direct_http_v4: WebState::build_direct_http_v4(),
             proxy_http_cache: Arc::new(Mutex::new(HashMap::new())),
         };
 
@@ -1143,6 +1414,7 @@ mod tests {
             focus_tx,
             oauth_slot: Arc::new(Mutex::new(None)),
             direct_http: WebState::build_direct_http(),
+            direct_http_v4: WebState::build_direct_http_v4(),
             proxy_http_cache: Arc::new(Mutex::new(HashMap::new())),
         };
 

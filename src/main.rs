@@ -258,6 +258,7 @@ fn main() -> Result<(), slint::PlatformError> {
             focus_tx,
             oauth_slot: Arc::clone(&oauth_slot),
             direct_http: WebState::build_direct_http(),
+            direct_http_v4: WebState::build_direct_http_v4(),
             proxy_http_cache: Arc::new(Mutex::new(HashMap::new())),
         };
         rt.spawn(start_web_server(port, state, bind_status_tx));
@@ -314,6 +315,7 @@ fn main() -> Result<(), slint::PlatformError> {
     ui.set_youtube_transport_index(cfg.network.youtube_transport.to_index());
     ui.set_custom_proxy_url(cfg.network.proxy_url.clone().into());
     ui.set_cookies_browser_index(cookie_browser_to_index(&cfg.network.cookies_browser));
+    ui.set_cookies_file_path(cfg.network.cookies_file.clone().into());
 
     ui.set_twitch_client_id(cfg.twitch.client_id.clone().into());
     ui.set_reward_title(cfg.twitch.reward_title.clone().into());
@@ -1619,6 +1621,7 @@ fn main() -> Result<(), slint::PlatformError> {
                 .copied()
                 .unwrap_or("")
                 .to_string();
+            let cookies_file = ui.get_cookies_file_path().trim().to_string();
 
             let client_id = ui.get_twitch_client_id().trim().to_string();
             let reward_title = ui.get_reward_title().trim().to_string();
@@ -1741,6 +1744,7 @@ fn main() -> Result<(), slint::PlatformError> {
                 st.config.network.youtube_transport = yt_mode;
                 st.config.network.proxy_url = proxy_url;
                 st.config.network.cookies_browser = cookies_browser;
+                st.config.network.cookies_file = cookies_file;
                 st.config.twitch.client_id = client_id.clone();
                 if !reward_title.is_empty() {
                     st.config.twitch.reward_title = reward_title;

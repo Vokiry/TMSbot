@@ -19,7 +19,7 @@ use crate::network::tls_split::TlsSplitProxy;
 use crate::player::bins::{bin_dir, check_engine_status};
 use crate::player::mpv::MpvControl;
 use crate::player::queue::{load_history, HistoryEntry, QueueLimits, RequestQueue};
-use crate::player::resolver::parse_request_input;
+use crate::player::resolver::{cleanup_stale_clip_files, parse_request_input};
 use crate::triggers::twitch::api::{TwitchApi, DEFAULT_REWARD_PROMPT};
 use crate::triggers::twitch::auth::TwitchAuth;
 use crate::triggers::twitch::eventsub::{
@@ -278,6 +278,7 @@ pub async fn run_twitch_bot(
     let queue_path = config_dir.join("queue.json");
     let ban_path = config_dir.join("banned.json");
     let history_path = config_dir.join("history.json");
+    cleanup_stale_clip_files();
     let limits = QueueLimits::from_twitch_config(&config.twitch);
     let mut initial_queue = RequestQueue::load(&queue_path, limits);
     initial_queue.load_bans(&ban_path);
@@ -398,6 +399,7 @@ pub async fn run_twitch_bot(
         bin_dir(&config_dir),
         yt_dlp_path,
         mpv_path,
+        engine.ffmpeg_path.clone(),
         effective_proxy,
         broadcaster_id.clone(),
         Arc::clone(&live_twitch),
@@ -840,6 +842,10 @@ pub async fn run_twitch_bot(
                         }
 
                         *target_slot = Some(new_rid.clone());
+                        let other_slot = if for_clip { &mut reward_id } else { &mut clip_reward_id };
+                        if other_slot.as_deref() == Some(new_rid.as_str()) {
+                            *other_slot = None;
+                        }
 
                         if !redemptions_subscribed
                             && let Some(ref sid) = current_session_id

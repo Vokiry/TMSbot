@@ -7,6 +7,10 @@
 //! - Active `stderr` capture so failures surface real diagnostic reasons instead of opaque codes
 
 use crate::player::bins::prepend_bin_to_path;
+use crate::player::resolver::{
+    apply_cookie_args, format_ytdlp_error, is_cookie_db_error, is_youtube_bot_error,
+    YT_BOT_FALLBACK_CLIENT_ARGS,
+};
 use serde_json::{json, Value};
 use std::path::Path;
 use std::process::Stdio;
@@ -57,6 +61,7 @@ pub struct PlayOptions<'a> {
     pub proxy_url: Option<&'a str>,
     pub force_ipv4: bool,
     pub cookies_browser: Option<&'a str>,
+    pub cookies_file: Option<&'a str>,
     pub volume: u8,
     pub normalize_volume: bool,
 }
@@ -226,7 +231,11 @@ async fn play_via_mpv_direct(
     } else {
         ytdl_opts.push("proxy=".to_string());
     }
-    if let Some(browser) = opts.cookies_browser
+    if let Some(file) = opts.cookies_file
+        && !file.trim().is_empty()
+    {
+        ytdl_opts.push(format!("cookies={}", file.trim().replace('\\', "/")));
+    } else if let Some(browser) = opts.cookies_browser
         && !browser.trim().is_empty()
     {
         ytdl_opts.push(format!("cookies-from-browser={}", browser.trim()));
@@ -345,187 +354,222 @@ async fn play_via_mpv_direct(
 
 /// Robust streaming pipeline: `yt-dlp -f bestaudio/best -o - <url>` piped into `mpv -`.
 /// Works with SOCKS5/HTTP/TLS-Split proxies and even with bare standalone `mpv.exe`.
+/// Includes one automatic retry on YouTube bot-check (without cookies) or DPAPI cookie errors.
 async fn play_via_ytdlp_pipe(
     opts: &PlayOptions<'_>,
     active_proxy: Option<&str>,
     ctrl_rx: &mut mpsc::UnboundedReceiver<MpvControl>,
     progress_tx: &mpsc::UnboundedSender<PlaybackProgress>,
 ) -> Result<PlayOutcome, String> {
-    let ipc_path = next_ipc_endpoint();
-    #[cfg(unix)]
-    let _ = std::fs::remove_file(&ipc_path);
-    let _sock_guard = IpcSocketGuard(ipc_path.clone());
+    let mut use_cookies = true;
+    let mut extractor_args: Option<&str> = None;
+    let mut retried = false;
 
-    let path_env = prepend_bin_to_path(opts.bin_dir);
+    loop {
+        let ipc_path = next_ipc_endpoint();
+        #[cfg(unix)]
+        let _ = std::fs::remove_file(&ipc_path);
+        let _sock_guard = IpcSocketGuard(ipc_path.clone());
 
-    let mut ytdlp_cmd = Command::new(opts.yt_dlp_path);
-    ytdlp_cmd.args([
-        "--no-warnings",
-        "--no-playlist",
-        "-f",
-        "bestaudio/best",
-        "-o",
-        "-",
-    ]);
-    if opts.force_ipv4 {
-        ytdlp_cmd.arg("-4");
-    }
-    if let Some(proxy) = active_proxy {
-        ytdlp_cmd.args(["--proxy", proxy]);
-    } else {
-        ytdlp_cmd.args(["--proxy", ""]);
-    }
-    if let Some(browser) = opts.cookies_browser
-        && !browser.trim().is_empty()
-    {
-        ytdlp_cmd.args(["--cookies-from-browser", browser.trim()]);
-    }
-    ytdlp_cmd
-        .args(["--", opts.url])
-        .env("PATH", &path_env)
-        .env_remove("ALL_PROXY")
-        .env_remove("all_proxy")
-        .env_remove("HTTPS_PROXY")
-        .env_remove("https_proxy")
-        .env_remove("HTTP_PROXY")
-        .env_remove("http_proxy")
-        .kill_on_drop(true)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    #[cfg(windows)]
-    {
-        ytdlp_cmd.creation_flags(CREATE_NO_WINDOW);
-    }
+        let path_env = prepend_bin_to_path(opts.bin_dir);
 
-    let mut mpv_cmd = Command::new(opts.mpv_path);
-    mpv_cmd.args([
-        "--no-video",
-        "--no-terminal",
-        "--msg-level=all=error",
-        "--cache=yes",
-        "--demuxer-max-bytes=32MiB",
-        &format!("--input-ipc-server={ipc_path}"),
-        &format!("--volume={}", opts.volume.min(100)),
-        &format!("--force-media-title={}", opts.title),
-    ]);
-    if opts.normalize_volume {
-        mpv_cmd.arg(format!("--af={DYNAUDNORM_AF}"));
-    }
-    mpv_cmd
-        .arg("-")
-        .env("PATH", &path_env)
-        .kill_on_drop(true)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped());
-    #[cfg(windows)]
-    {
-        mpv_cmd.creation_flags(CREATE_NO_WINDOW);
-    }
-
-    info!("yt-dlp | mpv старт: '{}' ({})", opts.title, opts.url);
-    let mut ytdlp = ytdlp_cmd
-        .spawn()
-        .map_err(|e| format!("Не удалось запустить yt-dlp ({}): {e}", opts.yt_dlp_path))?;
-    let mut mpv = match mpv_cmd.spawn() {
-        Ok(c) => c,
-        Err(e) => {
-            let _ = ytdlp.kill().await;
-            let _ = ytdlp.wait().await;
-            return Err(format!("Не удалось запустить mpv ({}): {e}", opts.mpv_path));
+        let mut ytdlp_cmd = Command::new(opts.yt_dlp_path);
+        ytdlp_cmd.args([
+            "--no-warnings",
+            "--no-playlist",
+            "-f",
+            "bestaudio/best",
+            "-o",
+            "-",
+        ]);
+        if opts.force_ipv4 {
+            ytdlp_cmd.arg("-4");
         }
-    };
-
-    let ytdlp_stderr_task = ytdlp.stderr.take().map(spawn_stderr_collector);
-    let mpv_stderr_task = mpv.stderr.take().map(spawn_stderr_collector);
-
-    let ytdlp_out = ytdlp.stdout.take();
-    let mpv_in = mpv.stdin.take();
-    let bytes_piped = Arc::new(AtomicU64::new(0));
-    let bytes_piped_task = Arc::clone(&bytes_piped);
-    let mut pipe_task = AbortOnDrop(tokio::spawn(async move {
-        if let (Some(mut out), Some(mut inp)) = (ytdlp_out, mpv_in) {
-            if let Ok(copied) = tokio::io::copy(&mut out, &mut inp).await {
-                bytes_piped_task.store(copied, Ordering::Relaxed);
-            }
-            let _ = inp.shutdown().await;
+        if let Some(proxy) = active_proxy {
+            ytdlp_cmd.args(["--proxy", proxy]);
+        } else {
+            ytdlp_cmd.args(["--proxy", ""]);
         }
-    }));
+        if use_cookies {
+            apply_cookie_args(&mut ytdlp_cmd, opts.cookies_file, opts.cookies_browser);
+        }
+        if let Some(ext_args) = extractor_args {
+            ytdlp_cmd.args(["--extractor-args", ext_args]);
+        }
+        ytdlp_cmd
+            .args(["--", opts.url])
+            .env("PATH", &path_env)
+            .env_remove("ALL_PROXY")
+            .env_remove("all_proxy")
+            .env_remove("HTTPS_PROXY")
+            .env_remove("https_proxy")
+            .env_remove("HTTP_PROXY")
+            .env_remove("http_proxy")
+            .kill_on_drop(true)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        #[cfg(windows)]
+        {
+            ytdlp_cmd.creation_flags(CREATE_NO_WINDOW);
+        }
 
-    let (ipc_stop_tx, ipc_stop_rx) = tokio::sync::oneshot::channel::<()>();
-    let (ipc_cmd_tx, ipc_cmd_rx) = mpsc::unbounded_channel::<MpvControl>();
-    let ipc_path_task = ipc_path.clone();
-    let progress_tx_clone = progress_tx.clone();
+        let mut mpv_cmd = Command::new(opts.mpv_path);
+        mpv_cmd.args([
+            "--no-video",
+            "--no-terminal",
+            "--msg-level=all=error",
+            "--cache=yes",
+            "--demuxer-max-bytes=32MiB",
+            &format!("--input-ipc-server={ipc_path}"),
+            &format!("--volume={}", opts.volume.min(100)),
+            &format!("--force-media-title={}", opts.title),
+        ]);
+        if opts.normalize_volume {
+            mpv_cmd.arg(format!("--af={DYNAUDNORM_AF}"));
+        }
+        mpv_cmd
+            .arg("-")
+            .env("PATH", &path_env)
+            .kill_on_drop(true)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+        #[cfg(windows)]
+        {
+            mpv_cmd.creation_flags(CREATE_NO_WINDOW);
+        }
 
-    let mut ipc_task_guard = AbortOnDrop(tokio::spawn(async move {
-        run_ipc_loop(ipc_path_task, ipc_cmd_rx, progress_tx_clone, ipc_stop_rx).await;
-    }));
-
-    let outcome = loop {
-        tokio::select! {
-            maybe_ctrl = ctrl_rx.recv() => {
-                match maybe_ctrl {
-                    Some(MpvControl::Skip) | None => {
-                        info!("yt-dlp | mpv пропущен вручную: '{}'", opts.title);
-                        let _ = ytdlp.kill().await;
-                        let _ = mpv.kill().await;
-                        let _ = ytdlp.wait().await;
-                        let _ = mpv.wait().await;
-                        break Ok(PlayOutcome::Skipped);
-                    }
-                    Some(other) => {
-                        let _ = ipc_cmd_tx.send(other);
-                    }
-                }
+        info!("yt-dlp | mpv старт: '{}' ({})", opts.title, opts.url);
+        let mut ytdlp = ytdlp_cmd
+            .spawn()
+            .map_err(|e| format!("Не удалось запустить yt-dlp ({}): {e}", opts.yt_dlp_path))?;
+        let mut mpv = match mpv_cmd.spawn() {
+            Ok(c) => c,
+            Err(e) => {
+                let _ = ytdlp.kill().await;
+                let _ = ytdlp.wait().await;
+                return Err(format!("Не удалось запустить mpv ({}): {e}", opts.mpv_path));
             }
-            status_res = mpv.wait() => {
-                // Check yt-dlp exit status BEFORE killing it so crashes/403s aren't masked as Finished.
-                let ytdlp_status = ytdlp.try_wait().ok().flatten();
-                if ytdlp_status.is_none() {
-                    let _ = ytdlp.kill().await;
-                    let _ = ytdlp.wait().await;
-                }
-                // Let pipe_task flush its copied byte count briefly before aborting on drop.
-                let _ = tokio::time::timeout(Duration::from_millis(300), &mut pipe_task.0).await;
-                let total_bytes = bytes_piped.load(Ordering::Relaxed);
+        };
 
-                match status_res {
-                    Ok(st) => {
-                        let ytdlp_failed = ytdlp_status.is_some_and(|ys| !ys.success());
-                        if let Err(reason) = validate_pipe_outcome(st.success(), ytdlp_failed, total_bytes) {
-                            let code = st.code().unwrap_or(-1);
-                            let mpv_err = match mpv_stderr_task {
-                                Some(t) => t.await.unwrap_or_default(),
-                                None => String::new(),
-                            };
-                            let ytdlp_err = match ytdlp_stderr_task {
-                                Some(t) => t.await.unwrap_or_default(),
-                                None => String::new(),
-                            };
-                            let detail = last_meaningful_line(&ytdlp_err)
-                                .or_else(|| last_meaningful_line(&mpv_err));
-                            if let Some(d) = detail {
-                                warn!("yt-dlp | mpv ошибка ({reason}, код {code}, {total_bytes} Б) для '{}': {d}", opts.title);
-                                break Err(format!("Не удалось проиграть трек ({reason}): {d}"));
-                            }
-                            warn!("yt-dlp | mpv ошибка ({reason}, код {code}, {total_bytes} Б) для '{}'", opts.title);
-                            break Err(format!("Не удалось проиграть трек ({reason})."));
+        let ytdlp_stderr_task = ytdlp.stderr.take().map(spawn_stderr_collector);
+        let mpv_stderr_task = mpv.stderr.take().map(spawn_stderr_collector);
+
+        let ytdlp_out = ytdlp.stdout.take();
+        let mpv_in = mpv.stdin.take();
+        let bytes_piped = Arc::new(AtomicU64::new(0));
+        let bytes_piped_task = Arc::clone(&bytes_piped);
+        let mut pipe_task = AbortOnDrop(tokio::spawn(async move {
+            if let (Some(mut out), Some(mut inp)) = (ytdlp_out, mpv_in) {
+                if let Ok(copied) = tokio::io::copy(&mut out, &mut inp).await {
+                    bytes_piped_task.store(copied, Ordering::Relaxed);
+                }
+                let _ = inp.shutdown().await;
+            }
+        }));
+
+        let (ipc_stop_tx, ipc_stop_rx) = tokio::sync::oneshot::channel::<()>();
+        let (ipc_cmd_tx, ipc_cmd_rx) = mpsc::unbounded_channel::<MpvControl>();
+        let ipc_path_task = ipc_path.clone();
+        let progress_tx_clone = progress_tx.clone();
+
+        let mut ipc_task_guard = AbortOnDrop(tokio::spawn(async move {
+            run_ipc_loop(ipc_path_task, ipc_cmd_rx, progress_tx_clone, ipc_stop_rx).await;
+        }));
+
+        enum PipeStep {
+            Done(Result<PlayOutcome, String>),
+            RetryNoCookies,
+        }
+
+        let step = loop {
+            tokio::select! {
+                maybe_ctrl = ctrl_rx.recv() => {
+                    match maybe_ctrl {
+                        Some(MpvControl::Skip) | None => {
+                            info!("yt-dlp | mpv пропущен вручную: '{}'", opts.title);
+                            let _ = ytdlp.kill().await;
+                            let _ = mpv.kill().await;
+                            let _ = ytdlp.wait().await;
+                            let _ = mpv.wait().await;
+                            break PipeStep::Done(Ok(PlayOutcome::Skipped));
                         }
-                        info!("yt-dlp | mpv завершил трек: '{}' ({total_bytes} Б)", opts.title);
-                        break Ok(PlayOutcome::Finished);
+                        Some(other) => {
+                            let _ = ipc_cmd_tx.send(other);
+                        }
                     }
-                    Err(e) => break Err(format!("Ошибка ожидания mpv: {e}")),
+                }
+                status_res = mpv.wait() => {
+                    // Check yt-dlp exit status BEFORE killing it so crashes/403s aren't masked as Finished.
+                    let ytdlp_status = ytdlp.try_wait().ok().flatten();
+                    if ytdlp_status.is_none() {
+                        let _ = ytdlp.kill().await;
+                        let _ = ytdlp.wait().await;
+                    }
+                    let _ = tokio::time::timeout(Duration::from_millis(300), &mut pipe_task.0).await;
+                    let total_bytes = bytes_piped.load(Ordering::Relaxed);
+
+                    match status_res {
+                        Ok(st) => {
+                            let ytdlp_failed = ytdlp_status.is_some_and(|ys| !ys.success());
+                            if let Err(reason) = validate_pipe_outcome(st.success(), ytdlp_failed, total_bytes) {
+                                let code = st.code().unwrap_or(-1);
+                                let mpv_err = match mpv_stderr_task {
+                                    Some(t) => t.await.unwrap_or_default(),
+                                    None => String::new(),
+                                };
+                                let ytdlp_err = match ytdlp_stderr_task {
+                                    Some(t) => t.await.unwrap_or_default(),
+                                    None => String::new(),
+                                };
+
+                                let has_cookies = opts.cookies_file.is_some_and(|s| !s.trim().is_empty())
+                                    || opts.cookies_browser.is_some_and(|s| !s.trim().is_empty());
+                                if !retried
+                                    && total_bytes == 0
+                                    && opts.requires_proxy
+                                    && (is_cookie_db_error(&ytdlp_err)
+                                        || (is_youtube_bot_error(&ytdlp_err) && !has_cookies))
+                                {
+                                    warn!("yt-dlp | mpv: bot-check / ошибка cookies — повторяю с fallback player_client");
+                                    break PipeStep::RetryNoCookies;
+                                }
+
+                                let detail = if !ytdlp_err.trim().is_empty() {
+                                    Some(format_ytdlp_error(&ytdlp_err))
+                                } else {
+                                    last_meaningful_line(&mpv_err)
+                                };
+                                if let Some(d) = detail {
+                                    warn!("yt-dlp | mpv ошибка ({reason}, код {code}, {total_bytes} Б) для '{}': {d} [raw: {}]", opts.title, ytdlp_err.trim());
+                                    break PipeStep::Done(Err(format!("Не удалось проиграть трек ({reason}): {d}")));
+                                }
+                                warn!("yt-dlp | mpv ошибка ({reason}, код {code}, {total_bytes} Б) для '{}'", opts.title);
+                                break PipeStep::Done(Err(format!("Не удалось проиграть трек ({reason}).")));
+                            }
+                            info!("yt-dlp | mpv завершил трек: '{}' ({total_bytes} Б)", opts.title);
+                            break PipeStep::Done(Ok(PlayOutcome::Finished));
+                        }
+                        Err(e) => break PipeStep::Done(Err(format!("Ошибка ожидания mpv: {e}"))),
+                    }
                 }
             }
+        };
+
+        pipe_task.0.abort();
+        let _ = ipc_stop_tx.send(());
+        let _ = tokio::time::timeout(Duration::from_millis(500), &mut ipc_task_guard.0).await;
+
+        match step {
+            PipeStep::Done(res) => return res,
+            PipeStep::RetryNoCookies => {
+                retried = true;
+                use_cookies = false;
+                extractor_args = Some(YT_BOT_FALLBACK_CLIENT_ARGS);
+            }
         }
-    };
-
-    pipe_task.0.abort();
-    let _ = ipc_stop_tx.send(());
-    let _ = tokio::time::timeout(Duration::from_millis(500), &mut ipc_task_guard.0).await;
-
-    outcome
+    }
 }
 
 async fn run_ipc_loop(

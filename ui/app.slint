@@ -661,7 +661,7 @@ export component AppWindow inherits Window {
     in-out property <float> release-delay-sec: 3.0;
 
     // Twitch & Reward state
-    in property <string> app-version: "1.2.0";
+    in property <string> app-version: "1.2.1";
     in property <string> update-available-version: "";
     in-out property <string> twitch-client-id: "";
     in property <bool> twitch-logged-in: false;
@@ -738,6 +738,7 @@ export component AppWindow inherits Window {
     in-out property <int> youtube-transport-index: 0;
     in-out property <string> custom-proxy-url: "";
     in-out property <int> cookies-browser-index: 0;
+    in-out property <string> cookies-file-path: "";
     in property <bool> youtube-diag-busy: false;
     in property <string> proxy-detect-text: "Нажмите «Проверить YouTube» для автоподбора маршрута";
     in property <string> engine-status-text: "Проверка yt-dlp, deno и mpv...";
@@ -3389,6 +3390,7 @@ export component AppWindow inherits Window {
 
                                         Text {
                                             text: "Cookies";
+                                            width: 96px;
                                             font-family: Theme.font-sans;
                                             font-size: 14px;
                                             color: Theme.text-secondary;
@@ -3407,6 +3409,27 @@ export component AppWindow inherits Window {
                                             variant: "secondary";
                                             enabled: !engine-update-busy;
                                             clicked => { update-engine(); }
+                                        }
+                                    }
+
+                                    HorizontalLayout {
+                                        spacing: 12px;
+
+                                        Text {
+                                            text: "Файл cookies";
+                                            width: 96px;
+                                            font-family: Theme.font-sans;
+                                            font-size: 14px;
+                                            color: Theme.text-secondary;
+                                            vertical-alignment: center;
+                                        }
+
+                                        SwissInput {
+                                            horizontal-stretch: 1;
+                                            mono: true;
+                                            text <=> cookies-file-path;
+                                            placeholder-text: "Путь к cookies.txt (для Windows / YouTube bot-check)";
+                                            edited => { settings-changed(); }
                                         }
                                     }
 

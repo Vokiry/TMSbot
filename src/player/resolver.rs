@@ -10,11 +10,89 @@
 use crate::player::bins::prepend_bin_to_path;
 use serde_json::Value;
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 use tokio::process::Command;
+use tracing::warn;
 use url::Url;
+
+pub const YT_BOT_FALLBACK_CLIENT_ARGS: &str = "youtube:player_client=android_vr,tv_embedded,mweb";
+
+pub fn is_youtube_bot_error(stderr: &str) -> bool {
+    let lower = stderr.to_ascii_lowercase();
+    if lower.contains("confirm your age") || lower.contains("age-restricted") {
+        return false;
+    }
+    lower.contains("confirm you're not a bot")
+        || lower.contains("confirm youre not a bot")
+        || lower.contains("not a bot")
+        || lower.contains("sign in to confirm")
+}
+
+pub fn is_cookie_db_error(stderr: &str) -> bool {
+    let lower = stderr.to_ascii_lowercase();
+    (lower.contains("could not copy") && lower.contains("cookie"))
+        || lower.contains("failed to decrypt with dpapi")
+        || lower.contains("dpapi")
+}
+
+fn strip_urls(s: &str) -> String {
+    s.split_whitespace()
+        .filter(|tok| !tok.starts_with("http://") && !tok.starts_with("https://"))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Convert raw `yt-dlp` stderr into a concise Russian diagnostic suitable for Twitch chat
+/// (never leaking wiki URLs or multi-line stack traces).
+pub fn format_ytdlp_error(stderr: &str) -> String {
+    if is_youtube_bot_error(stderr) {
+        return "YouTube запросил проверку на бота (укажите cookies.txt / Firefox в настройках сети или смените прокси).".to_string();
+    }
+    if is_cookie_db_error(stderr) {
+        return "Не удалось прочитать cookies браузера (на Windows закройте браузер или укажите файл cookies.txt).".to_string();
+    }
+    let lower = stderr.to_ascii_lowercase();
+    if lower.contains("sign in to confirm your age") || lower.contains("age-restricted") {
+        return "Видео с ограничением 18+ (укажите cookies в настройках сети).".to_string();
+    }
+    if lower.contains("private video")
+        || lower.contains("video unavailable")
+        || lower.contains("has been removed")
+        || lower.contains("copyright")
+        || lower.contains("not available in your country")
+    {
+        return "Видео недоступно (удалено, приватное или заблокировано в регионе).".to_string();
+    }
+
+    let raw_line = stderr
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|l| l.starts_with("ERROR:"))
+        .or_else(|| stderr.lines().rev().map(str::trim).find(|l| !l.is_empty()))
+        .unwrap_or("ошибка yt-dlp");
+    let cleaned = strip_urls(raw_line);
+    let truncated: String = cleaned.chars().take(120).collect();
+    if truncated.is_empty() {
+        "ошибка yt-dlp".to_string()
+    } else {
+        truncated
+    }
+}
+
+pub(crate) fn apply_cookie_args(
+    cmd: &mut Command,
+    cookies_file: Option<&str>,
+    cookies_browser: Option<&str>,
+) {
+    if let Some(file) = cookies_file.map(str::trim).filter(|s| !s.is_empty()) {
+        cmd.args(["--cookies", file]);
+    } else if let Some(browser) = cookies_browser.map(str::trim).filter(|s| !s.is_empty()) {
+        cmd.args(["--cookies-from-browser", browser]);
+    }
+}
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -312,14 +390,16 @@ pub struct ResolveOptions<'a> {
     pub proxy_url: Option<&'a str>,
     pub force_ipv4: bool,
     pub cookies_browser: Option<&'a str>,
+    pub cookies_file: Option<&'a str>,
     pub timeout_secs: u64,
 }
 
-/// Resolve metadata for a parsed request via `yt-dlp -J`.
-pub async fn resolve_track(
+async fn run_ytdlp_json(
     req: &ParsedRequest,
     opts: &ResolveOptions<'_>,
-) -> Result<ResolvedTrack, String> {
+    use_cookies: bool,
+    extractor_args: Option<&str>,
+) -> Result<std::process::Output, String> {
     let mut cmd = Command::new(opts.yt_dlp_path);
     cmd.args(["--no-warnings", "--no-playlist", "-J"]);
 
@@ -335,10 +415,11 @@ pub async fn resolve_track(
         // Explicitly disable proxy so stale OS ALL_PROXY / HTTPS_PROXY env vars never cause Connection refused
         cmd.args(["--proxy", ""]);
     }
-    if let Some(browser) = opts.cookies_browser
-        && !browser.trim().is_empty()
-    {
-        cmd.args(["--cookies-from-browser", browser.trim()]);
+    if use_cookies {
+        apply_cookie_args(&mut cmd, opts.cookies_file, opts.cookies_browser);
+    }
+    if let Some(ext_args) = extractor_args {
+        cmd.args(["--extractor-args", ext_args]);
     }
 
     cmd.args(["--", &req.target])
@@ -359,15 +440,38 @@ pub async fn resolve_track(
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
 
-    let output = tokio::time::timeout(Duration::from_secs(opts.timeout_secs.max(10)), cmd.output())
+    tokio::time::timeout(Duration::from_secs(opts.timeout_secs.max(10)), cmd.output())
         .await
         .map_err(|_| "Таймаут получения данных трека (проверьте прокси / YouTube).".to_string())?
-        .map_err(|e| format!("Не удалось запустить yt-dlp ({}): {e}", opts.yt_dlp_path))?;
+        .map_err(|e| format!("Не удалось запустить yt-dlp ({}): {e}", opts.yt_dlp_path))
+}
+
+/// Resolve metadata for a parsed request via `yt-dlp -J`, with one automatic fallback retry on
+/// YouTube bot-check (without cookies) or browser cookie-database errors (e.g. Windows DPAPI lock).
+pub async fn resolve_track(
+    req: &ParsedRequest,
+    opts: &ResolveOptions<'_>,
+) -> Result<ResolvedTrack, String> {
+    let mut output = run_ytdlp_json(req, opts, true, None).await?;
+
+    if !output.status.success() && req.provider.requires_proxy() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let has_cookies = opts.cookies_file.is_some_and(|s| !s.trim().is_empty())
+            || opts.cookies_browser.is_some_and(|s| !s.trim().is_empty());
+
+        if is_cookie_db_error(&stderr) {
+            warn!("yt-dlp: ошибка чтения cookies браузера — повторяю без cookies с fallback player_client");
+            output = run_ytdlp_json(req, opts, false, Some(YT_BOT_FALLBACK_CLIENT_ARGS)).await?;
+        } else if is_youtube_bot_error(&stderr) && !has_cookies {
+            warn!("yt-dlp: YouTube bot-check без cookies — повторяю с fallback player_client");
+            output = run_ytdlp_json(req, opts, false, Some(YT_BOT_FALLBACK_CLIENT_ARGS)).await?;
+        }
+    }
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
-        let short = stderr.lines().last().unwrap_or("ошибка yt-dlp");
-        return Err(format!("Трек недоступен: {short}"));
+        warn!("yt-dlp resolve_track ошибка для '{}': {}", req.target, stderr.trim());
+        return Err(format!("Трек недоступен: {}", format_ytdlp_error(&stderr)));
     }
 
     let mut info: Value = serde_json::from_slice(&output.stdout)
@@ -431,7 +535,295 @@ pub struct ResolvedClipStream {
     pub content_type: String,
 }
 
-const CLIP_FORMAT_SELECTOR: &str = "best[height<=720][vcodec!=none][acodec!=none][ext=mp4][protocol^=http][protocol!=http_dash_segments]/best[height<=720][vcodec!=none][acodec!=none][protocol^=http][protocol!=http_dash_segments]/best[vcodec!=none][acodec!=none][protocol^=http][protocol!=http_dash_segments]/best[acodec!=none][protocol^=http][protocol!=http_dash_segments]";
+#[derive(Debug, Clone)]
+pub struct DownloadedClipFile {
+    pub path: PathBuf,
+    pub content_type: String,
+}
+
+/// Strictly require both video AND audio tracks (`vcodec!=none` and `acodec!=none`) on every
+/// fallback branch so OBS `<video>` never silently receives an audio-only stream (black screen).
+const CLIP_FORMAT_SELECTOR: &str = "best[height<=720][vcodec!=none][acodec!=none][ext=mp4][protocol^=http][protocol!=http_dash_segments]/best[height<=720][vcodec!=none][acodec!=none][ext=webm][protocol^=http][protocol!=http_dash_segments]/best[vcodec!=none][acodec!=none][ext=mp4][protocol^=http][protocol!=http_dash_segments]/best[vcodec!=none][acodec!=none][ext=webm][protocol^=http][protocol!=http_dash_segments]";
+
+const CLIP_DOWNLOAD_WITH_FFMPEG: &str = "bestvideo[height<=720][vcodec^=avc1]+bestaudio[acodec^=mp4a]/bestvideo[height<=720][ext=mp4]+bestaudio[ext=m4a]/best[height<=720][vcodec!=none][acodec!=none][ext=mp4]/bestvideo[height<=720]+bestaudio/best[height<=720][vcodec!=none][acodec!=none]/best[vcodec!=none][acodec!=none]";
+const CLIP_DOWNLOAD_NO_FFMPEG: &str = "best[height<=720][vcodec!=none][acodec!=none][ext=mp4]/best[height<=720][vcodec!=none][acodec!=none][ext=webm]/best[vcodec!=none][acodec!=none][ext=mp4]/best[vcodec!=none][acodec!=none][ext=webm]";
+
+pub fn clip_cache_dir() -> PathBuf {
+    std::env::temp_dir().join("tmsbot-clips")
+}
+
+/// Best-effort cleanup of leftover temporary clip files from previous runs.
+pub fn cleanup_stale_clip_files() {
+    let dir = clip_cache_dir();
+    if let Ok(entries) = std::fs::read_dir(&dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_file() {
+                let _ = std::fs::remove_file(p);
+            }
+        }
+    }
+}
+
+fn cleanup_stem_files(dir: &Path, stem: &str) {
+    let prefix = format!("{stem}.");
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with(&prefix) {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
+}
+
+async fn run_ytdlp_clip_stream(
+    url: &str,
+    requires_proxy: bool,
+    opts: &ResolveOptions<'_>,
+    use_cookies: bool,
+    extractor_args: Option<&str>,
+) -> Result<std::process::Output, String> {
+    let mut cmd = Command::new(opts.yt_dlp_path);
+    cmd.args([
+        "--no-warnings",
+        "--no-playlist",
+        "-j",
+        "-f",
+        CLIP_FORMAT_SELECTOR,
+    ]);
+
+    if opts.force_ipv4 {
+        cmd.arg("-4");
+    }
+    if requires_proxy
+        && let Some(proxy) = opts.proxy_url
+        && !proxy.trim().is_empty()
+    {
+        cmd.args(["--proxy", proxy.trim()]);
+    } else {
+        cmd.args(["--proxy", ""]);
+    }
+    if use_cookies {
+        apply_cookie_args(&mut cmd, opts.cookies_file, opts.cookies_browser);
+    }
+    if let Some(ext_args) = extractor_args {
+        cmd.args(["--extractor-args", ext_args]);
+    }
+
+    cmd.args(["--", url])
+        .env("PATH", prepend_bin_to_path(opts.bin_dir))
+        .env_remove("ALL_PROXY")
+        .env_remove("all_proxy")
+        .env_remove("HTTPS_PROXY")
+        .env_remove("https_proxy")
+        .env_remove("HTTP_PROXY")
+        .env_remove("http_proxy")
+        .kill_on_drop(true)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    #[cfg(windows)]
+    {
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    tokio::time::timeout(Duration::from_secs(opts.timeout_secs.max(10)), cmd.output())
+        .await
+        .map_err(|_| "Таймаут получения видеопотока клипа".to_string())?
+        .map_err(|e| format!("Не удалось запустить yt-dlp для клипа: {e}"))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_ytdlp_download_clip(
+    url: &str,
+    requires_proxy: bool,
+    ffmpeg_path: Option<&str>,
+    opts: &ResolveOptions<'_>,
+    dir: &Path,
+    stem: &str,
+    use_cookies: bool,
+    extractor_args: Option<&str>,
+) -> Result<std::process::Output, String> {
+    let mut cmd = Command::new(opts.yt_dlp_path);
+    let template = dir.join(format!("{stem}.%(ext)s"));
+    let format_sel = if ffmpeg_path.is_some() {
+        CLIP_DOWNLOAD_WITH_FFMPEG
+    } else {
+        CLIP_DOWNLOAD_NO_FFMPEG
+    };
+
+    cmd.args([
+        "--no-warnings",
+        "--no-playlist",
+        "--no-part",
+        "--max-filesize",
+        "120M",
+        "-f",
+        format_sel,
+        "-o",
+    ])
+    .arg(&template);
+
+    if let Some(ff) = ffmpeg_path {
+        cmd.args(["--merge-output-format", "mp4"]);
+        let ff_path = Path::new(ff);
+        if ff_path.components().count() > 1 {
+            let loc = ff_path.parent().unwrap_or(ff_path);
+            cmd.arg("--ffmpeg-location").arg(loc);
+        }
+    }
+    if opts.force_ipv4 {
+        cmd.arg("-4");
+    }
+    if requires_proxy
+        && let Some(proxy) = opts.proxy_url
+        && !proxy.trim().is_empty()
+    {
+        cmd.args(["--proxy", proxy.trim()]);
+    } else {
+        cmd.args(["--proxy", ""]);
+    }
+    if use_cookies {
+        apply_cookie_args(&mut cmd, opts.cookies_file, opts.cookies_browser);
+    }
+    if let Some(ext_args) = extractor_args {
+        cmd.args(["--extractor-args", ext_args]);
+    }
+
+    cmd.args(["--", url])
+        .env("PATH", prepend_bin_to_path(opts.bin_dir))
+        .env_remove("ALL_PROXY")
+        .env_remove("all_proxy")
+        .env_remove("HTTPS_PROXY")
+        .env_remove("https_proxy")
+        .env_remove("HTTP_PROXY")
+        .env_remove("http_proxy")
+        .kill_on_drop(true)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    #[cfg(windows)]
+    {
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    tokio::time::timeout(Duration::from_secs(opts.timeout_secs.max(45)), cmd.output())
+        .await
+        .map_err(|_| "Таймаут загрузки видеоклипа".to_string())?
+        .map_err(|e| format!("Не удалось запустить yt-dlp для загрузки клипа: {e}"))
+}
+
+/// Download a track as a temporary local MP4/WebM file (720p H.264+AAC when `ffmpeg` is present;
+/// handles YouTube adaptive streams and VK Video / Rutube HLS reliably for OBS CEF `<video>`).
+pub async fn download_clip_file(
+    url: &str,
+    requires_proxy: bool,
+    ffmpeg_path: Option<&str>,
+    opts: &ResolveOptions<'_>,
+    stem: &str,
+) -> Result<DownloadedClipFile, String> {
+    let dir = clip_cache_dir();
+    std::fs::create_dir_all(&dir)
+        .map_err(|e| format!("Не удалось создать папку для временных клипов: {e}"))?;
+    cleanup_stem_files(&dir, stem);
+
+    let mut output = match run_ytdlp_download_clip(
+        url,
+        requires_proxy,
+        ffmpeg_path,
+        opts,
+        &dir,
+        stem,
+        true,
+        None,
+    )
+    .await
+    {
+        Ok(o) => o,
+        Err(e) => {
+            cleanup_stem_files(&dir, stem);
+            return Err(e);
+        }
+    };
+
+    if !output.status.success() && requires_proxy {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let has_cookies = opts.cookies_file.is_some_and(|s| !s.trim().is_empty())
+            || opts.cookies_browser.is_some_and(|s| !s.trim().is_empty());
+
+        if is_cookie_db_error(&stderr) {
+            warn!("yt-dlp clip download: ошибка cookies — повторяю без cookies с fallback player_client");
+            cleanup_stem_files(&dir, stem);
+            output = run_ytdlp_download_clip(
+                url,
+                requires_proxy,
+                ffmpeg_path,
+                opts,
+                &dir,
+                stem,
+                false,
+                Some(YT_BOT_FALLBACK_CLIENT_ARGS),
+            )
+            .await?;
+        } else if is_youtube_bot_error(&stderr) && !has_cookies {
+            warn!("yt-dlp clip download: bot-check без cookies — повторяю с fallback player_client");
+            cleanup_stem_files(&dir, stem);
+            output = run_ytdlp_download_clip(
+                url,
+                requires_proxy,
+                ffmpeg_path,
+                opts,
+                &dir,
+                stem,
+                false,
+                Some(YT_BOT_FALLBACK_CLIENT_ARGS),
+            )
+            .await?;
+        }
+    }
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        warn!("yt-dlp download_clip_file ошибка для '{url}': {}", stderr.trim());
+        cleanup_stem_files(&dir, stem);
+        return Err(format!("Загрузка клипа не удалась: {}", format_ytdlp_error(&stderr)));
+    }
+
+    let prefix = format!("{stem}.");
+    let found = std::fs::read_dir(&dir)
+        .ok()
+        .and_then(|rd| {
+            rd.flatten().find_map(|entry| {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if !name.starts_with(&prefix)
+                    || name.ends_with(".part")
+                    || name.ends_with(".ytdl")
+                {
+                    return None;
+                }
+                let path = entry.path();
+                let meta = std::fs::metadata(&path).ok()?;
+                (meta.is_file() && meta.len() > 0).then_some(path)
+            })
+        });
+
+    let Some(path) = found else {
+        cleanup_stem_files(&dir, stem);
+        return Err("Файл клипа не создан (возможно превышен лимит 120 МБ).".to_string());
+    };
+
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("mp4");
+    Ok(DownloadedClipFile {
+        content_type: mime_for_ext(ext).to_string(),
+        path,
+    })
+}
 
 pub fn mime_for_ext(ext: &str) -> &'static str {
     match ext.trim().to_ascii_lowercase().as_str() {
@@ -453,59 +845,40 @@ pub async fn resolve_clip_stream(
     requires_proxy: bool,
     opts: &ResolveOptions<'_>,
 ) -> Result<ResolvedClipStream, String> {
-    let mut cmd = Command::new(opts.yt_dlp_path);
-    cmd.args([
-        "--no-warnings",
-        "--no-playlist",
-        "-j",
-        "-f",
-        CLIP_FORMAT_SELECTOR,
-    ]);
+    let mut output = run_ytdlp_clip_stream(url, requires_proxy, opts, true, None).await?;
 
-    if opts.force_ipv4 {
-        cmd.arg("-4");
-    }
-    if requires_proxy
-        && let Some(proxy) = opts.proxy_url
-        && !proxy.trim().is_empty()
-    {
-        cmd.args(["--proxy", proxy.trim()]);
-    } else {
-        cmd.args(["--proxy", ""]);
-    }
-    if let Some(browser) = opts.cookies_browser
-        && !browser.trim().is_empty()
-    {
-        cmd.args(["--cookies-from-browser", browser.trim()]);
-    }
+    if !output.status.success() && requires_proxy {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let has_cookies = opts.cookies_file.is_some_and(|s| !s.trim().is_empty())
+            || opts.cookies_browser.is_some_and(|s| !s.trim().is_empty());
 
-    cmd.args(["--", url])
-        .env("PATH", prepend_bin_to_path(opts.bin_dir))
-        .env_remove("ALL_PROXY")
-        .env_remove("all_proxy")
-        .env_remove("HTTPS_PROXY")
-        .env_remove("https_proxy")
-        .env_remove("HTTP_PROXY")
-        .env_remove("http_proxy")
-        .kill_on_drop(true)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-
-    #[cfg(windows)]
-    {
-        cmd.creation_flags(CREATE_NO_WINDOW);
+        if is_cookie_db_error(&stderr) {
+            warn!("yt-dlp resolve_clip_stream: ошибка cookies — повторяю без cookies");
+            output = run_ytdlp_clip_stream(
+                url,
+                requires_proxy,
+                opts,
+                false,
+                Some(YT_BOT_FALLBACK_CLIENT_ARGS),
+            )
+            .await?;
+        } else if is_youtube_bot_error(&stderr) && !has_cookies {
+            warn!("yt-dlp resolve_clip_stream: bot-check — повторяю с fallback player_client");
+            output = run_ytdlp_clip_stream(
+                url,
+                requires_proxy,
+                opts,
+                false,
+                Some(YT_BOT_FALLBACK_CLIENT_ARGS),
+            )
+            .await?;
+        }
     }
-
-    let output = tokio::time::timeout(Duration::from_secs(opts.timeout_secs.max(10)), cmd.output())
-        .await
-        .map_err(|_| "Таймаут получения видеопотока клипа".to_string())?
-        .map_err(|e| format!("Не удалось запустить yt-dlp для клипа: {e}"))?;
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
-        let short = stderr.lines().last().unwrap_or("нет прогрессивного потока");
-        return Err(format!("Видеопоток недоступен: {short}"));
+        warn!("yt-dlp resolve_clip_stream ошибка для '{url}': {}", stderr.trim());
+        return Err(format!("Видеопоток недоступен: {}", format_ytdlp_error(&stderr)));
     }
 
     let info: Value = serde_json::from_slice(&output.stdout)
@@ -685,5 +1058,32 @@ mod tests {
         track.uploader = Some("Канал ЗАПРЕЩЕНО".into());
         let err2 = check_content_policy(&track, &cfg).unwrap_err();
         assert!(!err2.to_lowercase().contains("запрещено"));
+    }
+
+    #[test]
+    fn ytdlp_error_classifiers_and_russian_formatting_hide_raw_urls() {
+        let bot_err = "ERROR: [youtube] lC-0j-5GdjU: Sign in to confirm youre not a bot. This helps protect our community. See https://github.com/yt-dlp/yt-dlp/wiki/FAQ";
+        assert!(is_youtube_bot_error(bot_err));
+        let formatted_bot = format_ytdlp_error(bot_err);
+        assert!(formatted_bot.contains("бота"));
+        assert!(!formatted_bot.contains("github.com"));
+
+        let dpapi_err = "ERROR: Failed to decrypt with DPAPI. See https://github.com/yt-dlp/yt-dlp/issues/1";
+        assert!(is_cookie_db_error(dpapi_err));
+        let formatted_dpapi = format_ytdlp_error(dpapi_err);
+        assert!(formatted_dpapi.contains("cookies.txt"));
+        assert!(!formatted_dpapi.contains("github.com"));
+
+        let priv_err = "ERROR: [youtube] abc: Private video";
+        assert!(format_ytdlp_error(priv_err).contains("недоступно"));
+
+        let age_err = "ERROR: Sign in to confirm your age. This video may be inappropriate";
+        assert!(format_ytdlp_error(age_err).contains("18+"));
+
+        // Every branch of CLIP_FORMAT_SELECTOR must require BOTH video and audio
+        for branch in CLIP_FORMAT_SELECTOR.split('/') {
+            assert!(branch.contains("vcodec!=none"), "missing vcodec!=none in {branch}");
+            assert!(branch.contains("acodec!=none"), "missing acodec!=none in {branch}");
+        }
     }
 }
